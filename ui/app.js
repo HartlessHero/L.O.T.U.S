@@ -1263,15 +1263,16 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     group: "G",
     agent: "A",
     credential: "C",
+    credentials: "C",
     host: "H",
     direct: "D",
-    unassigned: "U",
   }[kind] || "?";
 
   const main = document.createElement("div");
   main.className = "env-focus-main";
   const titleRow = document.createElement("div");
   titleRow.className = "env-focus-title";
+  if (options.unlockIcon) titleRow.append(unlockBadgeIcon());
   const strong = document.createElement("strong");
   strong.textContent = title;
   titleRow.append(strong);
@@ -1307,12 +1308,12 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   node.append(caret, mark, main, tools);
   node.addEventListener("click", (event) => {
     if (event.target.closest("button")) return;
-    setFocusSelection(kind, id);
+    setFocusSelection(options.selectKind || kind, options.selectId || id);
   });
   node.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      setFocusSelection(kind, id);
+      setFocusSelection(options.selectKind || kind, options.selectId || id);
     }
   });
   if (kind !== "root") {
@@ -1365,7 +1366,9 @@ function focusAgentItem(agent, context) {
   const subtitle = context === "direct"
     ? `${direct.length} direct credential${direct.length === 1 ? "" : "s"}`
     : `${groups.length} group${groups.length === 1 ? "" : "s"} · ${direct.length} direct`;
-  const { li, node } = focusNode("agent", agent.id, agent.name, subtitle, agent.status);
+  const { li, node } = focusNode("agent", agent.id, agent.name, subtitle, agent.status, {
+    unlockIcon: agentCanUnlock(agent.id),
+  });
   if (context === "direct" && direct.length) {
     const children = focusList(`focus:direct:${agent.id}`);
     focusOrdered(`focus:direct:${agent.id}`, direct.map(itemById).filter(Boolean), (item) => item.id)
@@ -1384,28 +1387,37 @@ function focusCredentialItem(item) {
   return { li, node };
 }
 
+function focusGroupCredentials(group, items) {
+  const { li, node } = focusNode(
+    "credentials",
+    `credentials:${group.id}`,
+    "Credentials",
+    `${plural(items.length, "credential", "credentials")} owned by this group`,
+    "",
+    { movable: false, selectKind: "group", selectId: group.id },
+  );
+  const children = focusList(`focus:group:${group.id}:credentials`);
+  focusOrdered(`focus:group:${group.id}:credentials`, items, (item) => item.id)
+    .forEach((item) => children.append(focusCredentialItem(item).li));
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
 function focusGroupItem(group) {
   const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
   const items = group.item_ids.map((id) => itemById(id)).filter(Boolean);
-  const entries = [
-    ...agents.map((agent) => ({ id: agent.id, kind: "agent", value: agent })),
-    ...items.map((item) => ({ id: item.id, kind: "credential", value: item })),
-  ];
   const { li, node } = focusNode(
     "group",
     group.id,
     group.name,
     `${plural(agents.length, "agent", "agents")} · ${plural(items.length, "credential", "credentials")}`,
     group.can_unlock ? "can unlock" : "group",
-    { badgeClass: group.can_unlock ? "lock" : "" },
+    { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
   );
   const children = focusList(`focus:group:${group.id}`);
-  focusOrdered(`focus:group:${group.id}`, entries, (entry) => entry.id).forEach((entry) => {
-    const child = entry.kind === "agent"
-      ? focusAgentItem(entry.value, "group")
-      : focusCredentialItem(entry.value);
-    children.append(child.li);
-  });
+  focusOrdered(`focus:group:${group.id}`, agents, (agent) => agent.id)
+    .forEach((agent) => children.append(focusAgentItem(agent, "group").li));
+  if (items.length) children.append(focusGroupCredentials(group, items).li);
   if (children.children.length) attachFocusChildren(li, node, children);
   return { li, node };
 }
@@ -1424,34 +1436,6 @@ function focusDirectBranch() {
   const children = focusList("focus:direct");
   focusOrdered("focus:direct", agents, (agent) => agent.id)
     .forEach((agent) => children.append(focusAgentItem(agent, "direct").li));
-  attachFocusChildren(li, node, children);
-  return { li, node };
-}
-
-function focusUnassignedBranch() {
-  const direct = new Set(state.agents.flatMap((agent) => directItemsForAgent(agent.id)));
-  const inGroup = new Set(state.groups.flatMap((group) => group.item_ids));
-  const agents = state.agents.filter((agent) => !groupsForAgent(agent.id).length && !directItemsForAgent(agent.id).length);
-  const items = state.items.filter((item) => !inGroup.has(item.id) && !direct.has(item.id));
-  if (!agents.length && !items.length) return null;
-  const { li, node } = focusNode(
-    "unassigned",
-    "unassigned",
-    "Unassigned",
-    "Agents and credentials without a group or direct grant",
-    "unassigned",
-  );
-  const children = focusList("focus:unassigned");
-  const entries = [
-    ...agents.map((agent) => ({ id: agent.id, kind: "agent", value: agent })),
-    ...items.map((item) => ({ id: item.id, kind: "credential", value: item })),
-  ];
-  focusOrdered("focus:unassigned", entries, (entry) => entry.id).forEach((entry) => {
-    const child = entry.kind === "agent"
-      ? focusAgentItem(entry.value, "group")
-      : focusCredentialItem(entry.value);
-    children.append(child.li);
-  });
   attachFocusChildren(li, node, children);
   return { li, node };
 }
@@ -1670,8 +1654,6 @@ function renderEnvironmentFocus() {
   ];
   const direct = focusDirectBranch();
   if (direct) rootEntries.push({ id: "direct", node: direct.li });
-  const unassigned = focusUnassignedBranch();
-  if (unassigned) rootEntries.push({ id: "unassigned", node: unassigned.li });
   focusOrdered("focus:root", rootEntries, (entry) => entry.id)
     .forEach((entry) => children.append(entry.node));
   if (children.children.length) attachFocusChildren(root.li, root.node, children);

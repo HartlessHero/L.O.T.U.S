@@ -668,6 +668,28 @@ body.sheet-open { overflow: hidden; }
 .env-focus-group > .env-focus-node { border-left-color: var(--teal); }
 .env-focus-agent > .env-focus-node { border-left-color: #76b9e8; }
 .env-focus-credential > .env-focus-node { border-left-color: var(--gold); }
+.env-focus-credentials > .env-focus-node {
+  min-height: 30px;
+  padding: 0.2rem 0.4rem;
+  background: transparent;
+  border-left-color: transparent;
+}
+.env-focus-credentials .env-focus-mark {
+  width: 22px;
+  height: 22px;
+  color: var(--gold);
+  background: var(--gold-soft);
+  border-color: rgba(214, 168, 79, 0.28);
+  font-size: 0.58rem;
+}
+.env-focus-credentials .env-focus-title strong {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 560;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.env-focus-credentials .env-focus-sub { font-size: 0.66rem; }
 .env-focus-host > .env-focus-node { border-left-color: #526b7a; background: rgba(15, 27, 36, 0.5); }
 .env-focus-direct > .env-focus-node { border-left-color: var(--teal); }
 .env-focus-root > .env-focus-node { border-left-color: var(--teal); background: rgba(78, 199, 180, 0.08); }

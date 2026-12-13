@@ -16,6 +16,10 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   with the arrow controls; ordering is a browser-local view preference and never
   changes access. The tree retains the group editor, agent access editor and
   credential actions. The old board remains hidden in the DOM for compatibility.
+  Each layer now steps inward in the tree: group, agent, credential, then host. A
+  quiet **Credentials** subheading under each group keeps the group-wide bundle
+  visible without pretending the credentials belong to one agent. The gold
+  open-lock icon is back on groups that can unlock and on agents that inherit it.
 - `GET /api/items` now returns a derived `host` for tree display without exposing
   the full stored URL (which remains behind the audited reveal path).
 - Added the use-only SSH executor source: a separate `lotus-exec` binary, Unix-socket
