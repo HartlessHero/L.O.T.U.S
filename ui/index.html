@@ -26,6 +26,7 @@
       <form id="setup-form">
         <label for="setup-passphrase">Passphrase</label>
         <input id="setup-passphrase" type="password" autocomplete="new-password" minlength="12" required>
+        <button id="toggle-setup-passphrase" type="button" class="quiet password-toggle">Show</button>
         <label for="setup-confirm">Confirm passphrase</label>
         <input id="setup-confirm" type="password" autocomplete="new-password" minlength="12" required>
         <button type="submit">Create vault</button>
@@ -33,8 +34,16 @@
       <div id="recovery-panel" hidden>
         <h3>Your recovery phrase</h3>
         <p class="muted">Write these 24 words down, in order, and store them offline. They are shown once and cannot be recovered from the vault.</p>
-        <pre id="recovery-words" class="secret"></pre>
-        <button id="recovery-done" type="button">I saved the phrase</button>
+        <ol id="recovery-list" class="recovery-list"></ol>
+        <div class="button-row">
+          <button id="copy-recovery" type="button" class="quiet">Copy phrase</button>
+          <button id="download-recovery" type="button" class="quiet">Download phrase</button>
+        </div>
+        <div id="recovery-confirm" class="recovery-confirm">
+          <p class="muted">Confirm three words before continuing.</p>
+          <div id="recovery-checks" class="recovery-checks"></div>
+          <button id="recovery-done" type="button">I saved the phrase</button>
+        </div>
       </div>
     </section>
 
@@ -44,6 +53,7 @@
       <form id="unlock-form">
         <label for="unlock-passphrase">Passphrase</label>
         <input id="unlock-passphrase" type="password" autocomplete="current-password" required>
+        <button id="toggle-unlock-passphrase" type="button" class="quiet password-toggle">Show</button>
         <button type="submit">Unlock</button>
       </form>
       <details id="recover-details">
@@ -281,6 +291,8 @@
                     <p id="detail-meta" class="muted"></p>
                   </div>
                   <div class="button-row">
+                    <button id="copy-username" type="button" class="quiet" hidden>Copy username</button>
+                    <button id="copy-secret" type="button" class="quiet" hidden>Copy secret</button>
                     <button id="edit-credential" type="button" class="quiet">Edit</button>
                     <button id="reveal-button" type="button">Reveal secret</button>
                   </div>
@@ -665,7 +677,10 @@
       </div>
     </section>
 
-    <p id="message" class="message" role="status"></p>
+    <div id="message" class="message" role="status" aria-live="polite" aria-atomic="true" hidden>
+      <span id="message-text"></span>
+      <button id="message-close" type="button" class="message-close" aria-label="Dismiss message">×</button>
+    </div>
   </main>
 
   <footer class="footer">

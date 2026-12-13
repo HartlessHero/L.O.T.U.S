@@ -268,14 +268,13 @@ GUI listener: `127.0.0.1:8710`, never a LAN address.
 | GET/POST | `/api/agents` | list and enroll |
 | POST | `/api/agents/{id}/revoke` | revoke |
 | GET/POST | `/api/policies` | list and change |
-| GET | `/api/grants` | pending and active |
-| POST | `/api/grants/{id}/approve` | human approval |
+| GET | `/api/grants` | active and historical grants |
 | POST | `/api/grants/{id}/deny` | denial |
 | POST | `/api/grants/{id}/revoke` | early revocation |
 | GET | `/api/audit` | paginated events |
 | POST | `/api/audit/verify` | run verification |
 | POST | `/api/backup` | consistent snapshot |
-| GET | `/api/events` | SSE for pending approvals |
+| GET | `/api/events` | paginated audit events |
 
 Agent listener: Unix socket `/run/lotus-bearer/agent.sock` (mode 0660, group `lotus-agents`) by
 default; optional TCP `127.0.0.1:8711` or LAN with mutual TLS and `X25519MLKEM768`.
@@ -326,10 +325,11 @@ A denial with no event is a bug. Every action in the catalogue in
 
 ## 10. Grant and proxy flow
 
-1. Agent signs `{agent, item, mode, purpose, ttl, nonce}` and posts it.
-2. Core checks the agent is active, the policy is not `deny`, the item is not canary, and the
-   rate limits are not exceeded.
-3. `high_risk` items wait for GUI approval. Everything else may auto-issue if the policy says so.
+1. Agent signs `{agent, item, mode, purpose, ttl, nonce, issued_at}` and posts it.
+2. Core checks the agent is active, the request is fresh and its nonce has not been used, the
+   policy is not `deny`, the item is not canary, and the rate limits are not exceeded.
+3. Group membership grants access. The legacy `high_risk` field is metadata only; there is no
+   approval queue in v0.12.0.
 4. The daemon issues a signed grant with `ttl_s` and `uses_left`, audits `grant.issue`, and
    returns the grant id — not the secret.
 5. Redeem requires a fresh signature over `{grant_id, nonce}`. The daemon checks status,
@@ -347,26 +347,29 @@ denials raise an alert. Authentication failures return one uniform body and are 
 
 | Invariant | Test | Layer |
 | --- | --- | --- |
-| INV-1 deny by default | `authz_default_deny` | core policy + integration |
-| INV-2 fail closed | `audit_fail_closed` | fault-injected `fsync` failure |
-| INV-3 no plaintext leaks | `redaction_no_secret_leak` | log capture, fuzz, grep over fixtures |
-| INV-4 agent cannot admin | `agent_cannot_admin` | integration: every GUI verb on the agent socket |
-| INV-5 grant bounds | `grant_bounds` | property test over the state machine |
-| INV-6 memory hygiene | `memory_hygiene` | process flags, canary, `/proc` checks |
-| INV-7 tamper evidence | `audit_tamper_detected` | edit, reorder, delete, truncate |
-| INV-8 explicit suites | `envelope_suite_required` | parser tests |
+| INV-1 deny by default | `agent_grant_redeem_ttl_and_canary` | core policy + integration |
+| INV-2 fail closed | open: no fault-injected `fsync` test | — |
+| INV-3 no plaintext leaks | `plaintext_is_not_in_the_database_file`, `secret_bytes_debug_is_redacted` | store + redaction |
+| INV-4 agent cannot admin | open: no exhaustive agent-admin route test | — |
+| INV-5 grant bounds | `agent_grant_redeem_ttl_and_canary` | integration |
+| INV-6 memory hygiene | open: no `/proc` process-flag test | — |
+| INV-7 tamper evidence | `detects_a_one_byte_edit`, `detects_reordering`, `detects_truncation_with_a_checkpoint` | audit verifier |
+| INV-8 explicit suites | `rejects_unknown_suite` | parser tests |
 | INV-9 reviewed crypto | dependency review | `cargo-deny`, `cargo-audit` |
-| INV-10 signer state | `signer_state_rollback_refused` | deferred: no stateful signer in v1; trait only |
-| INV-11 offline verify | `audit_offline_verify` | `lotus-verify` bundle test |
-| INV-12 reproducible release | `reproducible_build` | CI builds twice, compares hashes |
-| INV-13 locked serves nothing | `locked_vault_serves_nothing` | integration with a locked daemon |
-| INV-14 restore monotonic | `restore_state_monotonic` | backup/restore drill |
-| INV-15 uniform auth failure | `auth_failure_uniform` | integration, timing and body comparison |
+| INV-10 signer state | open: no stateful signer in v1 | — |
+| INV-11 offline verify | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` | `lotus-verify` bundle test |
+| INV-12 reproducible release | open: no CI reproducible-build job | — |
+| INV-13 locked serves nothing | `locked_daemon_refuses_item_paths` | integration with a locked daemon |
+| INV-14 restore monotonic | `restore_refuses_an_older_audit_head` | backup/restore drill |
+| INV-15 uniform auth failure | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` | integration |
+
+Rows marked **open** are known gaps, not passing guarantees.
 
 CI stages, in order: `fmt` → `clippy -D warnings` → unit → integration → `cargo-deny` →
-`cargo-audit` → SBOM → reproducible build. Nightly: `cargo-fuzz` (audit, envelope, API body)
+`cargo-audit` → SBOM. Nightly: `cargo-fuzz` (audit, envelope, API body)
 and `cargo-mutants` on authz and audit. Every release: kill -9 during append and during item
-write, then a restore drill.
+write, then a restore drill. A reproducible-build job and a signed-release process are not yet
+implemented.
 
 ## 12. Milestone acceptance
 
@@ -491,7 +494,8 @@ limit and swap before a deployment is declared ready.
 
 Every v1 invariant has a passing test in CI. INV-10 is the exception and is not claimed: no
 stateful signer ships in v1, only the `Signer` trait. The restore drill refuses rollback. The
-release is reproducible and signed, with an SBOM. `lotus-verify` validates an exported bundle
+release is reproducible and signed, with an SBOM. Those release properties are not yet
+implemented; this section describes the intended v1 bar, not the current 0.12.0 build. `lotus-verify` validates an exported bundle
 without the daemon. The threat model has had an external review, and the GUI and agent API have
 had a penetration test. The user guide, agent integration guide and audit verification guide are
 written.

@@ -23,9 +23,9 @@ pub mod store;
 pub mod vault;
 
 pub use agent::{
-    Agent, AgentKey, AgentRequest, AgentStatus, ExecRequest, Grant, GrantMode, GrantStatus, Policy,
-    ProxyPolicy, ProxyRequest, RedeemRequest, SignedAgentRequest, SignedExecRequest,
-    SignedProxyRequest, SignedRedeemRequest, verify as verify_agent_signature,
+    Agent, AgentAuthProof, AgentKey, AgentRequest, AgentStatus, ExecRequest, Grant, GrantMode,
+    GrantStatus, Policy, ProxyPolicy, ProxyRequest, RedeemRequest, SignedAgentRequest,
+    SignedExecRequest, SignedProxyRequest, SignedRedeemRequest, verify as verify_agent_signature,
 };
 pub use audit::{
     ActorType, AuditEvent, AuditKey, AuditLog, Decision, DetailValue, EventInput, Source, Surface,

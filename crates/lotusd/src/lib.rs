@@ -9,7 +9,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
@@ -33,10 +33,10 @@ use tokio::net::{TcpListener, UnixStream};
 use tower::ServiceExt;
 
 use lotus_core::{
-    ActorType, AgentKey, AgentStatus, AuditLog, BackupConfig, BackupFrequency, BackupStatus,
-    Decision, EventInput, Grant, GrantMode, GrantStatus, ItemId, ItemPayload, ItemType, KdfParams,
-    ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
-    SignedRedeemRequest, Store, StoreError, Surface, VaultKey, create_bundle,
+    ActorType, AgentAuthProof, AgentKey, AgentStatus, AuditLog, BackupConfig, BackupFrequency,
+    BackupStatus, Decision, EventInput, Grant, GrantMode, GrantStatus, ItemId, ItemPayload,
+    ItemType, KdfParams, ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest,
+    SignedProxyRequest, SignedRedeemRequest, Store, StoreError, Surface, VaultKey, create_bundle,
     verify_agent_signature,
 };
 
@@ -295,6 +295,7 @@ struct Inner {
     data_dir: PathBuf,
     kdf: KdfParams,
     attempts: HashMap<String, Vec<Instant>>,
+    seen_nonces: HashMap<String, Instant>,
     canary_alerts: u64,
     tls_bind: Option<SocketAddr>,
     tls_handle: Option<axum_server::Handle>,
@@ -307,6 +308,7 @@ pub struct AppState {
     allowed_hosts: Arc<Vec<String>>,
     allowed_origins: Arc<Vec<String>>,
     exec_socket: Arc<PathBuf>,
+    internal_token: Arc<String>,
 }
 
 impl AppState {
@@ -353,6 +355,7 @@ impl AppState {
                 data_dir: config.data_dir,
                 kdf: config.kdf,
                 attempts: HashMap::new(),
+                seen_nonces: HashMap::new(),
                 canary_alerts: 0,
                 tls_bind: None,
                 tls_handle: None,
@@ -361,6 +364,7 @@ impl AppState {
             allowed_hosts: Arc::new(allowed_hosts),
             allowed_origins: Arc::new(allowed_origins),
             exec_socket: Arc::new(exec_socket),
+            internal_token: Arc::new(random_token(32)),
         })
     }
 
@@ -566,6 +570,9 @@ async fn setup(
     }
 
     let mut inner = state.lock_inner();
+    if !allow_attempt(&mut inner, "gui:setup") {
+        return Err(api_error(StatusCode::TOO_MANY_REQUESTS, "rate limited"));
+    }
     if inner.initialized {
         return Err(api_error(StatusCode::CONFLICT, "vault already initialized"));
     }
@@ -595,16 +602,29 @@ async fn setup(
     )?;
     inner.audit = Some(audit);
     inner.signing_key = Some(signing_key);
+    let token = random_token(32);
+    let csrf = random_token(32);
+    inner.session = Some(Session {
+        token: token.clone(),
+        csrf: csrf.clone(),
+    });
+    inner.vault = Some(vault);
+    inner.last_activity = Instant::now();
+    inner.attempts.remove("gui:setup");
 
-    Ok((
+    let mut response = (
         StatusCode::CREATED,
         Json(json!({
             "ok": true,
             "initialized": true,
-            "recovery_phrase": recovery_phrase
+            "recovery_phrase": recovery_phrase,
+            "csrf_token": csrf,
+            "idle_seconds": inner.idle.as_secs()
         })),
     )
-        .into_response())
+        .into_response();
+    set_session_cookie(&mut response, &token, inner.idle);
+    Ok(response)
 }
 
 async fn unlock(
@@ -615,6 +635,10 @@ async fn unlock(
     check_login(&headers, &state)?;
 
     let mut inner = state.lock_inner();
+    if !allow_attempt(&mut inner, "gui:unlock") {
+        record_preauth_failure(&inner.data_dir, "rate_limit");
+        return Err(api_error(StatusCode::TOO_MANY_REQUESTS, "rate limited"));
+    }
     if !inner.initialized {
         return Err(api_error(StatusCode::CONFLICT, "vault is not initialized"));
     }
@@ -622,6 +646,7 @@ async fn unlock(
     let vault = match inner.store.unlock(request.passphrase.as_bytes()) {
         Ok(vault) => vault,
         Err(_) => {
+            record_preauth_failure(&inner.data_dir, "bad_passphrase");
             if let Some(audit) = inner.audit.as_mut() {
                 let _ = audit_event(
                     audit,
@@ -656,6 +681,7 @@ async fn unlock(
     });
     inner.vault = Some(vault);
     inner.last_activity = Instant::now();
+    inner.attempts.remove("gui:unlock");
 
     let mut response = Json(json!({
         "ok": true,
@@ -738,6 +764,7 @@ async fn recover(
     });
     inner.vault = Some(vault);
     inner.last_activity = Instant::now();
+    inner.attempts.remove("gui:unlock");
 
     let mut response = Json(json!({
         "ok": true,
@@ -2819,6 +2846,36 @@ async fn agent_enroll_request(
         &request.nonce,
     );
     let mut inner = state.lock_inner();
+    if !allow_attempt(&mut inner, "enroll:request") {
+        audit_optional(
+            &mut inner,
+            "agent.enrollment_request",
+            Decision::Deny,
+            Some("rate_limit"),
+            None,
+        )?;
+        return Err(api_error(StatusCode::TOO_MANY_REQUESTS, "rate limited"));
+    }
+    let pending = inner
+        .store
+        .list_agent_enrollments()
+        .map_err(|error| internal(&error))?
+        .into_iter()
+        .filter(|enrollment| enrollment.status == "pending")
+        .count();
+    if pending >= 32 {
+        audit_optional(
+            &mut inner,
+            "agent.enrollment_request",
+            Decision::Deny,
+            Some("pending_cap"),
+            None,
+        )?;
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pending enrollments",
+        ));
+    }
     let enrollment = inner
         .store
         .create_agent_enrollment(
@@ -2983,9 +3040,8 @@ async fn agent_unlock_groups(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let agent_id = agent_header(&headers)?;
     let inner = state.lock_inner();
-    active_agent(&inner, &agent_id)?;
+    let agent_id = signed_agent(&state, &inner, &headers, "GET", "/agent/unlock/groups")?;
     let wraps = inner
         .store
         .list_agent_unlock_wraps(&agent_id)
@@ -3010,9 +3066,9 @@ async fn agent_unlock_group(
     headers: HeaderMap,
     AxumPath(group_id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    let agent_id = agent_header(&headers)?;
     let inner = state.lock_inner();
-    active_agent(&inner, &agent_id)?;
+    let path = format!("/agent/unlock/{group_id}");
+    let agent_id = signed_agent(&state, &inner, &headers, "GET", &path)?;
     let wraps = inner
         .store
         .list_agent_unlock_wraps(&agent_id)
@@ -3036,10 +3092,9 @@ async fn agent_unlock(
     headers: HeaderMap,
     Json(request): Json<AgentUnlockRequest>,
 ) -> Result<Response, ApiError> {
-    let agent_id = agent_header(&headers)?;
     let mut inner = state.lock_inner();
     maybe_autolock(&mut inner);
-    active_agent(&inner, &agent_id)?;
+    let agent_id = signed_agent(&state, &inner, &headers, "POST", "/agent/unlock")?;
     let group_key = hex::decode(&request.group_key)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid group key"))?;
     if group_key.len() != lotus_core::aead::KEY_LEN {
@@ -3085,10 +3140,9 @@ async fn agent_items(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let agent_id = agent_header(&headers)?;
     let mut inner = state.lock_inner();
     maybe_autolock(&mut inner);
-    active_agent(&inner, &agent_id)?;
+    let agent_id = signed_agent(&state, &inner, &headers, "GET", "/agent/items")?;
     let rows = {
         let vault = inner
             .vault
@@ -3145,9 +3199,11 @@ async fn agent_events(
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
-    let agent_id = agent_header(&headers)?;
     let inner = state.lock_inner();
-    active_agent(&inner, &agent_id)?;
+    let agent_id = signed_agent(&state, &inner, &headers, "GET", "/agent/events")?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
     let audit_dir = inner.data_dir.join("audit").join("segments");
     drop(inner);
 
@@ -3284,11 +3340,10 @@ async fn agent_mcp(
         return Ok(Json(json!({"jsonrpc": "2.0", "id": id, "result": {}})).into_response());
     }
 
-    let agent_id = agent_header(&headers)?;
-    {
+    let agent_id = {
         let inner = state.lock_inner();
-        active_agent(&inner, &agent_id)?;
-    }
+        signed_agent(&state, &inner, &headers, "POST", "/agent/mcp")?
+    };
 
     if method == "initialize" {
         return Ok(Json(json!({
@@ -3336,7 +3391,8 @@ async fn agent_mcp(
     let mut builder = Request::builder()
         .method(http_method.clone())
         .uri(path)
-        .header("x-lotus-agent", &agent_id);
+        .header("x-lotus-agent", &agent_id)
+        .header("x-lotus-internal", state.internal_token.as_str());
     let bytes = if http_method == Method::POST {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
         serde_json::to_vec(&body).map_err(|error| internal(&error))?
@@ -3409,6 +3465,78 @@ fn agent_header(headers: &HeaderMap) -> Result<String, ApiError> {
         .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))
 }
 
+const AGENT_AUTH_WINDOW_SECS: i64 = 60;
+
+fn now_unix() -> Result<i64, ApiError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .map_err(|_| internal(&"clock"))
+}
+
+/// Authenticate an agent route that has no signed request body. The proof is
+/// signed over the method, exact path, issue time and nonce, so a signature
+/// captured on one route cannot be replayed on another. The daemon's own MCP
+/// router uses a process-local token instead of a second signature because the
+/// outer `/agent/mcp` request has already been authenticated.
+fn signed_agent(
+    state: &AppState,
+    inner: &Inner,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> Result<String, ApiError> {
+    let agent_id = agent_header(headers)?;
+
+    if let Some(token) = headers
+        .get("x-lotus-internal")
+        .and_then(|value| value.to_str().ok())
+    {
+        if constant_eq(token, state.internal_token.as_str()) {
+            active_agent(inner, &agent_id)?;
+            return Ok(agent_id);
+        }
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+
+    let issued_at = headers
+        .get("x-lotus-agent-issued-at")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+    let now = now_unix()?;
+    if (now - issued_at).abs() > AGENT_AUTH_WINDOW_SECS {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+
+    let nonce = headers
+        .get("x-lotus-agent-nonce")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| (8..=128).contains(&value.len()))
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+    let signature = headers
+        .get("x-lotus-agent-signature")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+
+    let agent = inner
+        .store
+        .get_agent(&agent_id)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+    active_agent(inner, &agent_id)?;
+    let proof = AgentAuthProof {
+        agent_id: agent_id.clone(),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        issued_at,
+        nonce: nonce.to_owned(),
+    };
+    if !verify_agent_signature(&agent.public_key, &proof, signature) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    Ok(agent_id)
+}
+
 async fn agent_whoami(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3466,6 +3594,22 @@ async fn agent_request(
             "auth.failure",
             Decision::Deny,
             Some("signature"),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    if let Err(reason) = accept_agent_request(
+        &mut inner,
+        &agent_id,
+        &signed.request.nonce,
+        signed.request.issued_at,
+    ) {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "grant.request",
+            Decision::Deny,
+            Some(reason),
             None,
         )?;
         return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
@@ -3648,6 +3792,22 @@ async fn agent_redeem(
             "grant.redeem",
             Decision::Deny,
             Some("authentication"),
+            Some(format!("grant:{}", signed.request.grant_id)),
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    if let Err(reason) = accept_agent_request(
+        &mut inner,
+        &agent_id,
+        &signed.request.nonce,
+        signed.request.issued_at,
+    ) {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "grant.redeem",
+            Decision::Deny,
+            Some(reason),
             Some(format!("grant:{}", signed.request.grant_id)),
         )?;
         return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
@@ -4060,6 +4220,22 @@ async fn agent_proxy(
             )?;
             return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
         }
+        if let Err(reason) = accept_agent_request(
+            &mut inner,
+            &agent_id,
+            &signed.request.nonce,
+            signed.request.issued_at,
+        ) {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "proxy.request",
+                Decision::Deny,
+                Some(reason),
+                None,
+            )?;
+            return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+        }
 
         let grant = inner
             .store
@@ -4368,6 +4544,76 @@ fn allow_attempt(inner: &mut Inner, agent_id: &str) -> bool {
     true
 }
 
+const AGENT_REQUEST_WINDOW_SECS: i64 = 60;
+
+/// Reject a replayed or stale signed request before it can mint a grant. The
+/// nonce is tracked for twice the acceptance window so a request cannot become
+/// valid again simply because the clock moved.
+fn accept_agent_request(
+    inner: &mut Inner,
+    agent_id: &str,
+    nonce: &str,
+    issued_at: i64,
+) -> Result<(), &'static str> {
+    if !(8..=128).contains(&nonce.len()) {
+        return Err("nonce");
+    }
+    let now = now_unix().map_err(|_| "clock")?;
+    if (now - issued_at).abs() > AGENT_REQUEST_WINDOW_SECS {
+        return Err("stale");
+    }
+    let key = format!("{agent_id}:{nonce}");
+    let cutoff = Duration::from_secs((AGENT_REQUEST_WINDOW_SECS * 2) as u64);
+    inner.seen_nonces.retain(|_, seen| seen.elapsed() < cutoff);
+    if inner.seen_nonces.contains_key(&key) {
+        return Err("replay");
+    }
+    inner.seen_nonces.insert(key, Instant::now());
+    Ok(())
+}
+
+/// Record an authentication failure before the vault has been unlocked. The
+/// normal audit chain needs the vault's audit key, which is intentionally not
+/// available yet, so this is a small independent hash-chained JSONL file.
+fn record_preauth_failure(data_dir: &Path, reason: &str) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let path = data_dir.join("preauth.jsonl");
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let seq = existing.lines().count() as u64 + 1;
+    let prev_hash = existing
+        .lines()
+        .last()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|value| value.get("hash").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "0".repeat(64));
+    let mut event = json!({
+        "seq": seq,
+        "ts": now_rfc3339().unwrap_or_else(|_| "unknown".into()),
+        "action": "auth.failure",
+        "decision": "deny",
+        "reason": reason,
+        "prev_hash": prev_hash,
+    });
+    let hash = hex::encode(Sha256::digest(lotus_core::audit::canonical_json(&event)));
+    event["hash"] = json!(hash);
+    let Ok(line) = serde_json::to_string(&event) else {
+        eprintln!("pre-auth audit serialization failed");
+        return;
+    };
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true).mode(0o600);
+    match options.open(&path) {
+        Ok(mut file) => {
+            if let Err(error) = writeln!(file, "{line}").and_then(|_| file.sync_data()) {
+                eprintln!("pre-auth audit write failed: {error}");
+            }
+        }
+        Err(error) => eprintln!("pre-auth audit open failed: {error}"),
+    }
+}
+
 fn audit_agent(
     inner: &mut Inner,
     agent_id: &str,
@@ -4522,6 +4768,9 @@ fn lock_now(inner: &mut Inner, reason: &str) {
     inner.vault = None;
     inner.session = None;
     inner.signing_key = None;
+    // AuditLog owns the audit signing key. Keep it only while the vault is
+    // unlocked so a locked process holds no signing key material.
+    inner.audit = None;
 }
 
 fn audit_optional(
@@ -4854,6 +5103,38 @@ mod tests {
 
     fn authed(request: HttpRequest<Body>, cookie: &str, csrf: &str) -> HttpRequest<Body> {
         add_header(add_header(request, "cookie", cookie), CSRF_HEADER, csrf)
+    }
+
+    fn with_agent_auth(
+        request: HttpRequest<Body>,
+        agent_id: &str,
+        key: &AgentKey,
+        method: &str,
+        path: &str,
+    ) -> HttpRequest<Body> {
+        let issued_at = now_unix().expect("clock");
+        let nonce = "test-agent-auth-nonce";
+        let proof = AgentAuthProof {
+            agent_id: agent_id.into(),
+            method: method.into(),
+            path: path.into(),
+            issued_at,
+            nonce: nonce.into(),
+        };
+        let signature = key.sign(&proof).expect("agent proof");
+        add_header(
+            add_header(
+                add_header(
+                    add_header(request, "x-lotus-agent-issued-at", issued_at.to_string()),
+                    "x-lotus-agent-nonce",
+                    nonce,
+                ),
+                "x-lotus-agent-signature",
+                signature,
+            ),
+            "x-lotus-agent",
+            agent_id,
+        )
     }
 
     async fn body(response: Response) -> Value {
@@ -5291,10 +5572,12 @@ mod tests {
         let response = gui.clone().oneshot(lock).await.expect("lock");
         assert_eq!(response.status(), StatusCode::OK);
 
-        let groups = add_header(
+        let groups = with_agent_auth(
             request(Method::GET, "/agent/unlock/groups", None),
-            "x-lotus-agent",
             &agent_id,
+            &signing,
+            "GET",
+            "/agent/unlock/groups",
         );
         let response = agent_api.clone().oneshot(groups).await.expect("wraps");
         assert_eq!(response.status(), StatusCode::OK);
@@ -5317,14 +5600,16 @@ mod tests {
         )
         .expect("group key");
 
-        let unlock = add_header(
+        let unlock = with_agent_auth(
             request(
                 Method::POST,
                 "/agent/unlock",
                 Some(json!({"group_id": group_id, "group_key": hex::encode(group_key)})),
             ),
-            "x-lotus-agent",
             &agent_id,
+            &signing,
+            "POST",
+            "/agent/unlock",
         );
         let response = agent_api.clone().oneshot(unlock).await.expect("unlock");
         assert_eq!(response.status(), StatusCode::OK);
@@ -5341,6 +5626,7 @@ mod tests {
             purpose: "test".into(),
             ttl_s: 60,
             nonce: "abcdefabcdefabcdefabcdefabcdef12".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let signature = signing.sign(&req).expect("sign request");
         let request = add_header(
@@ -5364,9 +5650,9 @@ mod tests {
     async fn agent_outside_its_season_is_refused() {
         let (state, _dir) = state_with(Duration::from_secs(900));
         let agent_api = agent_router(state.clone());
+        let key = AgentKey::generate();
         let agent = {
             let inner = state.lock_inner();
-            let key = AgentKey::generate();
             inner
                 .store
                 .create_agent("seasonal", &key.verifying_key_hex())
@@ -5388,15 +5674,243 @@ mod tests {
             .store
             .set_agent_season(&season)
             .expect("season");
-        let request = add_header(
+        let request = with_agent_auth(
             request(Method::GET, "/agent/items", None),
-            "x-lotus-agent",
             &agent.id,
+            &key,
+            "GET",
+            "/agent/items",
         );
         let response = agent_api.oneshot(request).await.expect("items");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body = body(response).await;
         assert_eq!(body["error"], "agent is outside its season");
+    }
+
+    #[tokio::test]
+    async fn agent_reads_require_signature() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let agent_api = agent_router(state.clone());
+        let key = AgentKey::generate();
+        let agent = {
+            let inner = state.lock_inner();
+            inner
+                .store
+                .create_agent("unsigned", &key.verifying_key_hex())
+                .expect("agent")
+        };
+        let unsigned = |method: Method, path: &str, body: Option<Value>| {
+            add_header(request(method, path, body), "x-lotus-agent", &agent.id)
+        };
+        for (method, path) in [
+            (Method::GET, "/agent/items"),
+            (Method::GET, "/agent/events"),
+            (Method::GET, "/agent/unlock/groups"),
+            (Method::GET, "/agent/unlock/group-id"),
+        ] {
+            let response = agent_api
+                .clone()
+                .oneshot(unsigned(method, path, None))
+                .await
+                .expect("unsigned read");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let unlock = unsigned(
+            Method::POST,
+            "/agent/unlock",
+            Some(json!({"group_id": "group-id", "group_key": "00"})),
+        );
+        let response = agent_api.clone().oneshot(unlock).await.expect("unlock");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let mcp = unsigned(
+            Method::POST,
+            "/agent/mcp",
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})),
+        );
+        let response = agent_api.oneshot(mcp).await.expect("mcp");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn agent_signature_is_route_bound() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let agent_api = agent_router(state.clone());
+        let key = AgentKey::generate();
+        let other = AgentKey::generate();
+        let agent = {
+            let inner = state.lock_inner();
+            inner
+                .store
+                .create_agent("bound", &key.verifying_key_hex())
+                .expect("agent")
+        };
+        let signed = with_agent_auth(
+            request(Method::GET, "/agent/unlock/groups", None),
+            &agent.id,
+            &key,
+            "GET",
+            "/agent/unlock/groups",
+        );
+        let signed_headers = signed.headers().clone();
+        let response = agent_api
+            .clone()
+            .oneshot(signed)
+            .await
+            .expect("signed route");
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let mut wrong_route = request(Method::GET, "/agent/items", None);
+        *wrong_route.headers_mut() = signed_headers;
+        let response = agent_api
+            .clone()
+            .oneshot(wrong_route)
+            .await
+            .expect("replayed route");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let signed_by_other = with_agent_auth(
+            request(Method::GET, "/agent/unlock/groups", None),
+            &agent.id,
+            &other,
+            "GET",
+            "/agent/unlock/groups",
+        );
+        let response = agent_api.oneshot(signed_by_other).await.expect("other key");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn agent_request_replay_is_refused() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let mut inner = state.lock_inner();
+        let now = now_unix().expect("clock");
+        assert!(
+            accept_agent_request(&mut inner, "agent-a", "nonce-replay-1", now).is_ok(),
+            "first request should be accepted"
+        );
+        assert_eq!(
+            accept_agent_request(&mut inner, "agent-a", "nonce-replay-1", now),
+            Err("replay")
+        );
+    }
+
+    #[test]
+    fn agent_request_outside_window_is_refused() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let mut inner = state.lock_inner();
+        let now = now_unix().expect("clock");
+        assert_eq!(
+            accept_agent_request(&mut inner, "agent-a", "nonce-stale-1", now - 120),
+            Err("stale")
+        );
+    }
+
+    #[test]
+    fn lock_drops_the_audit_key() {
+        let (state, dir) = state_with(Duration::from_secs(900));
+        let audit = AuditLog::create(dir.path().join("audit"), lotus_core::AuditKey::generate())
+            .expect("audit");
+        {
+            let mut inner = state.lock_inner();
+            inner.audit = Some(audit);
+        }
+        {
+            let mut inner = state.lock_inner();
+            lock_now(&mut inner, "test");
+            assert!(inner.audit.is_none(), "locked daemon retains AuditLog");
+            assert!(inner.vault.is_none());
+            assert!(inner.signing_key.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn unlock_failures_are_rate_limited_and_logged_before_first_unlock() {
+        let (state, dir) = state_with(Duration::from_secs(900));
+        let app = router(state);
+        let (cookie, csrf) = login_tokens(&app).await;
+
+        let lock = authed(request(Method::POST, "/api/lock", None), &cookie, &csrf);
+        let response = app.clone().oneshot(lock).await.expect("lock");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let status = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/status", None))
+            .await
+            .expect("status");
+        let login_csrf = body(status).await["login_csrf"]
+            .as_str()
+            .expect("login csrf")
+            .to_owned();
+
+        let bad_unlock = || {
+            add_header(
+                request(
+                    Method::POST,
+                    "/api/unlock",
+                    Some(json!({"passphrase": "definitely not the passphrase"})),
+                ),
+                CSRF_HEADER,
+                &login_csrf,
+            )
+        };
+        for attempt in 1..=10 {
+            let response = app
+                .clone()
+                .oneshot(bad_unlock())
+                .await
+                .expect("failed unlock");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt}"
+            );
+        }
+        let response = app.oneshot(bad_unlock()).await.expect("rate limited");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let preauth = std::fs::read_to_string(dir.path().join("preauth.jsonl"))
+            .expect("pre-auth log exists before first unlock");
+        assert!(preauth.contains("\"reason\":\"bad_passphrase\""));
+        assert!(preauth.lines().count() >= 10);
+    }
+
+    #[tokio::test]
+    async fn enrollment_requests_are_rate_limited() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let agent_api = agent_router(state);
+        for attempt in 1..=10 {
+            let signing = AgentKey::generate();
+            let kem = lotus_core::kem::AgentKemKey::generate();
+            let body = json!({
+                "name": format!("rate-agent-{attempt}"),
+                "public_key": signing.verifying_key_hex(),
+                "kem_public_key": kem.public_key_hex(),
+                "nonce": format!("rate-nonce-{attempt:016}")
+            });
+            let response = agent_api
+                .clone()
+                .oneshot(request(Method::POST, "/agent/enroll/request", Some(body)))
+                .await
+                .expect("enrollment");
+            assert_eq!(response.status(), StatusCode::CREATED, "attempt {attempt}");
+        }
+        let signing = AgentKey::generate();
+        let kem = lotus_core::kem::AgentKemKey::generate();
+        let response = agent_api
+            .oneshot(request(
+                Method::POST,
+                "/agent/enroll/request",
+                Some(json!({
+                    "name": "rate-agent-11",
+                    "public_key": signing.verifying_key_hex(),
+                    "kem_public_key": kem.public_key_hex(),
+                    "nonce": "rate-nonce-000000000011"
+                })),
+            ))
+            .await
+            .expect("rate limited enrollment");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
@@ -5414,7 +5928,7 @@ mod tests {
     #[tokio::test]
     async fn unlock_list_reveal_lock_round_trip() {
         let (state, _dir) = state_with(Duration::from_secs(900));
-        let app = router(state);
+        let app = router(state.clone());
         let (cookie, csrf) = login_tokens(&app).await;
 
         let create = authed(
@@ -5459,6 +5973,12 @@ mod tests {
         let lock = authed(request(Method::POST, "/api/lock", None), &cookie, &csrf);
         let response = app.clone().oneshot(lock).await.expect("lock");
         assert_eq!(response.status(), StatusCode::OK);
+        {
+            let inner = state.lock_inner();
+            assert!(inner.vault.is_none());
+            assert!(inner.audit.is_none(), "locked daemon retains AuditLog");
+            assert!(inner.signing_key.is_none());
+        }
 
         let reveal = authed(
             request(Method::POST, &format!("/api/items/{item_id}/reveal"), None),
@@ -5626,6 +6146,7 @@ mod tests {
                 purpose: "integration test".into(),
                 ttl_s,
                 nonce: nonce.to_owned(),
+                issued_at: now_unix().expect("clock"),
             };
             let signature = agent_key.sign(&request).unwrap();
             SignedAgentRequest { request, signature }
@@ -5682,6 +6203,7 @@ mod tests {
             agent_id: agent_id.clone(),
             grant_id: grant_id.clone(),
             nonce: "redeem-1".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let redeem_signature = agent_key.sign(&redeem_request).unwrap();
         let redeem = SignedRedeemRequest {
@@ -5701,6 +6223,7 @@ mod tests {
                 agent_id: agent_id.clone(),
                 grant_id: grant_id.clone(),
                 nonce: "redeem-2".into(),
+                issued_at: now_unix().expect("clock"),
             },
             signature: String::new(),
         };
@@ -5731,6 +6254,7 @@ mod tests {
             agent_id: agent_id.clone(),
             grant_id: ttl_grant,
             nonce: "redeem-ttl".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let ttl_redeem = SignedRedeemRequest {
             signature: agent_key.sign(&ttl_request).unwrap(),
@@ -5779,6 +6303,7 @@ mod tests {
             purpose: "canary test".into(),
             ttl_s: 60,
             nonce: "nonce-canary".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let canary_signed = SignedAgentRequest {
             signature: agent_key.sign(&canary_request).unwrap(),
@@ -5893,6 +6418,7 @@ mod tests {
             purpose: "proxy test".into(),
             ttl_s: 60,
             nonce: "proxy-grant".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let signed = SignedAgentRequest {
             signature: agent_key.sign(&request_grant).unwrap(),
@@ -5922,6 +6448,7 @@ mod tests {
             url: format!("http://127.0.0.1:{}/echo", address.port()),
             body: Some("hello".into()),
             nonce: "proxy-call".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let signed_proxy = SignedProxyRequest {
             signature: agent_key.sign(&proxy_request).unwrap(),
@@ -5948,6 +6475,7 @@ mod tests {
             url: format!("http://127.0.0.1:{}/echo", address.port()),
             body: None,
             nonce: "proxy-replay".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let replay = SignedProxyRequest {
             signature: agent_key.sign(&replay_request).unwrap(),
@@ -6030,15 +6558,17 @@ mod tests {
             purpose: "parity".into(),
             ttl_s: 60,
             nonce: "parity-rest".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let signed = SignedAgentRequest {
             signature: key.sign(&agent_request).unwrap(),
             request: agent_request,
         };
+        let signed_json = json!(signed);
         let response = agent_api
             .clone()
             .oneshot(add_header(
-                request(Method::POST, "/agent/request", Some(json!(signed))),
+                request(Method::POST, "/agent/request", Some(signed_json.clone())),
                 "x-lotus-agent",
                 &agent_id,
             ))
@@ -6046,8 +6576,50 @@ mod tests {
             .expect("request");
         assert_eq!(response.status(), StatusCode::OK);
 
-        let agent_get =
-            |path: &str| add_header(request(Method::GET, path, None), "x-lotus-agent", &agent_id);
+        let response = agent_api
+            .clone()
+            .oneshot(add_header(
+                request(Method::POST, "/agent/request", Some(signed_json)),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("replayed request");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let old_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Grant,
+            purpose: "stale".into(),
+            ttl_s: 60,
+            nonce: "outside-window".into(),
+            issued_at: now_unix().expect("clock") - 120,
+        };
+        let old_signed = SignedAgentRequest {
+            signature: key.sign(&old_request).unwrap(),
+            request: old_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(add_header(
+                request(Method::POST, "/agent/request", Some(json!(old_signed))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("stale request");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let agent_get = |path: &str| {
+            with_agent_auth(
+                request(Method::GET, path, None),
+                &agent_id,
+                &key,
+                "GET",
+                path,
+            )
+        };
         let response = agent_api
             .clone()
             .oneshot(agent_get("/agent/items"))
@@ -6095,6 +6667,7 @@ mod tests {
             purpose: "no policy".into(),
             ttl_s: 60,
             nonce: "other-denied".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let other_signed = SignedAgentRequest {
             signature: other_key.sign(&other_request).unwrap(),
@@ -6112,10 +6685,12 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let response = agent_api
             .clone()
-            .oneshot(add_header(
+            .oneshot(with_agent_auth(
                 request(Method::GET, "/agent/events", None),
-                "x-lotus-agent",
                 &other_id,
+                &other_key,
+                "GET",
+                "/agent/events",
             ))
             .await
             .expect("other events");
@@ -6127,10 +6702,12 @@ mod tests {
         }
 
         let mcp = |value: Value| {
-            add_header(
+            with_agent_auth(
                 request(Method::POST, "/agent/mcp", Some(value)),
-                "x-lotus-agent",
                 &agent_id,
+                &key,
+                "POST",
+                "/agent/mcp",
             )
         };
         let response = agent_api
@@ -6214,6 +6791,7 @@ mod tests {
             purpose: "mcp parity".into(),
             ttl_s: 60,
             nonce: "parity-mcp".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let signed = SignedAgentRequest {
             signature: key.sign(&mcp_request).unwrap(),
@@ -6235,6 +6813,7 @@ mod tests {
             agent_id: agent_id.clone(),
             grant_id,
             nonce: "mcp-redeem".into(),
+            issued_at: now_unix().expect("clock"),
         };
         let signed_redeem = lotus_core::agent::SignedRedeemRequest {
             signature: key.sign(&redeem).unwrap(),
@@ -6279,11 +6858,33 @@ mod tests {
         );
         let response = gui.clone().oneshot(setup).await.expect("setup");
         assert_eq!(response.status(), StatusCode::CREATED);
+        let setup_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("setup cookie")
+            .to_str()
+            .expect("cookie text")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
         let setup_body = body(response).await;
+        let setup_csrf = setup_body["csrf_token"]
+            .as_str()
+            .expect("setup csrf")
+            .to_owned();
         let phrase = setup_body["recovery_phrase"]
             .as_str()
             .expect("recovery phrase");
         assert_eq!(phrase.split_whitespace().count(), 24);
+
+        let lock = authed(
+            request(Method::POST, "/api/lock", None),
+            &setup_cookie,
+            &setup_csrf,
+        );
+        let response = gui.clone().oneshot(lock).await.expect("lock");
+        assert_eq!(response.status(), StatusCode::OK);
 
         let recover = add_header(
             request(

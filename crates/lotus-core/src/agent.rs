@@ -151,12 +151,25 @@ pub struct AgentRequest {
     pub purpose: String,
     pub ttl_s: u64,
     pub nonce: String,
+    pub issued_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedAgentRequest {
     pub request: AgentRequest,
     pub signature: String,
+}
+
+/// Proof of possession for an agent route that has no signed request body.
+/// The signature is bound to the HTTP method and exact path so a proof
+/// captured for one route cannot be replayed against another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuthProof {
+    pub agent_id: String,
+    pub method: String,
+    pub path: String,
+    pub issued_at: i64,
+    pub nonce: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +200,7 @@ pub struct RedeemRequest {
     pub agent_id: String,
     pub grant_id: String,
     pub nonce: String,
+    pub issued_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +212,7 @@ pub struct ProxyRequest {
     #[serde(default)]
     pub body: Option<String>,
     pub nonce: String,
+    pub issued_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +323,7 @@ mod tests {
             purpose: "test".into(),
             ttl_s: 60,
             nonce: "nonce-1".into(),
+            issued_at: 0,
         };
         let signature = key.sign(&request).unwrap();
         assert!(verify(&key.verifying_key_hex(), &request, &signature));

@@ -70,25 +70,26 @@ Rules:
 
 ## 5. Invariants
 
-Each invariant is a property test or an integration test. CI fails if the test is missing.
+Each invariant names its current test, or an explicit **open** status where no test exists. CI fails if a
+named test is missing; an open row is a known gap, not a passing guarantee.
 
 | ID | Invariant | Verified by |
 | --- | --- | --- |
-| INV-1 | Deny by default: an item with no policy granting the caller is unreadable, and an unknown action is refused. | `authz_default_deny` |
-| INV-2 | Fail closed: if the audit record cannot be durably written, the action is not performed. | `audit_fail_closed` (fault-injected fsync failure) |
-| INV-3 | No plaintext secret appears in logs, errors, metrics, panic messages or core dumps. | `redaction_no_secret_leak`, fuzz + grep over fixtures |
-| INV-4 | Only the GUI surface can unlock, lock, change policy, or approve. The agent surface can do none of these. | `agent_cannot_admin` |
-| INV-5 | Every agent action is scoped to one item (or group), one mode, a TTL and a use count. | `grant_bounds` |
-| INV-6 | Keys are held in mlocked memory, zeroized on drop, never swapped, and core dumps are disabled. | `memory_hygiene` (process flags + canary) |
-| INV-7 | The audit log is append-only and hash-chained; any edit, deletion or reorder is detectable. | `audit_tamper_detected` |
-| INV-8 | Every ciphertext carries a suite identifier and parameters; no implicit algorithm. | `envelope_suite_required` |
+| INV-1 | Deny by default: an item with no policy granting the caller is unreadable, and an unknown action is refused. | `agent_grant_redeem_ttl_and_canary` |
+| INV-2 | Fail closed: if the audit record cannot be durably written, the action is not performed. | open: no fault-injected `fsync` test |
+| INV-3 | No plaintext secret appears in logs, errors, metrics, panic messages or core dumps. | `plaintext_is_not_in_the_database_file`, `secret_bytes_debug_is_redacted` |
+| INV-4 | Only the GUI surface can unlock, lock, change policy, or approve. The agent surface can do none of these. | open: no exhaustive agent-admin route test |
+| INV-5 | Every agent action is scoped to one item (or group), one mode, a TTL and a use count. | `agent_grant_redeem_ttl_and_canary` |
+| INV-6 | Keys are held in mlocked memory, zeroized on drop, never swapped, and core dumps are disabled. | open: no `/proc` process-flag test |
+| INV-7 | The audit log is append-only and hash-chained; any edit, deletion or reorder is detectable. | `detects_a_one_byte_edit`, `detects_reordering`, `detects_truncation_with_a_checkpoint` |
+| INV-8 | Every ciphertext carries a suite identifier and parameters; no implicit algorithm. | `rejects_unknown_suite` |
 | INV-9 | Only audited crypto libraries are linked; no hand-rolled primitives. | dependency review + `cargo-deny` |
-| INV-10 | A stateful signer persists its counter before releasing a signature and refuses to sign when state is uncertain. | `signer_state_rollback_refused` |
-| INV-11 | An exported audit log verifies offline, without the daemon or its keys. | `audit_offline_verify` |
-| INV-12 | Releases are reproducible and signed; the SBOM matches the binary. | `reproducible_build` in CI |
-| INV-13 | A locked vault serves no secret and holds no key material. | `locked_vault_serves_nothing` |
-| INV-14 | Backup and restore cannot roll back the signing counter or the audit head. | `restore_state_monotonic` |
-| INV-15 | Every authentication failure is logged, rate-limited, and indistinguishable to the caller. | `auth_failure_uniform` |
+| INV-10 | A stateful signer persists its counter before releasing a signature and refuses to sign when state is uncertain. | open: no stateful signer in v1 |
+| INV-11 | An exported audit log verifies offline, without the daemon or its keys. | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` |
+| INV-12 | Reproducible, signed releases are a goal, not a current guarantee. | open: no CI reproducible-build job |
+| INV-13 | A locked vault serves no secret and holds no key material. | `locked_daemon_refuses_item_paths` |
+| INV-14 | Backup and restore cannot roll back the signing counter or the audit head. | `restore_refuses_an_older_audit_head` |
+| INV-15 | Every authentication failure is logged, rate-limited, and indistinguishable to the caller. | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` |
 
 ## 6. Cryptography
 
@@ -244,7 +245,8 @@ Supporting controls:
 - Per-agent keypairs; requests are signed, and capability tokens are bound to the key
   (proof of possession). A token copied from an MCP config file is useless alone.
 - Policies are deny-by-default, versioned, and audited. Changing one requires the GUI.
-- Human approval for items tagged `high-risk`; approval happens in the GUI, never in chat.
+- Group membership grants access. The legacy `high_risk` field is metadata only; there is no
+  approval queue in v0.12.0.
 - Rate limits per agent and per item; repeated denials raise an alert.
 - Canary items: fake credentials that no legitimate workflow needs. Any read is an incident.
 
@@ -267,8 +269,8 @@ Supporting controls:
   `cargo-audit` run in CI and fail the build.
 - `unsafe` forbidden except in one audited FFI module; `#![forbid(unsafe_code)]` elsewhere.
 - SBOM generated (`cargo-cyclonedx`) and published with each release.
-- Reproducible builds in a pinned container; release binaries signed with SLH-DSA; the signing
-  key is offline.
+- Reproducible builds are not yet implemented in CI; the current source build is not a signed
+  release. The last signed release was 0.10.7; a release-signing decision remains open.
 - No network access from the daemon except the proxy's allowlisted destinations. DNS for the
   proxy resolves through the LAN resolver; egress is denied by default.
 
@@ -297,10 +299,11 @@ and asserts the verifier reports the correct first-bad sequence.
   daily anchor is what bounds that: they can hide activity after the last anchor, not before it.
 - A grant hands the secret to the agent; whatever the agent does next is outside the vault's
   sight. Proxy mode exists for that reason.
-- Audit records prove what the vault decided, not that the human approved with full
-  understanding. The GUI must show the item, the agent, the purpose and the TTL at approval time.
-- The audit log contains sensitive metadata (who accessed what, when). It is encrypted at rest
-  and exported only on request.
+- Audit records prove what the vault decided. There is no high-risk approval queue in v0.12.0;
+  group membership is the access boundary, and the legacy `high_risk` field is metadata only.
+- The audit log contains sensitive metadata (who accessed what, when). It is stored as plaintext
+  JSONL under the `0700` data directory, and exported bundles contain that plaintext audit data.
+  Encryption of audit segments at rest is not implemented yet; treat every backup as sensitive.
 
 ## 13. Open decisions
 

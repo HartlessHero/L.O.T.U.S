@@ -8,11 +8,12 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lotus_core::aead;
 use lotus_core::agent::{
-    AgentKey, AgentRequest, ExecRequest, GrantMode, RedeemRequest, SignedAgentRequest,
-    SignedExecRequest, SignedRedeemRequest,
+    AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, RedeemRequest,
+    SignedAgentRequest, SignedExecRequest, SignedRedeemRequest,
 };
 use lotus_core::kem::AgentKemKey;
 use serde_json::{Value, json};
@@ -113,7 +114,26 @@ impl Broker {
                 .get("agent_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "agent is not enrolled yet".to_owned())?;
-            request = request.header("X-Lotus-Agent", agent_id);
+            let signing = self.signing_key()?;
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+            let issued_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "clock".to_owned())?
+                .as_secs() as i64;
+            let proof = AgentAuthProof {
+                agent_id: agent_id.to_owned(),
+                method: method.to_owned(),
+                path: path.to_owned(),
+                issued_at,
+                nonce: hex::encode(nonce),
+            };
+            let signature = signing.sign(&proof).map_err(|error| error.to_string())?;
+            request = request
+                .header("X-Lotus-Agent", agent_id)
+                .header("X-Lotus-Agent-Issued-At", issued_at.to_string())
+                .header("X-Lotus-Agent-Nonce", proof.nonce)
+                .header("X-Lotus-Agent-Signature", signature);
         }
         if let Some(body) = body {
             request = request.json(&body);
@@ -262,6 +282,10 @@ impl Broker {
             purpose: purpose.to_owned(),
             ttl_s,
             nonce: hex::encode(nonce),
+            issued_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "clock".to_owned())?
+                .as_secs() as i64,
         };
         let signature = self
             .signing_key()?
@@ -354,6 +378,10 @@ impl Broker {
             agent_id,
             grant_id: grant_id.to_owned(),
             nonce: hex::encode(nonce),
+            issued_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "clock".to_owned())?
+                .as_secs() as i64,
         };
         let signature = self
             .signing_key()?

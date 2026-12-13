@@ -156,17 +156,88 @@ function activateTab(name) {
   const subtitle = el("tab-subtitle");
   if (subtitle) subtitle.textContent = TAB_SUBTITLES[title] || "";
   if (title === "activity") {
-    loadEvents().catch((error) => message(error.message));
+    loadEvents().catch((error) => message(error.message, "error"));
   }
+  const quickCredential = el("quick-add-credential");
+  const quickAgent = el("quick-add-agent");
+  const showQuick = ["environment", "credentials", "agents"].includes(title);
+  if (quickCredential) quickCredential.hidden = !showQuick;
+  if (quickAgent) quickAgent.hidden = !showQuick;
 }
 
 for (const button of document.querySelectorAll("[data-tab]")) {
   button.addEventListener("click", () => activateTab(button.dataset.tab));
 }
 
-const message = (text) => {
-  el("message").textContent = text || "";
+const tabButtons = [...document.querySelectorAll("[data-tab]")];
+for (const [index, button] of tabButtons.entries()) {
+  button.tabIndex = button.getAttribute("aria-selected") === "true" ? 0 : -1;
+  button.addEventListener("keydown", (event) => {
+    const key = event.key;
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(key)) return;
+    event.preventDefault();
+    const nextIndex =
+      key === "Home"
+        ? 0
+        : key === "End"
+          ? tabButtons.length - 1
+          : (index + (key === "ArrowRight" ? 1 : -1) + tabButtons.length) %
+            tabButtons.length;
+    const next = tabButtons[nextIndex];
+    activateTab(next.dataset.tab);
+    next.focus();
+    next.tabIndex = 0;
+    for (const other of tabButtons) {
+      if (other !== next) other.tabIndex = -1;
+    }
+  });
+}
+for (const button of tabButtons) {
+  button.addEventListener("click", () => {
+    for (const other of tabButtons) other.tabIndex = other === button ? 0 : -1;
+  });
+}
+
+let messageTimer = null;
+let secretTimer = null;
+let revealedItem = null;
+let recoveryPhrase = "";
+let recoveryChecks = [];
+
+const message = (text, kind = "info") => {
+  const toast = el("message");
+  const content = el("message-text");
+  if (!text) {
+    toast.hidden = true;
+    return;
+  }
+  content.textContent = text;
+  toast.dataset.kind = kind;
+  toast.hidden = false;
+  clearTimeout(messageTimer);
+  messageTimer = setTimeout(() => {
+    toast.hidden = true;
+  }, kind === "error" ? 8000 : 5000);
 };
+
+el("message-close").addEventListener("click", () => {
+  el("message").hidden = true;
+});
+
+function wirePasswordToggle(buttonId, inputId) {
+  const button = el(buttonId);
+  const input = el(inputId);
+  if (!button || !input) return;
+  button.addEventListener("click", () => {
+    const showing = input.type === "text";
+    input.type = showing ? "password" : "text";
+    button.textContent = showing ? "Show" : "Hide";
+    button.setAttribute("aria-pressed", showing ? "false" : "true");
+  });
+}
+
+wirePasswordToggle("toggle-setup-passphrase", "setup-passphrase");
+wirePasswordToggle("toggle-unlock-passphrase", "unlock-passphrase");
 
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -217,6 +288,11 @@ async function refreshStatus() {
   show("setup-view", !status.initialized);
   show("unlock-view", status.initialized && (status.locked || needsSession));
   show("vault-view", status.initialized && !status.locked && !needsSession);
+  if (!el("setup-view").hidden) {
+    el("setup-passphrase").focus();
+  } else if (!el("unlock-view").hidden) {
+    el("unlock-passphrase").focus();
+  }
   if (needsSession) {
     el("unlock-hint").textContent =
       "The vault was unlocked by an agent. Enter the passphrase to open this management session.";
@@ -373,7 +449,7 @@ async function approveEnrollment(id, groupIds) {
     await loadManagement();
     message("Agent approved.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -383,7 +459,7 @@ async function denyEnrollment(id) {
     await loadManagement();
     message("Enrollment denied.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -536,7 +612,7 @@ async function setTls(enabled) {
     await loadTlsStatus();
     message(enabled ? "Remote access is on. Download the CA for each agent." : "Remote access is off.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -549,7 +625,7 @@ async function setAgentEnabled(id, enabled) {
     await loadManagement();
     message(enabled ? "Agent enabled." : "Agent disabled.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -569,7 +645,7 @@ async function renameAgent(id, currentName) {
     await loadManagement();
     message("Agent name updated.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -582,7 +658,7 @@ async function deleteAgent(id, name) {
     await loadManagement();
     message("Agent deleted.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -661,13 +737,13 @@ function hostForItem(item) {
   const listed = (item?.host || "").trim();
   if (listed) return listed;
   const raw = (item?.url || "").trim();
-  if (!raw) return "Service only";
+  if (!raw) return "No host";
   try {
     const value = raw.includes("://") ? raw : `https://${raw}`;
     const parsed = new URL(value);
-    return parsed.hostname || "Service only";
+    return parsed.hostname || "No host";
   } catch {
-    return raw.split("/")[0] || "Service only";
+    return raw.split("/")[0] || "No host";
   }
 }
 
@@ -2026,7 +2102,7 @@ async function clearSeason(agentId, agentName) {
     await loadManagement();
     message("Schedule cleared; the agent is always open.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -2105,7 +2181,7 @@ async function deleteGroup(id, name) {
     await loadManagement();
     message("Access group deleted.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 }
 
@@ -2238,6 +2314,10 @@ async function selectItem(id) {
   el("detail-fields").textContent = "";
   el("detail-secret").hidden = true;
   el("detail-secret").textContent = "";
+  revealedItem = null;
+  clearTimeout(secretTimer);
+  show("copy-username", false);
+  show("copy-secret", false);
 }
 
 function syncSshFields() {
@@ -2319,6 +2399,11 @@ async function revealSelected() {
   const secret = el("detail-secret");
   secret.textContent = data.secret;
   secret.hidden = false;
+  revealedItem = data.item;
+  show("copy-username", Boolean(data.item.username));
+  show("copy-secret", true);
+  clearTimeout(secretTimer);
+  secretTimer = setTimeout(hideRevealedSecret, 60_000);
   el("detail-fields").textContent = "";
   const fields = [
     ["Username", data.item.username],
@@ -2353,6 +2438,14 @@ async function revealSelected() {
   }
 }
 
+function hideRevealedSecret() {
+  el("detail-secret").hidden = true;
+  el("detail-secret").textContent = "";
+  revealedItem = null;
+  show("copy-username", false);
+  show("copy-secret", false);
+}
+
 async function deleteSelected() {
   if (!state.selected) return;
   if (!window.confirm("Delete this item?")) return;
@@ -2376,6 +2469,33 @@ async function lockVault() {
   message("Vault locked.");
 }
 
+function renderRecoveryPhrase(phrase) {
+  recoveryPhrase = String(phrase || "").trim();
+  const words = recoveryPhrase.split(/\s+/).filter(Boolean);
+  const list = el("recovery-list");
+  const checks = el("recovery-checks");
+  list.textContent = "";
+  checks.textContent = "";
+  for (const word of words) {
+    const item = document.createElement("li");
+    item.textContent = word;
+    list.append(item);
+  }
+  const indices = [0, 11, 23].filter((index) => index < words.length);
+  recoveryChecks = indices.map((index) => {
+    const label = document.createElement("label");
+    label.textContent = `Word ${index + 1}`;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.dataset.index = String(index);
+    label.append(input);
+    checks.append(label);
+    return { index, input };
+  });
+}
+
 el("setup-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
@@ -2386,22 +2506,52 @@ el("setup-form").addEventListener("submit", async (event) => {
       method: "POST",
       body: JSON.stringify({ passphrase, confirm }),
     });
+    state.csrf = data.csrf_token || "";
+    state.session = true;
     el("setup-form").reset();
     el("setup-form").hidden = true;
-    el("recovery-words").textContent = data.recovery_phrase || "";
+    renderRecoveryPhrase(data.recovery_phrase || "");
     el("recovery-panel").hidden = false;
-    message("Vault created. Save the recovery phrase before continuing.");
+    message("Vault created. Save and confirm the recovery phrase.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
+el("copy-recovery").addEventListener("click", () => {
+  copyValue(recoveryPhrase, "Recovery phrase");
+});
+
+el("download-recovery").addEventListener("click", () => {
+  if (!recoveryPhrase) return;
+  const blob = new Blob([`${recoveryPhrase}\n`], { type: "text/plain" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "lotus-recovery-phrase.txt";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  message("Recovery phrase downloaded. Store it offline.");
+});
+
 el("recovery-done").addEventListener("click", async () => {
+  const words = recoveryPhrase.split(/\s+/).filter(Boolean);
+  const confirmed = recoveryChecks.every(({ index, input }) =>
+    input.value.trim().toLowerCase() === (words[index] || "").toLowerCase(),
+  );
+  if (!confirmed) {
+    message("Those words do not match. Check the phrase and try again.", "error");
+    return;
+  }
   el("recovery-panel").hidden = true;
-  el("recovery-words").textContent = "";
-  el("setup-form").hidden = false;
+  el("recovery-list").textContent = "";
+  el("recovery-checks").textContent = "";
+  recoveryPhrase = "";
+  recoveryChecks = [];
   await refreshStatus();
-  message("Vault created. Unlock it to continue.");
+  message("Vault created and unlocked.");
 });
 
 el("unlock-form").addEventListener("submit", async (event) => {
@@ -2419,7 +2569,7 @@ el("unlock-form").addEventListener("submit", async (event) => {
     await refreshStatus();
     message("");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
@@ -2441,7 +2591,7 @@ el("recover-form").addEventListener("submit", async (event) => {
     await refreshStatus();
     message("Vault recovered and unlocked with the new passphrase.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
@@ -2457,7 +2607,7 @@ el("generate-ssh-key").addEventListener("click", async () => {
     el("item-public-key").value = data.public_key || "";
     message("SSH key generated. Copy the public key into GitHub.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   } finally {
     button.disabled = false;
   }
@@ -2495,7 +2645,7 @@ el("create-form").addEventListener("submit", async (event) => {
       message("Credential added.");
     }
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
@@ -2509,7 +2659,15 @@ el("cancel-edit-credential").addEventListener("click", () => {
 });
 
 el("reveal-button").addEventListener("click", () => {
-  revealSelected().catch((error) => message(error.message));
+  revealSelected().catch((error) => message(error.message, "error"));
+});
+
+el("copy-secret").addEventListener("click", () => {
+  copyValue(el("detail-secret").textContent, "Secret");
+});
+
+el("copy-username").addEventListener("click", () => {
+  copyValue(revealedItem?.username || "", "Username");
 });
 
 el("delete-button").addEventListener("click", () => {
@@ -2526,7 +2684,7 @@ el("backup-button").addEventListener("click", async () => {
     message(`Backup written to ${data.remote}.`);
   } catch (error) {
     await loadManagement();
-    message(error.message);
+    message(error.message, "error");
   } finally {
     button.disabled = false;
   }
@@ -2570,7 +2728,7 @@ el("agent-form").addEventListener("submit", async (event) => {
     await loadManagement();
     message("Agent added.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
@@ -2748,7 +2906,7 @@ el("backup-form").addEventListener("submit", async (event) => {
     await loadManagement();
     message("Backup settings saved.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 el("backup-run").addEventListener("click", async () => {
@@ -2762,7 +2920,7 @@ el("backup-run").addEventListener("click", async () => {
     message("Backup complete.");
   } catch (error) {
     await loadManagement();
-    message(error.message);
+    message(error.message, "error");
   } finally {
     button.disabled = false;
     button.textContent = "Back up now";
@@ -2811,7 +2969,7 @@ el("group-form").addEventListener("submit", async (event) => {
       message("Group saved.");
     }
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
@@ -2936,7 +3094,7 @@ el("policy-form").addEventListener("submit", async (event) => {
     await loadManagement();
     message("Proxy route saved.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
@@ -2975,7 +3133,7 @@ el("season-form").addEventListener("submit", async (event) => {
     el("season-clear").disabled = false;
     message("Schedule saved.");
   } catch (error) {
-    message(error.message);
+    message(error.message, "error");
   }
 });
 
