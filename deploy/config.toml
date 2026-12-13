@@ -1,0 +1,9 @@
+# Lotus Bearer daemon configuration. Copy to /etc/lotus-bearer/config.toml
+# with mode 0640 root:lotus. Command-line flags override these values.
+data_dir = "/var/lib/lotus-bearer"
+agent_socket = "/run/lotus-bearer/agent.sock"
+bind = "127.0.0.1:8710"
+idle_seconds = 900
+kdf_m = 262144
+kdf_t = 3
+kdf_p = 1

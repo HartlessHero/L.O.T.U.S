@@ -1,0 +1,477 @@
+//! Local MCP broker for a Lotus agent.
+//!
+//! The broker owns the agent's ML-DSA-65 and ML-KEM-768 private keys. The
+//! model calls MCP tools; it never sees key material. Enrollment is a pending
+//! request that the Bearer approves in the Lotus GUI.
+
+use std::fs;
+use std::io::{BufRead, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use lotus_core::aead;
+use lotus_core::agent::{
+    AgentKey, AgentRequest, GrantMode, RedeemRequest, SignedAgentRequest, SignedRedeemRequest,
+};
+use lotus_core::kem::AgentKemKey;
+use serde_json::{Value, json};
+
+struct Config {
+    vault: String,
+    key_dir: PathBuf,
+    name: String,
+    ca: Option<PathBuf>,
+}
+
+struct Broker {
+    config: Config,
+    client: reqwest::blocking::Client,
+    state: Value,
+}
+
+impl Broker {
+    fn new(config: Config) -> Result<Self, String> {
+        fs::create_dir_all(&config.key_dir).map_err(|error| error.to_string())?;
+        let mut builder = reqwest::blocking::Client::builder();
+        if let Some(ca) = &config.ca {
+            let pem = fs::read(ca).map_err(|error| format!("CA: {error}"))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|error| format!("CA certificate: {error}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        let client = builder.build().map_err(|error| error.to_string())?;
+        let state = read_state(&config.key_dir).unwrap_or_else(|| json!({}));
+        Ok(Self {
+            config,
+            client,
+            state,
+        })
+    }
+
+    fn save_state(&self) -> Result<(), String> {
+        write_private(
+            &self.config.key_dir.join("state.json"),
+            serde_json::to_vec_pretty(&self.state)
+                .map_err(|error| error.to_string())?
+                .as_slice(),
+        )
+    }
+
+    fn signing_key(&self) -> Result<AgentKey, String> {
+        let path = self.config.key_dir.join("signing.seed");
+        let seed = fs::read_to_string(&path)
+            .map_err(|_| "agent signing key is missing; run enroll".to_owned())?;
+        let seed = hex::decode(seed.trim()).map_err(|_| "bad signing seed".to_owned())?;
+        AgentKey::from_seed(&seed).map_err(|error| error.to_string())
+    }
+
+    fn kem_key(&self) -> Result<AgentKemKey, String> {
+        let path = self.config.key_dir.join("kem.seed");
+        let seed = fs::read_to_string(&path)
+            .map_err(|_| "agent ML-KEM key is missing; run enroll".to_owned())?;
+        let seed = hex::decode(seed.trim()).map_err(|_| "bad ML-KEM seed".to_owned())?;
+        AgentKemKey::from_seed(&seed).map_err(|error| error.to_string())
+    }
+
+    fn ensure_keys(&self) -> Result<(AgentKey, AgentKemKey), String> {
+        let signing_path = self.config.key_dir.join("signing.seed");
+        let kem_path = self.config.key_dir.join("kem.seed");
+        let signing = if signing_path.exists() {
+            self.signing_key()?
+        } else {
+            let key = AgentKey::generate();
+            write_private(&signing_path, key.seed_hex().as_bytes())?;
+            key
+        };
+        let kem = if kem_path.exists() {
+            self.kem_key()?
+        } else {
+            let key = AgentKemKey::generate();
+            write_private(&kem_path, key.seed_hex().as_bytes())?;
+            key
+        };
+        Ok((signing, kem))
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        agent: bool,
+    ) -> Result<Value, String> {
+        let url = format!("{}{}", self.config.vault.trim_end_matches('/'), path);
+        let mut request = match method {
+            "GET" => self.client.get(&url),
+            "POST" => self.client.post(&url),
+            _ => return Err("unsupported method".to_owned()),
+        };
+        if agent {
+            let agent_id = self
+                .state
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "agent is not enrolled yet".to_owned())?;
+            request = request.header("X-Lotus-Agent", agent_id);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().map_err(|error| error.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Lotus {}: {}", status.as_u16(), text.trim()));
+        }
+        serde_json::from_str(&text).map_err(|error| format!("bad Lotus response: {error}"))
+    }
+
+    fn enroll(&mut self, name: Option<&str>) -> Result<Value, String> {
+        if let Some(agent_id) = self.state.get("agent_id").and_then(Value::as_str) {
+            return Ok(json!({"status": "enrolled", "agent_id": agent_id}));
+        }
+        let name = name.unwrap_or(&self.config.name);
+        let (signing, kem) = self.ensure_keys()?;
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let response = self.request(
+            "POST",
+            "/agent/enroll/request",
+            Some(json!({
+                "name": name,
+                "public_key": signing.verifying_key_hex(),
+                "kem_public_key": kem.public_key_hex(),
+                "nonce": hex::encode(nonce),
+            })),
+            false,
+        )?;
+        self.state["request_id"] = response["request_id"].clone();
+        self.state["code"] = response["code"].clone();
+        self.state["expires_at"] = response["expires_at"].clone();
+        self.save_state()?;
+        Ok(json!({
+            "status": "pending",
+            "request_id": response["request_id"],
+            "code": response["code"],
+            "expires_at": response["expires_at"],
+            "message": "Approve this agent in the Lotus GUI after checking the code."
+        }))
+    }
+
+    fn enrollment_status(&mut self) -> Result<Value, String> {
+        if let Some(agent_id) = self.state.get("agent_id").and_then(Value::as_str) {
+            return Ok(json!({"status": "approved", "agent_id": agent_id}));
+        }
+        let request_id = self
+            .state
+            .get("request_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "no enrollment request; run enroll".to_owned())?
+            .to_owned();
+        let response = self.request("GET", &format!("/agent/enroll/{request_id}"), None, false)?;
+        if response.get("status").and_then(Value::as_str) == Some("approved")
+            && let Some(agent_id) = response.get("agent_id").and_then(Value::as_str)
+        {
+            self.state["agent_id"] = json!(agent_id);
+            self.save_state()?;
+        }
+        Ok(response)
+    }
+
+    fn whoami(&self) -> Result<Value, String> {
+        self.request("GET", "/agent/whoami", None, true)
+    }
+
+    fn list_credentials(&self) -> Result<Value, String> {
+        self.request("GET", "/agent/items", None, true)
+    }
+
+    fn unlock(&self, group_id: Option<String>) -> Result<Value, String> {
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let groups = self.request("GET", "/agent/unlock/groups", None, true)?;
+        let wraps = groups
+            .get("groups")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let chosen = match group_id {
+            Some(group_id) => wraps.iter().find(|wrap| wrap["group_id"] == group_id),
+            None => wraps.first(),
+        }
+        .ok_or_else(|| "agent has no unlock-group wrap".to_owned())?;
+        let group_id = chosen["group_id"]
+            .as_str()
+            .ok_or("bad unlock wrap")?
+            .to_owned();
+        let ciphertext = hex::decode(chosen["kem_ciphertext"].as_str().ok_or("bad wrap")?)
+            .map_err(|_| "bad KEM ciphertext".to_owned())?;
+        let shared = self
+            .kem_key()?
+            .decapsulate(&ciphertext)
+            .map_err(|error| error.to_string())?;
+        let nonce: [u8; aead::NONCE_LEN] =
+            hex::decode(chosen["nonce"].as_str().ok_or("bad nonce")?)
+                .map_err(|_| "bad nonce".to_owned())?
+                .try_into()
+                .map_err(|_| "bad nonce length".to_owned())?;
+        let wrapped = hex::decode(chosen["ciphertext"].as_str().ok_or("bad ciphertext")?)
+            .map_err(|_| "bad ciphertext".to_owned())?;
+        let aad = format!("lotus-bearer:group-agent-wrap:v1:{group_id}:{agent_id}");
+        let group_key = aead::open(&shared, &nonce, aad.as_bytes(), &wrapped)
+            .map_err(|_| "could not unwrap group key".to_owned())?;
+        self.request(
+            "POST",
+            "/agent/unlock",
+            Some(json!({"group_id": group_id, "group_key": hex::encode(group_key)})),
+            true,
+        )
+    }
+
+    fn request_credential(&self, args: &Value) -> Result<Value, String> {
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let item_id = args
+            .get("item_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "item_id is required".to_owned())?;
+        let purpose = args
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("credential access");
+        let ttl_s = args
+            .get("ttl_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(300)
+            .min(3600);
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let request = AgentRequest {
+            agent_id,
+            item_id: item_id.to_owned(),
+            mode: GrantMode::Grant,
+            purpose: purpose.to_owned(),
+            ttl_s,
+            nonce: hex::encode(nonce),
+        };
+        let signature = self
+            .signing_key()?
+            .sign(&request)
+            .map_err(|error| error.to_string())?;
+        let signed = SignedAgentRequest { request, signature };
+        self.request("POST", "/agent/request", Some(json!(signed)), true)
+    }
+
+    fn redeem_credential(&self, args: &Value) -> Result<Value, String> {
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let grant_id = args
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "grant_id is required".to_owned())?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let request = RedeemRequest {
+            agent_id,
+            grant_id: grant_id.to_owned(),
+            nonce: hex::encode(nonce),
+        };
+        let signature = self
+            .signing_key()?
+            .sign(&request)
+            .map_err(|error| error.to_string())?;
+        let signed = SignedRedeemRequest { request, signature };
+        self.request("POST", "/agent/redeem", Some(json!(signed)), true)
+    }
+}
+
+fn read_state(dir: &Path) -> Option<Value> {
+    let text = fs::read_to_string(dir.join("state.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.write_all(b"\n").map_err(|error| error.to_string())
+}
+
+fn tool(name: &str, description: &str, schema: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": schema,
+    })
+}
+
+fn tools() -> Value {
+    json!([
+        tool(
+            "enroll",
+            "Create this agent's keys and request approval in the Lotus GUI.",
+            json!({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false})
+        ),
+        tool(
+            "enrollment_status",
+            "Check whether the Bearer approved the pending enrollment.",
+            json!({"type":"object","properties":{},"additionalProperties":false})
+        ),
+        tool(
+            "whoami",
+            "Return this agent's Lotus identity and status.",
+            json!({"type":"object","properties":{},"additionalProperties":false})
+        ),
+        tool(
+            "list_credentials",
+            "List credentials this agent is allowed to use.",
+            json!({"type":"object","properties":{},"additionalProperties":false})
+        ),
+        tool(
+            "unlock",
+            "Unlock the vault using this agent's ML-KEM-768 unlock-group wrap.",
+            json!({"type":"object","properties":{"group_id":{"type":"string"}},"additionalProperties":false})
+        ),
+        tool(
+            "request_credential",
+            "Request a one-use credential grant.",
+            json!({"type":"object","properties":{"item_id":{"type":"string"},"purpose":{"type":"string"},"ttl_s":{"type":"integer"}},"required":["item_id"],"additionalProperties":false})
+        ),
+        tool(
+            "redeem_credential",
+            "Redeem an active grant and return the secret.",
+            json!({"type":"object","properties":{"grant_id":{"type":"string"}},"required":["grant_id"],"additionalProperties":false})
+        ),
+    ])
+}
+
+fn tool_result(value: Result<Value, String>) -> Value {
+    match value {
+        Ok(value) => json!({
+            "content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())}],
+            "isError": false,
+        }),
+        Err(error) => json!({
+            "content": [{"type": "text", "text": error}],
+            "isError": true,
+        }),
+    }
+}
+
+fn response(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn main() {
+    let mut vault = std::env::var("LOTUS_VAULT_URL")
+        .unwrap_or_else(|_| "https://vault.example.com:9443".to_owned());
+    let mut key_dir = std::env::var_os("LOTUS_AGENT_KEY_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".lotus/agent")))
+        .unwrap_or_else(|| PathBuf::from("agent"));
+    let mut name = std::env::var("LOTUS_AGENT_NAME").unwrap_or_else(|_| "agent".to_owned());
+    let mut ca = std::env::var_os("LOTUS_AGENT_CA").map(PathBuf::from);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--vault" => vault = args.next().unwrap_or_default(),
+            "--key-dir" => key_dir = PathBuf::from(args.next().unwrap_or_default()),
+            "--name" => name = args.next().unwrap_or(name),
+            "--ca" => ca = args.next().map(PathBuf::from),
+            "--help" | "-h" => {
+                println!("lotus-mcp --vault <url> [--key-dir <dir>] [--name <agent>] [--ca <pem>]");
+                return;
+            }
+            other => {
+                eprintln!("unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let config = Config {
+        vault,
+        key_dir,
+        name,
+        ca,
+    };
+    let mut broker = match Broker::new(config) {
+        Ok(broker) => broker,
+        Err(error) => {
+            eprintln!("lotus-mcp: {error}");
+            std::process::exit(1);
+        }
+    };
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let result = match method {
+            "initialize" => response(
+                id,
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "lotus-mcp", "version": env!("CARGO_PKG_VERSION")}
+                }),
+            ),
+            "tools/list" => response(id, json!({"tools": tools()})),
+            "tools/call" => {
+                let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let value = match name {
+                    "enroll" => broker.enroll(arguments.get("name").and_then(Value::as_str)),
+                    "enrollment_status" => broker.enrollment_status(),
+                    "whoami" => broker.whoami(),
+                    "list_credentials" => broker.list_credentials(),
+                    "unlock" => broker.unlock(
+                        arguments
+                            .get("group_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    ),
+                    "request_credential" => broker.request_credential(&arguments),
+                    "redeem_credential" => broker.redeem_credential(&arguments),
+                    other => Err(format!("unknown tool {other}")),
+                };
+                response(id, tool_result(value))
+            }
+            "notifications/initialized" | "notifications/cancelled" => continue,
+            _ => error(id, -32601, "method not found"),
+        };
+        println!("{}", serde_json::to_string(&result).unwrap_or_default());
+        let _ = std::io::stdout().flush();
+    }
+}

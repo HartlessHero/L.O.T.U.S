@@ -1,0 +1,15 @@
+[package]
+name = "lotus-release"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Offline SLH-DSA release signing for Lotus Bearer"
+
+[dependencies]
+lotus-core = { path = "../lotus-core" }
+rand = "0.10.0"
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+zeroize = "1.9.2"
+
+[lints]
+workspace = true

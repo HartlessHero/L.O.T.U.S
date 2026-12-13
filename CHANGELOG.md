@@ -1,0 +1,410 @@
+# Changelog
+
+## 0.12.0 — 2026-12-13
+
+MCP agent enrollment and ML-KEM-768 unlock groups.
+
+- Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
+  keys, the GUI shows a short verification code and fingerprints, and the Bearer
+  approves or denies it. Private keys never leave the agent.
+- Added `lotus-mcp`, a local MCP broker that owns the agent keys, exposes
+  enrollment, unlock, identity, credential-list, request, and redeem tools, and
+  forwards only signed requests.
+- The Environment access tree now uses the same shell height as the left
+  sidebar, so both columns end together; the tree body flexes and scrolls.
+- Added group `Can unlock`: Lotus seals a group key under the vault key, wraps the
+  vault key under that group key, and delivers ML-KEM-768 wraps individually to
+  active group members. Members can unlock; non-members cannot use a leaked key.
+  Unlock groups show a gold open-lock icon in the Environment and agent trees.
+- Agent unlock now initializes the audit log and grant-signing key, so an
+  agent-unlocked vault can issue and redeem grants without a GUI session.
+- The GUI shows the passphrase form when the vault is agent-unlocked but the
+  browser has no management session, instead of an empty vault view.
+- Added SSH key generation to the credential form: Ed25519 keypairs are created
+  in the daemon, the private key is stored encrypted, and the public key is
+  shown for GitHub or `authorized_keys`.
+- The sidebar is collapsible from a **Menu** control: condensed mode shows only
+  line icons, expanded mode shows icons and labels; the choice persists locally.
+- Selecting an agent in Environment exposes **Edit agent access**. The agent
+  sheet lists direct credentials with **Remove** and a grant control, so a
+  drag-and-drop assignment is not a one-way action.
+- The topbar tagline is **Let Only The User See**. The old `L`/`Lotus Local
+  vault` sidebar lockup is gone.
+- TLS SANs can be extended with `LOTUS_TLS_NAMES` (comma-separated) so an
+  existing agent hostname survives a certificate reissue.
+- Added agent unlock endpoints. The agent listener remains unlock-only and has no
+  admin routes.
+- Schema v6: agent KEM keys, pending enrollments, group unlock keys, vault wraps,
+  and per-agent wraps. Existing v5 data migrates by adding columns and tables.
+- 103 tests cover the vault; formatting and clippy are clean.
+
+## 0.11.2 — 2026-12-13
+
+Access groups are the only access control.
+
+- Removed the high-risk / require-approval model entirely. Group membership grants access; an
+  agent with a credential in its group receives an active one-use grant immediately. There is no
+  separate per-policy, per-proxy, or per-group approval switch.
+- Applying a group creates missing grant policies and clears any legacy high-risk flag on its
+  existing grant policies. Explicit deny/proxy policies are not converted.
+- Removed the high-risk checkbox and approval label from proxy routes and group cards. The agent
+  path always issues an active grant once the policy and bounds check.
+- The purpose remains a vault that agents actually use: access is controlled by group membership,
+  not by manual approval.
+- 98 tests pass; formatting and clippy are clean.
+
+## 0.11.1 — 2026-12-13
+
+Environment and Access groups are one workspace.
+
+- The separate **Access groups** tab is gone. **Environment** is now a four-panel workbench:
+  **Groups**, **Agents**, **Credentials**, and **Hosts** on the left, with a live access tree
+  pinned down the right side.
+- Selecting a group, agent, credential, or host updates the tree immediately. The tree also
+  refreshes after an add, edit, group change, or drag/drop assignment.
+- Group cards are drop targets; credential and agent cards are draggable. Clicking a group selects
+  its tree; **Edit group** opens the existing group sheet.
+- The tree uses the same group and agent inheritance model as before, including direct assignments.
+- 98 tests pass; clippy and formatting are clean.
+
+## 0.11.0 — 2026-12-13
+
+A visual environment map and a simpler, standard access model.
+
+- **Environment** is now the home screen: agents, access groups, credentials, and hosts are shown
+  as a layered map. Drag a credential onto a group or agent, or drag an agent into a group.
+- Clicking a group or agent opens its **access tree**, showing inherited and direct paths from
+  credentials to hosts.
+- **Privileges** are now **Access groups**; **Seasons** are **Access schedules**; the garden verbs
+  are gone from the interface. Credentials, agents, requests, activity, backups, and settings use
+  plain security language.
+- Agent enrollment accepts a dragged `.hex` or `.pub` public-key file, rejects a 64-character
+  private seed, and labels the vault-generated private seed and one-time claim token separately.
+- Credentials are added in a short form with account, host/URL, and secret fields.
+- 98 tests pass; clippy and formatting are clean.
+
+## 0.10.7 — 2026-12-12
+
+Automatic remote access, network backups, and a quieter privilege flow.
+
+- **Remote agents** is now a switch in the Agents tab. Turning it on generates a private CA and a
+  server certificate automatically, starts the TLS listener on `0.0.0.0:9443`, and offers the CA
+  for download. No OpenSSL commands, no certificate files to wire up. The CA is stable across
+  restarts; the leaf is reissued with the current host names and addresses.
+- A **Backups** tab stores a destination and schedule. Supported destinations are the local data
+  directory, an NFS export, and an SMB share. NFS and SMB are written directly by pure-Rust clients
+  because the daemon runs unprivileged; no kernel mount or root helper is involved. SMB passwords
+  are sealed under the vault key and never returned by the API.
+- Scheduled backups run daily or weekly in a chosen timezone, only while the vault is unlocked.
+  The tab shows the last result, the next run, and the local bundles; **Back up now** works
+  immediately and the header Backup button uses the configured destination.
+- Privilege editing moved into a right-side sheet. **Save & apply access** is one action: it saves
+  the bundle and creates the missing access rules. The separate Graft button is gone from the
+  normal flow. Removing a member still does not revoke access already granted, and the sheet says
+  so.
+- 95 tests pass; clippy and formatting are clean.
+
+## 0.10.6 — 2026-12-12
+
+Seasons: a per-agent access calendar.
+
+- The **Seasons** tab sets an agent's recurring access window: always open, or certain weekdays
+  and times in an IANA timezone (daylight saving included). Outside the window every agent request
+  is refused with `agent is outside its season`.
+- Optional **access expires** stops access without deleting the agent. Optional **auto-delete**
+  removes the agent, its privileges and grants; a background sweep runs once a minute while the
+  vault is unlocked and audits `agent.autoprune`.
+- Schema version 5 adds `agent_seasons`; `season.set`, `season.delete` and `agent.autoprune` are
+  audited, and the Logs tab maps raw actions to the field vocabulary.
+- The administration surface is reworked: **Groups** became **Privileges** with a drag-and-drop
+  credential/agent builder, the general policy editor is gone, and the old Privileges tab is now
+  **Proxy** (proxy routes and grant approvals). Enrolled agents render as cards with seed and
+  season state. Logs page backwards through the audit chain with a cursor.
+- 90 tests pass; clippy and formatting are clean.
+
+## 0.10.5 — 2026-12-12
+
+TLS for remote agents, without an SSH tunnel.
+
+- Optional TLS 1.3 agent listener (`agent_tls_bind`, `agent_tls_cert`, `agent_tls_key`, plus
+  `--agent-tls-*` and `LOTUS_AGENT_TLS_*`). It serves the same `/agent/*` router as the Unix
+  socket, using a normal CA-signed server certificate. Requests remain ML-DSA-65 signed; the
+  initial seed claim is authenticated by the one-time token.
+- `lotus mcp-stdio` accepts `--url https://host:port` and `--ca <pem>` to speak MCP to the TLS
+  agent listener. `--url` refuses plain HTTP.
+- The GUI stays on loopback; only the agent API is exposed. This removes the SSH tunnel from the
+  agent path, not from Bearer administration.
+- 86 tests pass; clippy and formatting are clean.
+
+## 0.10.4 — 2026-12-12
+
+One-time agent seed pickup with a visible handoff in the GUI.
+
+- Vault-generated agent seeds are now held encrypted under the vault key until the agent claims
+  them. Enrollment returns a one-time claim token (valid for 24 hours); the encrypted seed is
+  deleted immediately after the first successful claim.
+- New `POST /agent/claim-seed` and MCP tool `claim_seed` let an agent retrieve its seed once and
+  store it locally. A second claim fails.
+- `GET /api/agents` reports `seed_status` (`none | pending | claimed | expired`). The agent row
+  shows pending/expired, and the enrollment card fades out when the seed is claimed.
+- `agent.seed_claim` is written to the audit chain, so the Logs tab shows the handoff.
+- Schema version 4 adds the `agent_seeds` table.
+- 86 tests pass; clippy and formatting are clean.
+
+## 0.10.3 — 2026-12-12
+
+Tabbed administration, named groups, and agent lifecycle controls.
+
+- The vault is now split into **Credentials**, **Groups**, **Agents**, **Privileges** and
+  **Logs** tabs. The page no longer grows into one long scroll.
+- Groups are named bundles of credentials plus the agents they should reach. **Apply**
+  creates the missing grant policies for every active agent × credential pair; existing
+  policies are left untouched, and the result reports created/skipped/revoked counts. Editing
+  or deleting a group never revokes access by itself.
+- Groups can require approval for every resulting grant (`high_risk`).
+- The **Logs** tab reads the audit chain through `GET /api/events` and shows newest first.
+- Agents gain a reversible **Disable/Enable** toggle and a **Delete** action. Delete removes
+  the agent, its policies, grants and group memberships; audit history remains.
+- Schema version 3 adds `groups`, `group_items` and `group_agents`.
+- 85 tests pass; clippy and formatting are clean.
+
+## 0.10.2 — 2026-12-12
+
+Agent enrollment without sending the private seed through the browser.
+
+- `POST /api/agents` accepts an optional `public_key`. When present, the vault
+  stores that verifying key and never generates or returns a seed. Blank keeps
+  the original one-time-seed enrollment path.
+- New `lotus agent-keygen --out <file>` generates an ML-DSA-65 keypair on the
+  agent host, writes the seed as mode `0600` with `create_new` and prints only
+  the public key.
+- The Agents panel has an optional **Agent public key** field and a clear
+  enrollment result: public agent ID, private seed only when the vault
+  generated it, copy buttons, and an explicit warning about handing the seed to
+  the agent.
+- `docs/agent-enrollment.md` documents both enrollment paths and the
+  deny-by-default policy step.
+- 84 tests pass; clippy and formatting are clean.
+
+## 0.10.1 — 2026-12-12
+
+Deployment fix for the agent socket.
+
+- `lotusd` now takes `agent_socket` from `--agent-socket`, `LOTUS_AGENT_SOCKET`
+  or the config file, defaulting to `<data_dir>/agent.sock`. The deployed
+  config uses `/run/lotus-bearer/agent.sock` so the `lotus-agents` group can
+  reach a socket outside the 0700 data directory.
+- `deploy/lotusd.service` adds the `lotus-agents` supplementary group;
+  `deploy/lotus-bearer.tmpfiles.conf` creates the run directory mode `2750`
+  `lotus:lotus-agents`, so a newly bound socket inherits the agent group.
+- `lotus doctor [--data-dir] [--socket]` checks the configured socket rather
+  than assuming it lives under the data directory.
+- 83 tests pass; clippy and formatting are clean.
+
+## 0.10.0 — 2026-12-12
+
+M8 hardening and release tooling.
+
+- `lotusd` disables core dumps (`RLIMIT_CORE=0`), clears `PR_SET_DUMPABLE` and
+  calls `mlockall(MCL_CURRENT|MCL_FUTURE)` before the async runtime starts.
+  Release builds refuse to start if `mlockall` fails; debug builds warn so the
+  GUI remains usable without raising the memlock limit.
+- The daemon accepts `--config FILE` (`data_dir`, `bind`, `idle_seconds`,
+  `kdf_m`, `kdf_t`, `kdf_p`); flags override the file. `deploy/lotusd.service`
+  and `deploy/config.toml` provide the hardened systemd deployment.
+- `lotus doctor` checks data-directory and socket modes, core and memlock
+  limits, and active swap.
+- `scripts/reproducible-build.sh` builds the workspace twice in isolated
+  directories and compares every binary byte for byte.
+- `scripts/sbom.py` and `scripts/check-sbom.py` generate and verify a CycloneDX
+  1.5 SBOM whose metadata component hash covers the exact binary.
+- New `lotus-release` tool: offline SLH-DSA-SHA2-128s key generation, signing
+  and verification. `scripts/release.sh` builds, hashes, SBOMs and signs all
+  release binaries; the private key never enters the repository or the vault.
+- 83 tests pass; clippy and formatting are clean.
+
+## 0.9.0 — 2026-12-12
+
+M7 complete: recovery key, backup and restore.
+
+- Setup now returns a one-time 24-word recovery phrase. The words are the BIP-39
+  English encoding of a random 256-bit recovery key, with an 8-bit checksum;
+  the phrase and key are never stored.
+- The vault key is wrapped a second time under the recovery key. Recovery with
+  the phrase plus a new passphrase replaces the passphrase wrap and leaves all
+  item ciphertext, policies and the audit key untouched.
+- `POST /api/recover` is available before unlock, uses the pre-login CSRF token
+  and returns a normal session on success. Failed phrases are indistinguishable
+  from failed passphrases.
+- `POST /api/backup` writes a signed bundle under `<data-dir>/backups/`: a
+  SQLite online-backup snapshot, sealed audit segments and checkpoints, the
+  audit public key, and a manifest carrying the vault id and audit head.
+- The manifest is signed with ML-DSA-65. Restore verifies the manifest, the
+  audit bundle and the public-key binding before copying anything.
+- `lotus backup` and `lotus restore` operate offline; restore refuses a bundle
+  whose audit head is older than the local head, or whose vault id differs.
+- The GUI has a recovery-phrase panel, a recovery form, and a Backup button.
+- Backup and restore tests cover the SQLite snapshot, item decryption after
+  restore and audit-head rollback refusal.
+- 81 tests pass; clippy and formatting are clean.
+
+## 0.8.0 — 2026-12-12
+
+M6 complete: REST and MCP parity on the agent surface.
+
+- `GET /agent/items` lists only the items for which the calling agent has a
+  non-deny policy. It returns ids, type, versions and policy mode; item names
+  stay encrypted and are never returned.
+- `GET /agent/events` returns the calling agent's own audit events, newest
+  last, capped at 200. Filtering is by actor id; another agent's events are not
+  visible.
+- `POST /agent/mcp` speaks JSON-RPC 2.0 and streamable-HTTP-shaped MCP:
+  `initialize`, `ping`, `tools/list` and `tools/call`. The six tools are
+  `whoami`, `list_items`, `request_grant`, `redeem_grant`, `proxy_request` and
+  `my_events`; none of the GUI/admin verbs exists there.
+- MCP tool calls reuse the REST handlers through the same router, so policy,
+  signature, audit, TTL, use-count and proxy checks cannot drift between the
+  two surfaces.
+- `lotus mcp-stdio` is a dependency-free stdio-to-Unix-socket bridge for MCP
+  clients that cannot speak HTTP.
+- The agent listener accepts up to 64 KiB per request to match the proxy body
+  cap; the GUI listener keeps its 16 KiB cap.
+- 71 tests pass, including a parity test that enumerates the six tools, verifies
+  that admin verbs are absent, redeems a grant through MCP, and checks
+  per-agent event isolation.
+
+## 0.7.0 — 2026-12-12
+
+M5 complete: proxy mode and the agent-management panel.
+
+- Proxy policies carry encrypted host, path, method and header allowlists. The
+  daemon rejects redirects, non-HTTP(S) schemes, userinfo, oversized bodies,
+  non-allowlisted destinations and methods, and any response over 64 KiB.
+- `/agent/proxy` validates the signed request and a `proxy` grant, spends one
+  use, attaches the secret as the configured header, calls the allowlisted
+  destination with a 10 s timeout, and returns the upstream response without
+  ever returning the vault secret to the agent.
+- Proxy denials and upstream failures are audited (`proxy.request`,
+  `proxy.deny`, `proxy.allow`, `proxy.upstream_error`).
+- The GUI now has agent enrollment with a one-time seed, policy editing
+  (including proxy fields), agent revocation, and grant approve/deny/revoke.
+- Schema version 2 migrates a version 1 database in place, including the
+  `meta` upsert fix found while opening an M4 database.
+- 69 tests pass; clippy and formatting are clean.
+
+## 0.6.0 — 2026-12-12
+
+M5 agent and grant core. Proxy mode is deliberately deferred; the agent
+request path returns `501` for it and audits the denial.
+
+- Agent enrollment from the GUI API returns an ML-DSA-65 seed once; the daemon
+  stores only the verifying key.
+- Deny-by-default policies are stored per agent/item, with the mode duplicated
+  in the clear index and the encrypted policy body. A mismatch is rejected.
+- Agents request grants over `/agent/request` on a Unix socket. The request is
+  signed with the agent key; the policy must allow the requested mode.
+- Grants are signed by the daemon, carry a TTL and one use by default, are
+  listed for the GUI, and can be approved, denied or revoked. Redemption is
+  signed with a fresh nonce and refuses a second use or an expired grant.
+- Canary items are checked before policy. Any agent read increments the alert
+  counter and writes a denied `item.reveal` event.
+- Requests are rate-limited to ten per agent per minute; default deny,
+  TTL bounds and revoked agents are audited.
+- GUI APIs for agents, policies and grants; the visual management panel is
+  still pending.
+- 67 tests pass; clippy and formatting are clean.
+
+## 0.5.0 — 2026-12-12
+
+M4 complete: the local GUI and the daemon that serves it.
+
+- `lotusd` serves an embedded static GUI on `127.0.0.1:8710`; non-loopback
+  binds are refused.
+- First-run setup, unlock, lock, item list, create, update, delete and explicit
+  reveal. Item names are decrypted for the list; the clear index still holds
+  only ids, type, versions and timestamps.
+- Session cookie is `HttpOnly`, `SameSite=Strict`, short-lived and cleared on
+  lock. A per-session CSRF token is required for every state change; the
+  pre-login token is required for setup and unlock.
+- Host and Origin allowlists, CSP `default-src 'self'`, `nosniff`, frame denial
+  and `no-store`. Requests without the allowed Host are rejected; state changes
+  without the allowed Origin or CSRF token are rejected.
+- Auto-lock after 15 minutes idle and on `SIGUSR1`; the locked daemon returns
+  `423` for every item path. GUI disconnect and suspend hooks remain.
+- The audit signing seed is generated on first use, sealed under the vault key
+  and stored in the database; setup, unlock, metadata reads, create, update,
+  delete, reveal and lock are audited.
+- The GUI is plain HTML/CSS/JS with no framework, no inline script or style and
+  no external assets.
+- 65 tests pass; clippy and formatting are clean.
+
+## 0.4.0 — 2026-12-11
+
+M3 complete: the audit chain and the offline verifier.
+
+- Canonical JSON with sorted keys, compact separators and UTF-8, and a
+  SHA-256 hash over the exact record with `hash` removed; the first event uses
+  a zero `prev_hash`.
+- Append-only segment files, fsynced before an append returns; a write or sync
+  failure truncates back and poisons the log. Segments roll at 64 MiB, 24 hours
+  or 1,000 events.
+- ML-DSA-65 signed checkpoints over canonical checkpoint JSON, with the public
+  key written beside the log.
+- Strict event validation: actor, action, target, request id, grant id, denial
+  reason, source and the detail allowlist.
+- `AuditLog` create/open/append/close/export; `AuditLog::open` re-verifies
+  every checkpoint signature before appending. `verify_bundle` recomputes every
+  hash, verifies every checkpoint signature and reports the first bad sequence.
+- `lotus-verify <bundle-dir>` verifies an exported bundle without the daemon or
+  its keys.
+- Tests cover 10,000 events, one-byte edits, reordering, tail truncation,
+  checkpoint signature tampering, checkpoint tampering at open, multiple
+  segments and the CLI.
+- 60 tests pass; clippy and formatting are clean.
+
+## 0.3.0 — 2026-12-11
+
+M2 complete: the encrypted SQLite item store.
+
+- `Store` with the `meta` and `items` schema, WAL journaling and
+  `synchronous=FULL`.
+- Vault initialization stores the passphrase envelope; unlock reads it back and
+  derives the vault key.
+- Item CRUD through the core: insert, get/decrypt, update with version bump,
+  delete, and a metadata-only list.
+- Name, username, URL, notes and secret live inside the encrypted blob; the
+  clear index holds only id, coarse type, version and timestamps.
+- Test reads the raw database and WAL files and proves the item name and secret
+  do not appear.
+- Kill -9 crash test: a child writer is killed mid-loop, then the database is
+  reopened, `integrity_check` passes, and every surviving item decrypts.
+- 42 tests pass; clippy and formatting are clean.
+
+## 0.2.0 — 2026-12-11
+
+M1 complete: the key hierarchy and envelope format are implemented and tested.
+
+- Argon2id root-key derivation with validated parameters and the reference KAT
+  (`password` / `somesalt`, m=256 KiB, t=2, p=1).
+- Root key unwraps a random vault key; the vault key derives per-item keys with
+  HKDF-SHA-256 over the item id.
+- XChaCha20-Poly1305 item encryption with AAD binding the item id and version.
+- Strict tagged envelopes: `v1:argon2id`, `v1:xchacha20poly1305`, and the
+  `v2:hybrid-x25519-mlkem768` parser. Unknown versions, suites, truncated fields
+  and bad base64 are rejected.
+- `SecretBytes` and the key types are `mlock`ed, zeroized on drop, print as
+  redacted, and are not `Clone`.
+- 35 tests pass; clippy and formatting are clean.
+
+## 0.1.0 — 2026-12-11
+
+M0 complete: the workspace exists and the gates are green.
+
+- Rust 1.100.1 pinned in `rust-toolchain.toml`, with `clippy`, `rustfmt` and the
+  `x86_64-unknown-linux-musl` target.
+- Four crates: `lotus-core` (library), `lotusd` (daemon), `lotus` (CLI) and
+  `lotus-verify` (standalone audit verifier).
+- Workspace lints deny `unsafe_code`; release profile aborts on panic, enables
+  overflow checks and strips symbols.
+- CI stages for fmt, clippy, tests, dependency policy and advisories.
+- `ui/index.html` placeholder using the provisional logo.

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lotus-core",
+    "crates/lotusd",
+    "crates/lotus",
+    "crates/lotus-verify",
+    "crates/lotus-release",
+]
+
+[workspace.package]
+version = "0.12.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1
+overflow-checks = true
+strip = "symbols"

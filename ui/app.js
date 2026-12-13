@@ -1,0 +1,2450 @@
+"use strict";
+
+const state = {
+  csrf: "",
+  session: false,
+  items: [],
+  agents: [],
+  policies: [],
+  grants: [],
+  groups: [],
+  enrollments: [],
+  seasons: [],
+  backups: null,
+  events: [],
+  eventNextBefore: null,
+  tls: null,
+  selected: null,
+  selectedEnvironment: null,
+  status: null,
+};
+
+let pendingEnrollment = null;
+let editingGroup = null;
+let editingItem = null;
+let activeAgentSheetId = null;
+let groupDraftItems = new Set();
+let groupDraftAgents = new Set();
+let groupSheetReturnFocus = null;
+let agentSheetReturnFocus = null;
+
+const el = (id) => document.getElementById(id);
+
+const show = (id, visible) => {
+  el(id).hidden = !visible;
+};
+
+function setSidebarCollapsed(collapsed) {
+  el("vault-view").classList.toggle("sidebar-collapsed", collapsed);
+  const button = el("sidebar-toggle");
+  button.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  button.setAttribute("aria-label", collapsed ? "Expand menu" : "Collapse menu");
+  button.title = collapsed ? "Expand menu" : "Collapse menu";
+  try {
+    localStorage.setItem("lotus.sidebar", collapsed ? "collapsed" : "expanded");
+  } catch {
+    // Storage can be disabled; the control still works for this session.
+  }
+}
+
+function initSidebar() {
+  let collapsed = true;
+  try {
+    collapsed = localStorage.getItem("lotus.sidebar") !== "expanded";
+  } catch {
+    collapsed = true;
+  }
+  setSidebarCollapsed(collapsed);
+}
+
+el("sidebar-toggle").addEventListener("click", () => {
+  setSidebarCollapsed(!el("vault-view").classList.contains("sidebar-collapsed"));
+});
+initSidebar();
+
+const TAB_TITLES = {
+  environment: "Environment",
+  credentials: "Credentials",
+  agents: "Agents",
+  schedules: "Schedules",
+  requests: "Requests",
+  activity: "Activity",
+  backups: "Backups",
+  settings: "Settings",
+};
+
+const TAB_SUBTITLES = {
+  environment: "Manage access groups and see exactly what each agent can reach.",
+  credentials: "Add, inspect, and reveal stored secrets.",
+  agents: "Machine identities and their access paths.",
+  schedules: "Control when an agent may act.",
+  requests: "One-time grants and narrow proxy routes.",
+  activity: "Every vault change, request, and decision.",
+  backups: "Encrypted vault and audit-chain snapshots.",
+  settings: "Remote access and security configuration.",
+};
+
+const ACTION_LABELS = {
+  "vault.created": "created the vault",
+  "vault.unlock": "unlocked the vault",
+  "vault.lock": "locked the vault",
+  "item.create": "added a credential",
+  "item.update": "edited a credential",
+  "item.delete": "deleted a credential",
+  "item.reveal": "revealed a secret",
+  "item.metadata_read": "read credential metadata",
+  "agent.enroll": "added an agent",
+  "agent.update": "renamed an agent",
+  "agent.disable": "disabled an agent",
+  "agent.enable": "enabled an agent",
+  "agent.revoke": "revoked an agent",
+  "agent.delete": "deleted an agent",
+  "agent.autoprune": "auto-deleted an agent",
+  "agent.seed_claim": "an agent claimed its seed",
+  "season.set": "set an access schedule",
+  "season.delete": "cleared an access schedule",
+  "tls.enable": "turned on remote access",
+  "tls.disable": "turned off remote access",
+  "group.create": "created an access group",
+  "group.update": "edited an access group",
+  "group.delete": "deleted an access group",
+  "group.apply": "applied group access",
+  "policy.create": "created a proxy route",
+  "policy.update": "edited a proxy route",
+  "policy.delete": "deleted a proxy route",
+  "grant.request": "requested a grant",
+  "grant.issue": "issued a grant",
+  "grant.redeem": "redeemed a grant",
+  "grant.approve": "approved a grant",
+  "grant.deny": "denied a grant",
+  "grant.revoke": "revoked a grant",
+  "proxy.request": "requested a proxy call",
+  "proxy.allow": "allowed a proxy call",
+  "proxy.deny": "denied a proxy call",
+};
+
+function activateTab(name) {
+  const title = TAB_TITLES[name] ? name : "environment";
+  for (const button of document.querySelectorAll("[data-tab]")) {
+    button.setAttribute("aria-selected", button.dataset.tab === title ? "true" : "false");
+  }
+  for (const panel of document.querySelectorAll(".tab-panel")) {
+    panel.hidden = panel.id !== `tab-${title}`;
+  }
+  el("tab-title").textContent = TAB_TITLES[title];
+  const subtitle = el("tab-subtitle");
+  if (subtitle) subtitle.textContent = TAB_SUBTITLES[title] || "";
+  if (title === "activity") {
+    loadEvents().catch((error) => message(error.message));
+  }
+}
+
+for (const button of document.querySelectorAll("[data-tab]")) {
+  button.addEventListener("click", () => activateTab(button.dataset.tab));
+}
+
+const message = (text) => {
+  el("message").textContent = text || "";
+};
+
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (options.body !== undefined) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (state.csrf) {
+    headers.set("X-Lotus-CSRF", state.csrf);
+  }
+  const response = await fetch(path, {
+    ...options,
+    headers,
+    credentials: "same-origin",
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || `request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+async function refreshStatus() {
+  const status = await api("/api/status");
+  state.status = status;
+  if (status.locked) {
+    state.csrf = status.login_csrf;
+    state.session = false;
+    closeGroupSheet();
+    closeAgentSheet();
+  }
+  if (!status.locked && !state.session) {
+    try {
+      const session = await api("/api/session");
+      state.csrf = session.csrf_token;
+      state.session = true;
+    } catch {
+      state.csrf = status.login_csrf;
+      state.session = false;
+    }
+  }
+  const needsSession = status.initialized && !status.locked && !state.session;
+  el("version-label").textContent = `v${status.version}`;
+  el("status-pill").textContent = status.locked ? "locked" : "unlocked";
+  el("status-pill").className = `pill ${status.locked ? "locked" : "unlocked"}`;
+
+  show("setup-view", !status.initialized);
+  show("unlock-view", status.initialized && (status.locked || needsSession));
+  show("vault-view", status.initialized && !status.locked && !needsSession);
+  if (needsSession) {
+    el("unlock-hint").textContent =
+      "The vault was unlocked by an agent. Enter the passphrase to open this management session.";
+  } else {
+    el("unlock-hint").textContent =
+      "The vault is locked. Nothing is served until it is unlocked.";
+  }
+  if (status.initialized && !status.locked && !needsSession) {
+    await loadItems();
+    await loadManagement();
+    await loadTlsStatus();
+  }
+  return status;
+}
+
+async function loadItems() {
+  const data = await api("/api/items");
+  state.items = data.items || [];
+  renderItems();
+}
+
+function renderItems() {
+  const list = el("item-list");
+  list.textContent = "";
+  const query = (el("item-search")?.value || "").trim().toLowerCase();
+  const visible = state.items.filter((item) =>
+    !query || `${item.name || ""} ${item.type} ${hostForItem(item)}`.toLowerCase().includes(query),
+  );
+  el("empty-state").hidden = visible.length !== 0;
+  el("empty-state").textContent = state.items.length
+    ? "No credentials match that filter."
+    : "No credentials yet. Add your first one below.";
+  el("item-count").textContent = `${state.items.length} total`;
+
+  for (const item of visible) {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.id = item.id;
+    if (state.selected && state.selected.id === item.id) {
+      button.className = "selected";
+    }
+    const name = document.createElement("span");
+    name.textContent = item.name || "(unnamed)";
+    const type = document.createElement("span");
+    type.className = "type";
+    type.textContent = `${item.type} · ${hostForItem(item)}`;
+    button.append(name, type);
+    button.addEventListener("click", () => selectItem(item.id));
+    row.append(button);
+    list.append(row);
+  }
+}
+
+async function loadManagement() {
+  const [agents, policies, grants, groups, seasons, backups, enrollments] = await Promise.all([
+    api("/api/agents"),
+    api("/api/policies"),
+    api("/api/grants"),
+    api("/api/groups"),
+    api("/api/seasons"),
+    api("/api/backups"),
+    api("/api/enrollments"),
+  ]);
+  state.agents = agents.agents || [];
+  state.policies = policies.policies || [];
+  state.grants = grants.grants || [];
+  state.groups = groups.groups || [];
+  state.seasons = seasons.seasons || [];
+  state.backups = backups;
+  state.enrollments = enrollments.enrollments || [];
+  renderAgents();
+  renderPolicies();
+  renderGrants();
+  renderGroups();
+  renderSeasons();
+  renderBackups();
+  renderEnrollments();
+  renderEnvironment();
+  updateEnrollmentState();
+}
+
+function fillSelect(select, values, label) {
+  select.textContent = "";
+  for (const value of values) {
+    const option = document.createElement("option");
+    option.value = value.id;
+    option.textContent = label(value);
+    select.append(option);
+  }
+}
+
+function renderEnrollments() {
+  const pending = state.enrollments.filter((entry) => entry.status === "pending");
+  const card = el("pending-enrollments-card");
+  card.hidden = pending.length === 0;
+  el("enrollment-count").textContent = `${pending.length} pending`;
+  const list = el("enrollment-list");
+  list.textContent = "";
+  for (const enrollment of pending) {
+    const row = document.createElement("li");
+    const body = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = enrollment.name;
+    const code = document.createElement("span");
+    code.className = "enrollment-code";
+    code.textContent = enrollment.code;
+    const meta = document.createElement("p");
+    meta.className = "muted";
+    meta.textContent = `ML-DSA ${enrollment.public_key.slice(0, 16)}… · ML-KEM ${enrollment.kem_public_key.slice(0, 16)}… · expires ${new Date(enrollment.expires_at).toLocaleTimeString()}`;
+    body.append(title, code, meta);
+
+    const groups = document.createElement("div");
+    groups.className = "enrollment-groups";
+    const selected = new Set();
+    for (const group of state.groups) {
+      const label = document.createElement("label");
+      label.className = "inline";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) selected.add(group.id);
+        else selected.delete(group.id);
+      });
+      label.append(checkbox, document.createTextNode(` ${group.name}`));
+      groups.append(label);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.textContent = "Approve";
+    approve.addEventListener("click", () =>
+      approveEnrollment(enrollment.id, [...selected]),
+    );
+    const deny = document.createElement("button");
+    deny.type = "button";
+    deny.className = "danger";
+    deny.textContent = "Deny";
+    deny.addEventListener("click", () => denyEnrollment(enrollment.id));
+    actions.append(approve, deny);
+    row.append(body, groups, actions);
+    list.append(row);
+  }
+}
+
+async function approveEnrollment(id, groupIds) {
+  try {
+    await api(`/api/enrollments/${id}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ group_ids: groupIds }),
+    });
+    await loadManagement();
+    message("Agent approved.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+async function denyEnrollment(id) {
+  try {
+    await api(`/api/enrollments/${id}/deny`, { method: "POST" });
+    await loadManagement();
+    message("Enrollment denied.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+function renderAgents() {
+  const list = el("agent-list");
+  list.textContent = "";
+  const active = state.agents.filter((agent) => agent.status === "active").length;
+  el("agent-count").textContent = `${state.agents.length} agents · ${active} active`;
+  el("agent-empty").hidden = state.agents.length > 0;
+
+  for (const agent of state.agents) {
+    const card = document.createElement("li");
+    card.className = `agent-card ${agent.status}`;
+    card.addEventListener("click", (event) => {
+      if (event.target.closest("button")) return;
+      openAgentSheet(agent.id, card);
+    });
+
+    const head = document.createElement("div");
+    head.className = "agent-card-head";
+    const identity = document.createElement("div");
+    identity.className = "agent-identity";
+    const name = document.createElement("span");
+    name.className = "agent-name";
+    name.textContent = agent.name;
+    const id = document.createElement("code");
+    id.className = "agent-id";
+    id.textContent = agent.id.length > 16 ? `${agent.id.slice(0, 16)}…` : agent.id;
+    id.title = agent.id;
+    identity.append(name, id);
+    const status = document.createElement("span");
+    status.className = `status-pill ${agent.status}`;
+    status.textContent = agent.status;
+    head.append(identity, status);
+
+    const meta = document.createElement("div");
+    meta.className = "agent-meta";
+    const created = document.createElement("span");
+    created.textContent = agent.created_at
+      ? `Added ${new Date(agent.created_at).toLocaleDateString()}`
+      : "Added";
+    meta.append(created);
+
+    if (agent.seed_status === "pending") {
+      const badge = document.createElement("span");
+      badge.className = "badge pending";
+      badge.textContent = "private seed pending";
+      meta.append(badge);
+    } else if (agent.seed_status === "expired") {
+      const badge = document.createElement("span");
+      badge.className = "badge expired";
+      badge.textContent = "private seed expired";
+      meta.append(badge);
+    } else if (agent.seed_status === "claimed") {
+      const badge = document.createElement("span");
+      badge.className = "badge claimed";
+      badge.textContent = "seed claimed";
+      meta.append(badge);
+    }
+
+    const season = state.seasons.find((entry) => entry.agent_id === agent.id);
+    if (season) {
+      const badge = document.createElement("span");
+      badge.className = `badge ${season.active_now ? "open" : "closed"}`;
+      badge.textContent = `${season.active_now ? "in window" : "closed"} · ${season.summary}`;
+      meta.append(badge);
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "badge open";
+      badge.textContent = "no schedule";
+      meta.append(badge);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    if (agent.status !== "revoked") {
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "quiet";
+      edit.textContent = "Edit";
+      edit.addEventListener("click", () => renameAgent(agent.id, agent.name));
+      actions.append(edit);
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "quiet";
+      toggle.textContent = agent.status === "active" ? "Disable" : "Enable";
+      toggle.addEventListener("click", () =>
+        setAgentEnabled(agent.id, agent.status !== "active"),
+      );
+      actions.append(toggle);
+    }
+    if (agent.status === "active") {
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "quiet";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () => revokeAgent(agent.id));
+      actions.append(revoke);
+    }
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = "Delete";
+    remove.addEventListener("click", () => deleteAgent(agent.id, agent.name));
+    actions.append(remove);
+
+    card.append(head, meta, actions);
+    list.append(card);
+  }
+  fillSelect(
+    el("policy-agent"),
+    state.agents.filter((agent) => agent.status === "active"),
+    (agent) => agent.name,
+  );
+  fillSelect(el("policy-item"), state.items, (item) => item.name || item.id);
+}
+
+async function loadTlsStatus() {
+  try {
+    state.tls = await api("/api/tls");
+    renderTls();
+  } catch (error) {
+    state.tls = null;
+    renderTls();
+  }
+}
+
+function renderTls() {
+  const tls = state.tls || { enabled: false, ca_available: false };
+  el("tls-pill").textContent = tls.enabled ? "on" : "off";
+  el("tls-pill").className = `status-pill ${tls.enabled ? "active" : "disabled"}`;
+  el("tls-summary").textContent = tls.enabled
+    ? "Remote access is on. Give each agent the CA certificate below."
+    : "Remote access is off. Turn it on to let agents connect over TLS without an SSH tunnel.";
+  el("tls-details").hidden = !tls.enabled;
+  el("tls-enable").hidden = tls.enabled;
+  el("tls-disable").hidden = !tls.enabled;
+  el("tls-endpoint").textContent = tls.endpoint || "https://vault.example.com:9443";
+}
+
+async function setTls(enabled) {
+  try {
+    await api(enabled ? "/api/tls/enable" : "/api/tls/disable", { method: "POST" });
+    await loadTlsStatus();
+    message(enabled ? "Remote access is on. Download the CA for each agent." : "Remote access is off.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+async function setAgentEnabled(id, enabled) {
+  try {
+    await api(`/api/agents/${id}/enabled`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+    await loadManagement();
+    message(enabled ? "Agent enabled." : "Agent disabled.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+async function renameAgent(id, currentName) {
+  const name = window.prompt("Agent name", currentName);
+  if (name === null) return;
+  const trimmed = name.trim();
+  if (!trimmed) {
+    message("Agent name is required.");
+    return;
+  }
+  try {
+    await api(`/api/agents/${id}`, {
+      method: "POST",
+      body: JSON.stringify({ name: trimmed }),
+    });
+    await loadManagement();
+    message("Agent name updated.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+async function deleteAgent(id, name) {
+  if (!confirm(`Delete agent ${name}? Its group memberships and grants will be removed.`)) {
+    return;
+  }
+  try {
+    await api(`/api/agents/${id}/delete`, { method: "POST" });
+    await loadManagement();
+    message("Agent deleted.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+function transferItem(kind, id, label, selected) {
+  const item = document.createElement("li");
+  item.className = "transfer-item";
+  item.draggable = true;
+  item.innerHTML = "";
+  const text = document.createElement("span");
+  text.textContent = label;
+  const hint = document.createElement("span");
+  hint.className = "transfer-hint";
+  hint.textContent = selected ? "Remove" : "Add";
+  item.append(text, hint);
+  item.addEventListener("click", () => {
+    const target = kind === "items" ? groupDraftItems : groupDraftAgents;
+    if (target.has(id)) target.delete(id);
+    else target.add(id);
+    renderGroups();
+  });
+  item.addEventListener("dragstart", (event) => {
+    event.dataTransfer.setData("text/plain", `${kind}:${id}`);
+    event.dataTransfer.effectAllowed = "move";
+  });
+  return item;
+}
+
+function fillTransferList(list, kind, selected, values, label, query) {
+  list.textContent = "";
+  const needle = query.trim().toLowerCase();
+  const ordered = [...values].sort((left, right) =>
+    label(left).localeCompare(label(right), undefined, { numeric: true }),
+  );
+  for (const value of ordered) {
+    const isSelected = selected.has(value.id);
+    if (isSelected) continue;
+    const text = label(value);
+    if (needle && !text.toLowerCase().includes(needle)) continue;
+    list.append(transferItem(kind, value.id, text, false));
+  }
+  if (!list.children.length) {
+    const empty = document.createElement("li");
+    empty.className = "transfer-empty";
+    empty.textContent = needle ? "No matches." : "Nothing left to add.";
+    list.append(empty);
+  }
+}
+
+function plural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function itemById(id) {
+  return state.items.find((entry) => entry.id === id) || null;
+}
+
+function agentById(id) {
+  return state.agents.find((entry) => entry.id === id) || null;
+}
+
+function groupById(id) {
+  return state.groups.find((entry) => entry.id === id) || null;
+}
+
+function itemLabel(id) {
+  const item = itemById(id);
+  return item ? item.name || item.id : "Credential";
+}
+
+function agentLabel(id) {
+  const agent = agentById(id);
+  return agent ? agent.name : "Agent";
+}
+
+function hostForItem(item) {
+  const raw = (item?.url || "").trim();
+  if (!raw) return "Service only";
+  try {
+    const value = raw.includes("://") ? raw : `https://${raw}`;
+    const parsed = new URL(value);
+    return parsed.hostname || "Service only";
+  } catch {
+    return raw.split("/")[0] || "Service only";
+  }
+}
+
+function groupsForAgent(agentId) {
+  return state.groups.filter((group) => group.agent_ids.includes(agentId));
+}
+
+function agentCanUnlock(agentId) {
+  return groupsForAgent(agentId).some((group) => group.can_unlock);
+}
+
+function directItemsForAgent(agentId) {
+  const inherited = new Set(
+    groupsForAgent(agentId).flatMap((group) => group.item_ids),
+  );
+  return state.policies
+    .filter((policy) => policy.agent_id === agentId && policy.mode === "grant")
+    .map((policy) => policy.item_id)
+    .filter((id, index, all) => !inherited.has(id) && all.indexOf(id) === index);
+}
+
+function unlockBadgeIcon() {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "tree-icon");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Can unlock the vault");
+  const shackle = document.createElementNS(namespace, "path");
+  shackle.setAttribute("d", "M7 10V7a5 5 0 0 1 9.6-2");
+  const body = document.createElementNS(namespace, "rect");
+  body.setAttribute("x", "5");
+  body.setAttribute("y", "10");
+  body.setAttribute("width", "14");
+  body.setAttribute("height", "10");
+  body.setAttribute("rx", "2");
+  svg.append(shackle, body);
+  return svg;
+}
+
+function treeNode(label, kind, children = [], badge = "", icon = "") {
+  const li = document.createElement("li");
+  const line = document.createElement("span");
+  line.className = "tree-label";
+  if (icon === "unlock") line.append(unlockBadgeIcon());
+  const text = document.createElement("span");
+  text.textContent = label;
+  line.append(text);
+  if (kind) {
+    const kindLabel = document.createElement("span");
+    kindLabel.className = "tree-kind";
+    kindLabel.textContent = kind;
+    line.append(kindLabel);
+  }
+  if (badge) {
+    const badgeLabel = document.createElement("span");
+    badgeLabel.className = "tree-badge";
+    badgeLabel.textContent = badge;
+    line.append(badgeLabel);
+  }
+  li.append(line);
+  if (children.length) {
+    const list = document.createElement("ul");
+    for (const child of children) list.append(child);
+    li.append(list);
+  }
+  return li;
+}
+
+function treeList(root) {
+  const list = document.createElement("ul");
+  list.className = "tree";
+  list.append(root);
+  return list;
+}
+
+function groupTreeRoot(group) {
+  const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
+  const items = group.item_ids.map((id) => itemById(id)).filter(Boolean);
+  const agentNodes = agents.map((agent) =>
+    treeNode(agent.name, "agent", [], agent.status, agentCanUnlock(agent.id) ? "unlock" : ""),
+  );
+  const itemNodes = items.map((item) =>
+    treeNode(item.name || item.id, item.type, [
+      treeNode(hostForItem(item), "host"),
+    ]),
+  );
+  return treeNode(group.name, "group", [
+    treeNode(`Agents (${agents.length})`, "branch", agentNodes),
+    treeNode(`Credentials (${items.length})`, "branch", itemNodes),
+  ], "", group.can_unlock ? "unlock" : "");
+}
+
+function renderGroupTree(groupId) {
+  const panel = el("group-tree-panel");
+  const container = el("group-tree");
+  const summary = el("group-tree-summary");
+  if (!panel || !container) return;
+  const group = groupById(groupId);
+  if (!group) {
+    panel.hidden = true;
+    if (summary) summary.textContent = "";
+    return;
+  }
+  panel.hidden = false;
+  if (summary) {
+    summary.textContent = `${plural(group.agent_ids.length, "agent", "agents")} · ${plural(group.item_ids.length, "credential", "credentials")}`;
+  }
+  container.textContent = "";
+  container.append(treeList(groupTreeRoot(group)));
+}
+
+function agentTreeRoot(agentId) {
+  const agent = agentById(agentId);
+  if (!agent) return null;
+  const groups = groupsForAgent(agentId);
+  const direct = directItemsForAgent(agentId);
+  const groupNodes = groups.map((group) => {
+    const items = group.item_ids.map((id) => itemById(id)).filter(Boolean);
+    return treeNode(group.name, "group", items.map((item) =>
+      treeNode(item.name || item.id, item.type, [
+        treeNode(hostForItem(item), "host"),
+      ]),
+    ), "", group.can_unlock ? "unlock" : "");
+  });
+  const directNodes = direct.map((id) => {
+    const item = itemById(id);
+    return item
+      ? treeNode(item.name || item.id, item.type, [treeNode(hostForItem(item), "host")], "direct")
+      : null;
+  }).filter(Boolean);
+  return treeNode(agent.name, "agent", [
+    treeNode(`Via groups (${groups.length})`, "inherited", groupNodes),
+    treeNode(`Direct (${directNodes.length})`, "direct", directNodes),
+  ], "", agentCanUnlock(agentId) ? "unlock" : "");
+}
+
+function renderAgentDirectEditor(agentId) {
+  const list = el("agent-direct-list");
+  const empty = el("agent-direct-empty");
+  const count = el("agent-direct-count");
+  const select = el("agent-direct-select");
+  const add = el("agent-direct-add");
+  if (!list || !empty || !count || !select || !add) return;
+  const agent = agentById(agentId);
+  if (!agent) return;
+  const direct = directItemsForAgent(agentId);
+  const inherited = new Set(
+    groupsForAgent(agentId).flatMap((group) => group.item_ids),
+  );
+  const available = state.items.filter(
+    (item) => !direct.includes(item.id) && !inherited.has(item.id),
+  );
+  count.textContent = `${direct.length}`;
+  empty.hidden = direct.length > 0;
+  list.textContent = "";
+  for (const id of direct) {
+    const item = itemById(id);
+    if (!item) continue;
+    const row = document.createElement("li");
+    const text = document.createElement("div");
+    const name = document.createElement("strong");
+    name.textContent = item.name || item.id;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    meta.textContent = `${item.type} · ${hostForItem(item)}`;
+    text.append(name, meta);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      removeDirectAccess(agent, item).catch((error) => message(error.message));
+    });
+    row.append(text, remove);
+    list.append(row);
+  }
+  fillSelect(select, available, (item) => item.name || item.id);
+  select.disabled = available.length === 0;
+  add.disabled = available.length === 0;
+}
+
+async function removeDirectAccess(agent, item) {
+  if (!window.confirm(`Remove ${agent.name}'s direct access to ${item.name || "this credential"}?`)) return;
+  await api("/api/policies/delete", {
+    method: "POST",
+    body: JSON.stringify({ agent_id: agent.id, item_id: item.id }),
+  });
+  await loadManagement();
+  renderAgentSheet(agent.id);
+  message(`Direct access removed: ${agent.name} can no longer use ${item.name || "that credential"}.`);
+}
+
+async function grantDirectAccess() {
+  const agent = agentById(activeAgentSheetId);
+  const item = itemById(el("agent-direct-select").value);
+  if (!agent || !item) return;
+  await api("/api/policies", {
+    method: "POST",
+    body: JSON.stringify({
+      agent_id: agent.id,
+      item_id: item.id,
+      mode: "grant",
+      high_risk: false,
+    }),
+  });
+  await loadManagement();
+  renderAgentSheet(agent.id);
+  message(`Direct access granted: ${agent.name} can use ${item.name || "that credential"}.`);
+}
+
+function renderAgentSheet(agentId) {
+  const container = el("agent-tree");
+  const title = el("agent-sheet-title");
+  const meta = el("agent-sheet-meta");
+  const agent = agentById(agentId);
+  const root = agentTreeRoot(agentId);
+  if (!container || !title || !agent || !root) return;
+  activeAgentSheetId = agentId;
+  title.textContent = agent.name;
+  if (meta) {
+    const groups = groupsForAgent(agentId);
+    const direct = directItemsForAgent(agentId);
+    meta.textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
+  }
+  container.textContent = "";
+  container.append(treeList(root));
+  renderAgentDirectEditor(agentId);
+}
+
+function envCard(kind, id, title, meta, hint, risk = false) {
+  const card = document.createElement("div");
+  card.className = `env-card ${kind}-card${risk ? " high-risk" : ""}`;
+  card.dataset.kind = kind;
+  card.dataset.id = id;
+  const head = document.createElement("div");
+  head.className = "env-card-title";
+  const label = document.createElement("span");
+  label.textContent = title;
+  head.append(label);
+  const body = document.createElement("div");
+  body.className = "env-card-meta";
+  body.textContent = meta;
+  card.append(head, body);
+  if (hint) {
+    const hintLine = document.createElement("div");
+    hintLine.className = "env-card-hint";
+    hintLine.textContent = hint;
+    card.append(hintLine);
+  }
+  card.addEventListener("click", (event) => {
+    if (event.target.closest("button")) return;
+    setEnvironmentSelection(kind, id);
+  });
+  if (kind === "agent" || kind === "credential") {
+    card.draggable = true;
+    card.addEventListener("dragstart", (event) => {
+      event.dataTransfer.setData("text/plain", `${kind}:${id}`);
+      event.dataTransfer.effectAllowed = "move";
+      card.classList.add("dragging");
+    });
+    card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  }
+  if (kind === "group" || kind === "agent") {
+    card.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      card.classList.add("drop-active");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("drop-active"));
+    card.addEventListener("drop", (event) => {
+      event.preventDefault();
+      card.classList.remove("drop-active");
+      const raw = event.dataTransfer.getData("text/plain");
+      handleEnvironmentDrop(kind, id, raw).catch((error) => message(error.message));
+    });
+    const dropHint = document.createElement("div");
+    dropHint.className = "drop-label";
+    dropHint.textContent = kind === "group"
+      ? "Drop credentials or agents here"
+      : "Drop a credential here for direct access";
+    card.append(dropHint);
+  }
+  return card;
+}
+
+async function handleEnvironmentDrop(targetKind, targetId, raw) {
+  const [kind, id] = String(raw || "").split(":");
+  if (!kind || !id) return;
+  if (targetKind === "group" && kind === "credential") {
+    const group = groupById(targetId);
+    const item = itemById(id);
+    if (!group || !item) return;
+    if (group.item_ids.includes(id)) {
+      message(`${item.name || "Credential"} is already in ${group.name}.`);
+      return;
+    }
+    state.selectedEnvironment = { kind: "group", id: targetId };
+    await saveGroupMembership(group, [...group.item_ids, id], group.agent_ids);
+    message(`${item.name || "Credential"} added to ${group.name}.`);
+    return;
+  }
+  if (targetKind === "group" && kind === "agent") {
+    const group = groupById(targetId);
+    const agent = agentById(id);
+    if (!group || !agent) return;
+    if (agent.status !== "active") {
+      message(`Enable ${agent.name} before adding it to a group.`);
+      return;
+    }
+    if (group.agent_ids.includes(id)) {
+      message(`${agent.name} is already in ${group.name}.`);
+      return;
+    }
+    state.selectedEnvironment = { kind: "group", id: targetId };
+    await saveGroupMembership(group, group.item_ids, [...group.agent_ids, id]);
+    message(`${agent.name} added to ${group.name}.`);
+    return;
+  }
+  if (targetKind === "agent" && kind === "credential") {
+    const agent = agentById(targetId);
+    const item = itemById(id);
+    if (!agent || !item) return;
+    if (agent.status !== "active") {
+      message(`Enable ${agent.name} before assigning credentials.`);
+      return;
+    }
+    const via = groupsForAgent(agent.id).find((group) => group.item_ids.includes(id));
+    if (via) {
+      message(`${item.name || "Credential"} is already available through ${via.name}.`);
+      return;
+    }
+    state.selectedEnvironment = { kind: "agent", id: agent.id };
+    await api("/api/policies", {
+      method: "POST",
+      body: JSON.stringify({
+        agent_id: agent.id,
+        item_id: id,
+        mode: "grant",
+        high_risk: false,
+      }),
+    });
+    await loadManagement();
+    message(`Direct access granted: ${agent.name} can use ${item.name || "credential"}.`);
+  }
+}
+
+async function saveGroupMembership(group, itemIds, agentIds) {
+  await api(`/api/groups/${group.id}`, {
+    method: "POST",
+    body: JSON.stringify({
+      name: group.name,
+      high_risk: false,
+      can_unlock: Boolean(group.can_unlock),
+      item_ids: itemIds,
+      agent_ids: agentIds,
+    }),
+  });
+  await api(`/api/groups/${group.id}/apply`, { method: "POST" });
+  await loadManagement();
+}
+
+function setEnvironmentSelection(kind, id) {
+  state.selectedEnvironment = { kind, id };
+  syncEnvironmentSelection();
+  renderEnvironmentTree();
+}
+
+function syncEnvironmentSelection() {
+  const selected = state.selectedEnvironment;
+  for (const node of document.querySelectorAll(".env-card.selected, .group-row.selected")) {
+    node.classList.remove("selected");
+  }
+  if (!selected) return;
+  if (selected.kind === "group") {
+    const row = document.querySelector(`.group-row[data-group-id="${selected.id}"]`);
+    if (row) row.classList.add("selected");
+  } else {
+    const card = document.querySelector(`.env-card[data-kind="${selected.kind}"][data-id="${selected.id}"]`);
+    if (card) card.classList.add("selected");
+  }
+}
+
+function credentialTreeRoot(item) {
+  const groups = state.groups.filter((group) => group.item_ids.includes(item.id));
+  const directAgents = state.agents.filter((agent) =>
+    directItemsForAgent(agent.id).includes(item.id),
+  );
+  const groupNodes = groups.map((group) => {
+    const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
+    return treeNode(group.name, "group", agents.map((agent) =>
+      treeNode(agent.name, "agent", [], agent.status),
+    ));
+  });
+  return treeNode(item.name || item.id, item.type, [
+    treeNode(hostForItem(item), "host"),
+    treeNode(`Groups (${groups.length})`, "branch", groupNodes),
+    treeNode(`Direct agents (${directAgents.length})`, "direct",
+      directAgents.map((agent) => treeNode(agent.name, "agent", [], agent.status))),
+  ]);
+}
+
+function hostTreeRoot(host) {
+  const items = state.items.filter((item) => hostForItem(item) === host);
+  return treeNode(host, "host", items.map((item) => {
+    const groups = state.groups.filter((group) => group.item_ids.includes(item.id));
+    return treeNode(item.name || item.id, item.type, [
+      treeNode(`Groups (${groups.length})`, "branch",
+        groups.map((group) => treeNode(group.name, "group"))),
+    ]);
+  }));
+}
+
+function renderEnvironmentTree() {
+  const container = el("env-tree");
+  const title = el("env-tree-title");
+  const summary = el("env-tree-summary");
+  const empty = el("env-tree-empty");
+  const actions = el("env-tree-actions");
+  if (!container || !title || !summary || !empty || !actions) return;
+  const selected = state.selectedEnvironment;
+  const group = selected?.kind === "group" ? groupById(selected.id) : null;
+  const agent = selected?.kind === "agent" ? agentById(selected.id) : null;
+  const item = selected?.kind === "credential" ? itemById(selected.id) : null;
+  const hostExists = selected?.kind === "host"
+    && state.items.some((entry) => hostForItem(entry) === selected.id);
+
+  let root = null;
+  actions.hidden = true;
+  if (group) {
+    root = groupTreeRoot(group);
+    title.textContent = group.name;
+    summary.textContent = `${plural(group.agent_ids.length, "agent", "agents")} · ${plural(group.item_ids.length, "credential", "credentials")}`;
+    actions.hidden = false;
+    el("env-tree-edit").textContent = "Edit group";
+    show("env-tree-delete", true);
+  } else if (agent) {
+    root = agentTreeRoot(agent.id);
+    title.textContent = agent.name;
+    summary.textContent = `Agent · ${agent.status}`;
+    actions.hidden = false;
+    el("env-tree-edit").textContent = "Edit agent access";
+    show("env-tree-delete", false);
+  } else if (item) {
+    root = credentialTreeRoot(item);
+    title.textContent = item.name || item.id;
+    summary.textContent = `Credential · ${item.type} · ${hostForItem(item)}`;
+  } else if (hostExists) {
+    root = hostTreeRoot(selected.id);
+    title.textContent = selected.id;
+    summary.textContent = "Host";
+  } else {
+    title.textContent = "Access tree";
+    summary.textContent = "Select a group, agent, credential, or host.";
+  }
+  container.textContent = "";
+  if (!root) {
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
+  container.append(treeList(root));
+}
+
+function renderEnvironment() {
+  const listAgents = el("env-agents");
+  const listItems = el("env-credentials");
+  const listHosts = el("env-hosts");
+  if (!listAgents || !listItems || !listHosts) return;
+  listAgents.textContent = "";
+  listItems.textContent = "";
+  listHosts.textContent = "";
+
+  for (const agent of state.agents) {
+    const groups = groupsForAgent(agent.id);
+    const direct = directItemsForAgent(agent.id);
+    const meta = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
+    const card = envCard("agent", agent.id, agent.name, meta, "Drop a credential for direct access");
+    listAgents.append(card);
+  }
+  for (const item of state.items) {
+    const host = hostForItem(item);
+    const card = envCard("credential", item.id, item.name || item.id, `${item.type} · ${host}`, "Drag to a group or agent");
+    listItems.append(card);
+  }
+  const hosts = new Map();
+  for (const item of state.items) {
+    const host = hostForItem(item);
+    if (!hosts.has(host)) hosts.set(host, []);
+    hosts.get(host).push(item.name || item.id);
+  }
+  for (const [host, names] of [...hosts.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+    const card = envCard("host", host, host, plural(names.length, "credential", "credentials"), "");
+    listHosts.append(card);
+  }
+
+  el("env-agent-total").textContent = `${state.agents.length}`;
+  el("env-item-total").textContent = `${state.items.length}`;
+  el("env-host-total").textContent = `${hosts.size}`;
+  el("env-agent-empty").hidden = state.agents.length > 0;
+  el("env-item-empty").hidden = state.items.length > 0;
+  el("env-host-empty").hidden = hosts.size > 0;
+
+  const current = state.selectedEnvironment;
+  const stillExists = current?.kind === "group" ? Boolean(groupById(current.id))
+    : current?.kind === "agent" ? Boolean(agentById(current.id))
+    : current?.kind === "credential" ? Boolean(itemById(current.id))
+    : current?.kind === "host" ? hosts.has(current.id)
+    : false;
+  if (!stillExists) {
+    state.selectedEnvironment = state.groups.length
+      ? { kind: "group", id: state.groups[0].id }
+      : state.agents.length
+        ? { kind: "agent", id: state.agents[0].id }
+        : null;
+  }
+  syncEnvironmentSelection();
+  renderEnvironmentTree();
+}
+
+function openAgentSheet(agentId, opener = null) {
+  if (el("group-sheet") && !el("group-sheet").hidden) closeGroupSheet();
+  agentSheetReturnFocus = opener || document.activeElement;
+  activeAgentSheetId = agentId;
+  el("sheet-scrim").hidden = false;
+  el("agent-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  renderAgentSheet(agentId);
+  el("agent-sheet-close").focus();
+}
+
+function closeAgentSheet() {
+  if (el("agent-sheet").hidden) return;
+  el("agent-sheet").hidden = true;
+  el("sheet-scrim").hidden = true;
+  document.body.classList.remove("sheet-open");
+  activeAgentSheetId = null;
+  if (agentSheetReturnFocus && !agentSheetReturnFocus.hidden) agentSheetReturnFocus.focus();
+  agentSheetReturnFocus = null;
+}
+
+function fillSelectedList(list, kind, selected, values, label) {
+  list.textContent = "";
+  for (const value of values) {
+    if (!selected.has(value.id)) continue;
+    list.append(transferItem(kind, value.id, label(value), true));
+  }
+  if (!list.children.length) {
+    const empty = document.createElement("li");
+    empty.className = "transfer-empty";
+    empty.textContent = "Nothing selected yet.";
+    list.append(empty);
+  }
+}
+
+function setupDropTargets() {
+  for (const list of document.querySelectorAll("[data-drop]")) {
+    list.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      list.classList.add("drop-active");
+    });
+    list.addEventListener("dragleave", () => list.classList.remove("drop-active"));
+    list.addEventListener("drop", (event) => {
+      event.preventDefault();
+      list.classList.remove("drop-active");
+      const data = event.dataTransfer.getData("text/plain").split(":");
+      if (data.length !== 2) return;
+      const [kind, id] = data;
+      if (kind !== "items" && kind !== "agents") return;
+      const target = kind === "items" ? groupDraftItems : groupDraftAgents;
+      if (list.dataset.drop === `${kind}-add`) target.add(id);
+      if (list.dataset.drop === `${kind}-remove`) target.delete(id);
+      renderGroups();
+    });
+  }
+}
+
+function renderGroups() {
+  const availableItems = el("group-items-available");
+  const selectedItems = el("group-items-selected");
+  const availableAgents = el("group-agents-available");
+  const selectedAgents = el("group-agents-selected");
+  if (!availableItems || !selectedAgents) return;
+
+  const itemName = (item) => item.name || item.id;
+  const agentName = (agent) => agent.name;
+  const selectableAgents = state.agents.filter((agent) => agent.status !== "revoked");
+
+  fillTransferList(
+    availableItems,
+    "items",
+    groupDraftItems,
+    state.items,
+    itemName,
+    el("group-item-search").value,
+  );
+  fillSelectedList(selectedItems, "items", groupDraftItems, state.items, itemName);
+  fillTransferList(
+    availableAgents,
+    "agents",
+    groupDraftAgents,
+    selectableAgents,
+    agentName,
+    el("group-agent-search").value,
+  );
+  fillSelectedList(selectedAgents, "agents", groupDraftAgents, selectableAgents, agentName);
+
+  el("group-item-count").textContent = `${state.items.length - groupDraftItems.size} available`;
+  el("group-item-selected-count").textContent = `${groupDraftItems.size} selected`;
+  el("group-agent-count").textContent =
+    `${selectableAgents.length - groupDraftAgents.size} available`;
+  el("group-agent-selected-count").textContent = `${groupDraftAgents.size} selected`;
+
+  const list = el("group-list");
+  list.textContent = "";
+  el("group-count").textContent = `${state.groups.length} total`;
+  for (const group of state.groups) {
+    const row = document.createElement("li");
+    row.className = "group-row access-group-row";
+    row.dataset.groupId = group.id;
+    if (state.selectedEnvironment?.kind === "group" && state.selectedEnvironment.id === group.id) {
+      row.classList.add("selected");
+    }
+    row.addEventListener("click", (event) => {
+      if (event.target.closest("button")) return;
+      setEnvironmentSelection("group", group.id);
+    });
+    row.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      row.classList.add("drop-active");
+    });
+    row.addEventListener("dragleave", () => row.classList.remove("drop-active"));
+    row.addEventListener("drop", (event) => {
+      event.preventDefault();
+      row.classList.remove("drop-active");
+      const raw = event.dataTransfer.getData("text/plain");
+      handleEnvironmentDrop("group", group.id, raw).catch((error) => message(error.message));
+    });
+    const body = document.createElement("div");
+    body.className = "privilege-body";
+    const top = document.createElement("div");
+    top.className = "privilege-top";
+    const name = document.createElement("span");
+    name.className = "group-name";
+    name.textContent = group.name;
+    top.append(name);
+    const meta = document.createElement("span");
+    meta.className = "group-meta";
+    meta.textContent = `${plural(group.item_ids.length, "credential", "credentials")} · ${plural(group.agent_ids.length, "agent", "agents")}${group.can_unlock ? " · unlock group" : ""}`;
+
+    const chips = document.createElement("div");
+    chips.className = "privilege-chips";
+    const names = [
+      ...group.item_ids.map((id) => itemLabel(id)),
+      ...group.agent_ids.map((id) => `@${agentLabel(id)}`),
+    ];
+    for (const value of names.slice(0, 6)) {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = value;
+      chips.append(chip);
+    }
+    if (names.length > 6) {
+      const chip = document.createElement("span");
+      chip.className = "chip more";
+      chip.textContent = `+${names.length - 6}`;
+      chips.append(chip);
+    }
+    if (!names.length) {
+      const chip = document.createElement("span");
+      chip.className = "chip more";
+      chip.textContent = "empty group";
+      chips.append(chip);
+    }
+    body.append(top, meta, chips);
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "quiet";
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => beginGroupEdit(group.id, edit));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = "Delete";
+    remove.addEventListener("click", () => deleteGroup(group.id, group.name));
+    actions.append(edit, remove);
+
+    row.append(body, actions);
+    list.append(row);
+  }
+  el("group-empty").hidden = state.groups.length > 0;
+  if (editingGroup) renderGroupTree(editingGroup);
+}
+
+setupDropTargets();
+
+function renderBackups() {
+  const data = state.backups;
+  if (!data) return;
+  const config = data.config || {};
+  const destination = config.destination || { kind: "local" };
+  const schedule = config.schedule || { frequency: "off", time: "02:00", weekday: 1, timezone: "America/Chicago" };
+
+  el("backup-kind").value = destination.kind || "local";
+  el("backup-nfs-server").value = destination.server || "";
+  el("backup-nfs-export").value = destination.export || "";
+  el("backup-nfs-folder").value = destination.folder || "lotus-bearer";
+  el("backup-smb-server").value = destination.server || "";
+  el("backup-smb-share").value = destination.share || "";
+  el("backup-smb-folder").value = destination.folder || "lotus-bearer";
+  el("backup-smb-username").value = destination.username || "";
+  el("backup-smb-domain").value = destination.domain || "";
+  el("backup-smb-password").value = "";
+  el("backup-smb-password").placeholder = destination.password_set
+    ? "saved; leave blank to keep"
+    : "optional";
+
+  el("backup-frequency").value = schedule.frequency || "off";
+  el("backup-time").value = schedule.time || "02:00";
+  el("backup-weekday").value = String(schedule.weekday || 1);
+  el("backup-timezone").value = schedule.timezone || "America/Chicago";
+  toggleBackupFields();
+
+  const status = data.status || {};
+  if (status.last_run) {
+    const when = new Date(status.last_run).toLocaleString();
+    el("backup-status").textContent = `${status.last_ok ? "Last backup OK" : "Last backup failed"} · ${when} · ${status.message || ""}`;
+  } else {
+    el("backup-status").textContent = "No backups yet.";
+  }
+  el("backup-next").textContent = data.next_run
+    ? `Next: ${new Date(data.next_run).toLocaleString()}`
+    : "Schedule off";
+
+  const backups = data.local || [];
+  el("backup-count").textContent = `${backups.length} local`;
+  el("backup-empty").hidden = backups.length > 0;
+  const list = el("backup-list");
+  list.textContent = "";
+  for (const backup of backups) {
+    const row = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = backup.name;
+    const size = document.createElement("span");
+    size.className = "muted";
+    size.textContent = `${Math.ceil(backup.bytes / 1024)} KB`;
+    row.append(name, size);
+    list.append(row);
+  }
+}
+
+function toggleBackupFields() {
+  const kind = el("backup-kind").value;
+  el("backup-nfs-fields").hidden = kind !== "nfs";
+  el("backup-smb-fields").hidden = kind !== "smb";
+  const frequency = el("backup-frequency").value;
+  el("backup-schedule-fields").hidden = frequency === "off";
+  el("backup-weekly-fields").hidden = frequency !== "weekly";
+}
+
+function renderSeasons() {
+  const select = el("season-agent");
+  const current = select.value;
+  fillSelect(
+    select,
+    state.agents.filter((agent) => agent.status !== "revoked"),
+    (agent) => `${agent.name} (${agent.status})`,
+  );
+  if ([...select.options].some((option) => option.value === current)) {
+    select.value = current;
+  }
+
+  const list = el("season-list");
+  list.textContent = "";
+  for (const season of state.seasons) {
+    const row = document.createElement("li");
+    row.className = "group-row";
+    const body = document.createElement("div");
+    const name = document.createElement("span");
+    name.className = "group-name";
+    name.textContent = season.agent_name;
+    const meta = document.createElement("span");
+    meta.className = "group-meta";
+    const stateLabel = season.active_now ? "open now" : "closed now";
+    const expiry = season.expires_at
+      ? ` · expires ${new Date(season.expires_at).toLocaleString()}`
+      : "";
+    const auto = season.auto_delete_at
+      ? ` · auto-delete ${new Date(season.auto_delete_at).toLocaleString()}`
+      : "";
+    meta.textContent = `${season.summary} · ${stateLabel}${expiry}${auto}`;
+    body.append(name, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "quiet";
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => beginSeasonEdit(season.agent_id));
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "danger";
+    clear.textContent = "Clear schedule";
+    clear.addEventListener("click", () => clearSeason(season.agent_id, season.agent_name));
+    actions.append(edit, clear);
+    row.append(body, actions);
+    list.append(row);
+  }
+  el("season-empty").hidden = state.seasons.length > 0;
+}
+
+function beginSeasonEdit(agentId) {
+  const season = state.seasons.find((entry) => entry.agent_id === agentId);
+  if (!season) return;
+  el("season-agent").value = agentId;
+  el("season-mode").value = season.mode;
+  el("season-start").value = minutesToTime(season.start_minute);
+  el("season-end").value = minutesToTime(season.end_minute);
+  el("season-timezone").value = season.timezone;
+  el("season-expires").value = localInputValue(season.expires_at);
+  el("season-autodelete").value = localInputValue(season.auto_delete_at);
+  for (const checkbox of document.querySelectorAll("#season-days input")) {
+    checkbox.checked = Boolean(season.days & (1 << (Number(checkbox.value) - 1)));
+  }
+  el("season-clear").disabled = false;
+  toggleSeasonWindow();
+  activateTab("schedules");
+  el("season-mode").focus();
+}
+
+function resetSeasonForm() {
+  el("season-form").reset();
+  el("season-mode").value = "always";
+  el("season-start").value = "09:00";
+  el("season-end").value = "17:00";
+  el("season-timezone").value = "America/New_York";
+  el("season-expires").value = "";
+  el("season-autodelete").value = "";
+  for (const checkbox of document.querySelectorAll("#season-days input")) {
+    checkbox.checked = false;
+  }
+  el("season-clear").disabled = true;
+  toggleSeasonWindow();
+}
+
+function toggleSeasonWindow() {
+  el("season-window").hidden = el("season-mode").value !== "window";
+}
+
+function minutesToTime(minutes) {
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
+function localInputValue(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function localInputToIso(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+async function clearSeason(agentId, agentName) {
+  if (!confirm(`Clear the access schedule for ${agentName}? Access becomes always open.`)) {
+    return;
+  }
+  try {
+    await api(`/api/agents/${agentId}/season/delete`, { method: "POST" });
+    resetSeasonForm();
+    await loadManagement();
+    message("Schedule cleared; the agent is always open.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+function groupSheetFocusables() {
+  return [...el("group-sheet").querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]',
+  )].filter((node) => !node.hidden && node.getClientRects().length > 0);
+}
+
+function openGroupSheet(opener = null) {
+  groupSheetReturnFocus = opener || document.activeElement;
+  el("sheet-scrim").hidden = false;
+  el("group-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("group-name").focus();
+}
+
+function closeGroupSheet() {
+  if (el("group-sheet").hidden) return;
+  el("group-sheet").hidden = true;
+  el("sheet-scrim").hidden = true;
+  document.body.classList.remove("sheet-open");
+  if (groupSheetReturnFocus && !groupSheetReturnFocus.hidden) {
+    groupSheetReturnFocus.focus();
+  }
+  groupSheetReturnFocus = null;
+}
+
+function beginGroupEdit(id, opener = null) {
+  const group = state.groups.find((entry) => entry.id === id);
+  if (!group) return;
+  editingGroup = id;
+  groupDraftItems = new Set(group.item_ids);
+  groupDraftAgents = new Set(group.agent_ids);
+  state.selectedEnvironment = { kind: "group", id };
+  el("group-name").value = group.name;
+  el("group-unlock").checked = Boolean(group.can_unlock);
+  el("group-form-title").textContent = "Access group";
+  el("group-submit").textContent = "Save and apply access";
+  renderGroups();
+  renderGroupTree(id);
+  syncEnvironmentSelection();
+  renderEnvironmentTree();
+  activateTab("environment");
+  openGroupSheet(opener);
+}
+
+function resetGroupForm() {
+  editingGroup = null;
+  groupDraftItems = new Set();
+  groupDraftAgents = new Set();
+  el("group-form").reset();
+  el("group-form-title").textContent = "New access group";
+  el("group-submit").textContent = "Save and apply access";
+  const tree = el("group-tree-panel");
+  if (tree) tree.hidden = true;
+  const summary = el("group-tree-summary");
+  if (summary) summary.textContent = "";
+  renderGroups();
+}
+
+async function deleteGroup(id, name) {
+  if (!confirm(`Delete group ${name}? Existing access rules are not changed.`)) {
+    return;
+  }
+  try {
+    await api(`/api/groups/${id}/delete`, { method: "POST" });
+    if (editingGroup === id) {
+      resetGroupForm();
+      closeGroupSheet();
+    }
+    if (state.selectedEnvironment?.kind === "group" && state.selectedEnvironment.id === id) {
+      state.selectedEnvironment = null;
+    }
+    await loadManagement();
+    message("Access group deleted.");
+  } catch (error) {
+    message(error.message);
+  }
+}
+
+async function loadEvents({ append = false, before = null } = {}) {
+  const limit = Number(el("event-limit").value) || 50;
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (before) query.set("before", String(before));
+  const data = await api(`/api/events?${query.toString()}`);
+  const events = data.events || [];
+  state.events = append ? [...state.events, ...events] : events;
+  state.eventNextBefore = data.next_before ?? null;
+  renderEvents();
+}
+
+function renderEvents() {
+  const list = el("event-list");
+  if (!list) return;
+  list.textContent = "";
+  el("event-empty").hidden = state.events.length !== 0;
+  for (const event of state.events) {
+    const row = document.createElement("li");
+    const head = document.createElement("div");
+    head.className = "event-head";
+    const seq = document.createElement("span");
+    seq.className = "event-seq";
+    seq.textContent = `#${event.seq}`;
+    const action = document.createElement("strong");
+    const rawAction = event.action || "(unknown)";
+    action.textContent = ACTION_LABELS[rawAction] || rawAction;
+    action.title = rawAction;
+    const raw = document.createElement("code");
+    raw.className = "event-raw";
+    raw.textContent = rawAction;
+    const decision = document.createElement("span");
+    decision.textContent = event.decision || "";
+    if (event.decision === "deny") {
+      decision.className = "event-deny";
+    }
+    head.append(seq, action, raw, decision);
+    const meta = document.createElement("div");
+    meta.className = "event-meta";
+    meta.textContent = [event.ts, event.actor_id, event.target, event.reason]
+      .filter(Boolean)
+      .join(" · ");
+    row.append(head, meta);
+    list.append(row);
+  }
+  const count = state.events.length;
+  const oldest = count ? state.events[count - 1].seq : null;
+  const newest = count ? state.events[0].seq : null;
+  el("event-status").textContent = count
+    ? `Showing #${oldest}–#${newest}${state.eventNextBefore ? " · older events available" : " · end of log"}`
+    : "";
+  el("events-older").hidden = state.eventNextBefore === null;
+}
+
+
+function renderPolicies() {
+  const list = el("policy-list");
+  if (!list) return;
+  list.textContent = "";
+  const routes = state.policies.filter((policy) => policy.mode === "proxy");
+  el("policy-empty").hidden = routes.length > 0;
+  for (const policy of routes) {
+    const row = document.createElement("li");
+    row.className = "policy-row";
+    const agent = state.agents.find((entry) => entry.id === policy.agent_id);
+    const item = state.items.find((entry) => entry.id === policy.item_id);
+    const body = document.createElement("div");
+    const title = document.createElement("span");
+    title.className = "policy-title";
+    title.textContent = `${agent ? agent.name : policy.agent_id} → ${item ? item.name || item.id : policy.item_id}`;
+    const meta = document.createElement("span");
+    meta.className = "group-meta";
+    const proxy = policy.proxy || {};
+    const hosts = proxy.allowed_hosts?.length ? proxy.allowed_hosts.join(", ") : "no hosts";
+    const paths = proxy.allowed_paths?.length ? proxy.allowed_paths.join(", ") : "all paths";
+    meta.textContent = `${hosts} · ${paths}`;
+    body.append(title, meta);
+    row.append(body);
+    list.append(row);
+  }
+}
+
+function renderGrants() {
+  const list = el("grant-list");
+  if (!list) return;
+  list.textContent = "";
+  el("grant-count").textContent = `${state.grants.length} total`;
+  el("grant-empty").hidden = state.grants.length > 0;
+  for (const grant of state.grants) {
+    const row = document.createElement("li");
+    const text = document.createElement("span");
+    text.textContent = `${grant.status} · ${grant.mode} · uses ${grant.uses_left} · expires ${grant.expires_at}`;
+    row.append(text);
+    if (grant.status === "active") {
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "quiet";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () => grantAction(grant.id, "revoke"));
+      row.append(revoke);
+    }
+    list.append(row);
+  }
+}
+
+async function revokeAgent(id) {
+  await api(`/api/agents/${id}/revoke`, { method: "POST" });
+  await loadManagement();
+  message("Agent revoked.");
+}
+
+async function grantAction(id, action) {
+  await api(`/api/grants/${id}/${action}`, { method: "POST" });
+  await loadManagement();
+  message(`Grant ${action}d.`);
+}
+
+async function selectItem(id) {
+  if (editingItem && editingItem !== id) resetCredentialForm();
+  state.selected = state.items.find((item) => item.id === id) || null;
+  renderItems();
+  show("detail", true);
+  show("detail-empty", false);
+  el("detail-name").textContent = state.selected ? state.selected.name : "";
+  el("detail-meta").textContent = state.selected
+    ? `${state.selected.type} · v${state.selected.version}`
+    : "";
+  el("detail-fields").textContent = "";
+  el("detail-secret").hidden = true;
+  el("detail-secret").textContent = "";
+}
+
+function syncSshFields() {
+  const ssh = el("item-type").value === "ssh";
+  show("ssh-key-panel", ssh);
+  el("item-secret-label").textContent = ssh ? "Private key" : "Secret";
+  el("item-secret").placeholder = ssh
+    ? "Generate a key, or paste an existing OpenSSH private key"
+    : "";
+}
+
+function resetCredentialForm() {
+  editingItem = null;
+  el("create-form").reset();
+  el("item-type").disabled = false;
+  el("credential-form-title").textContent = "Add a credential";
+  el("credential-submit").textContent = "Add credential";
+  el("cancel-edit-credential").hidden = true;
+  el("item-public-key").value = "";
+  syncSshFields();
+}
+
+async function beginCredentialEdit() {
+  if (!state.selected) return;
+  const data = await api(`/api/items/${state.selected.id}/reveal`, { method: "POST" });
+  editingItem = state.selected.id;
+  el("item-type").value = data.item.type;
+  el("item-type").disabled = true;
+  el("item-name").value = data.item.name || "";
+  el("item-username").value = data.item.username || "";
+  el("item-url").value = data.item.url || "";
+  el("item-notes").value = data.item.notes || "";
+  el("item-secret").value = data.secret;
+  el("item-public-key").value = data.item.public_key || "";
+  syncSshFields();
+  el("credential-form-title").textContent = "Edit credential";
+  el("credential-submit").textContent = "Save changes";
+  el("cancel-edit-credential").hidden = false;
+  el("item-name").focus();
+  el("create-form").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+async function revealSelected() {
+  if (!state.selected) return;
+  const data = await api(`/api/items/${state.selected.id}/reveal`, { method: "POST" });
+  const secret = el("detail-secret");
+  secret.textContent = data.secret;
+  secret.hidden = false;
+  el("detail-fields").textContent = "";
+  const fields = [
+    ["Username", data.item.username],
+    ["URL", data.item.url],
+    ["Notes", data.item.notes],
+  ];
+  for (const [label, value] of fields) {
+    if (!value) continue;
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    el("detail-fields").append(dt, dd);
+  }
+  if (data.item.public_key) {
+    const dt = document.createElement("dt");
+    dt.textContent = "Public key";
+    const dd = document.createElement("dd");
+    dd.className = "public-key";
+    dd.textContent = data.item.public_key;
+    el("detail-fields").append(dt, dd);
+  }
+  if (data.secret_encoding === "base64") {
+    message("Secret is binary and shown as base64.");
+  }
+}
+
+async function deleteSelected() {
+  if (!state.selected) return;
+  if (!window.confirm("Delete this item?")) return;
+  await api(`/api/items/${state.selected.id}/delete`, { method: "POST" });
+  state.selected = null;
+  resetCredentialForm();
+  show("detail", false);
+  show("detail-empty", true);
+  await loadItems();
+  await loadManagement();
+  message("Credential deleted.");
+}
+
+async function lockVault() {
+  await api("/api/lock", { method: "POST" });
+  state.csrf = "";
+  state.session = false;
+  state.selected = null;
+  state.items = [];
+  await refreshStatus();
+  message("Vault locked.");
+}
+
+el("setup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  try {
+    const passphrase = el("setup-passphrase").value;
+    const confirm = el("setup-confirm").value;
+    const data = await api("/api/setup", {
+      method: "POST",
+      body: JSON.stringify({ passphrase, confirm }),
+    });
+    el("setup-form").reset();
+    el("setup-form").hidden = true;
+    el("recovery-words").textContent = data.recovery_phrase || "";
+    el("recovery-panel").hidden = false;
+    message("Vault created. Save the recovery phrase before continuing.");
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+el("recovery-done").addEventListener("click", async () => {
+  el("recovery-panel").hidden = true;
+  el("recovery-words").textContent = "";
+  el("setup-form").hidden = false;
+  await refreshStatus();
+  message("Vault created. Unlock it to continue.");
+});
+
+el("unlock-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  try {
+    const passphrase = el("unlock-passphrase").value;
+    const data = await api("/api/unlock", {
+      method: "POST",
+      body: JSON.stringify({ passphrase }),
+    });
+    state.csrf = data.csrf_token;
+    state.session = true;
+    el("unlock-form").reset();
+    await refreshStatus();
+    message("");
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+el("recover-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  try {
+    const data = await api("/api/recover", {
+      method: "POST",
+      body: JSON.stringify({
+        phrase: el("recover-phrase").value,
+        passphrase: el("recover-passphrase").value,
+        confirm: el("recover-confirm").value,
+      }),
+    });
+    state.csrf = data.csrf_token;
+    state.session = true;
+    el("recover-form").reset();
+    await refreshStatus();
+    message("Vault recovered and unlocked with the new passphrase.");
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+el("item-type").addEventListener("change", syncSshFields);
+
+el("generate-ssh-key").addEventListener("click", async () => {
+  const button = el("generate-ssh-key");
+  button.disabled = true;
+  message("");
+  try {
+    const data = await api("/api/ssh/generate", { method: "POST" });
+    el("item-secret").value = data.private_key || "";
+    el("item-public-key").value = data.public_key || "";
+    message("SSH key generated. Copy the public key into GitHub.");
+  } catch (error) {
+    message(error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+el("copy-public-key").addEventListener("click", () => {
+  copyValue(el("item-public-key").value, "Public key");
+});
+
+el("create-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const editing = editingItem;
+  try {
+    await api(editing ? `/api/items/${editing}` : "/api/items", {
+      method: "POST",
+      body: JSON.stringify({
+        type: el("item-type").value,
+        name: el("item-name").value,
+        username: el("item-username").value || null,
+        url: el("item-url").value || null,
+        notes: el("item-notes").value || null,
+        secret: el("item-secret").value,
+        public_key: el("item-public-key").value.trim() || null,
+      }),
+    });
+    resetCredentialForm();
+    await loadItems();
+    await loadManagement();
+    if (editing) {
+      await selectItem(editing);
+      message("Credential updated.");
+    } else {
+      message("Credential added.");
+    }
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+el("edit-credential").addEventListener("click", () => {
+  beginCredentialEdit().catch((error) => message(error.message));
+});
+
+el("cancel-edit-credential").addEventListener("click", () => {
+  resetCredentialForm();
+  message("");
+});
+
+el("reveal-button").addEventListener("click", () => {
+  revealSelected().catch((error) => message(error.message));
+});
+
+el("delete-button").addEventListener("click", () => {
+  deleteSelected().catch((error) => message(error.message));
+});
+
+el("backup-button").addEventListener("click", async () => {
+  message("");
+  const button = el("backup-button");
+  button.disabled = true;
+  try {
+    const data = await api("/api/backups/run", { method: "POST" });
+    await loadManagement();
+    message(`Backup written to ${data.remote}.`);
+  } catch (error) {
+    await loadManagement();
+    message(error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+el("lock-button").addEventListener("click", () => {
+  lockVault().catch((error) => message(error.message));
+});
+
+el("agent-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  try {
+    const rawKey = el("agent-public-key").value.trim();
+    const prefixed = rawKey.match(/^public_key=([0-9a-f]+)\s*$/im);
+    let publicKey = (prefixed ? prefixed[1] : rawKey.replace(/\s+/g, "")).toLowerCase();
+    const generateInVault = Boolean(el("agent-vault-generate")?.checked);
+    if (generateInVault) publicKey = "";
+    if (publicKey) {
+      if (/^[0-9a-f]{64}$/.test(publicKey)) {
+        message("That is a 64-character private seed, not a public key. Do not paste it here or into chat. Use the .hex public key file (3,904 characters).");
+        return;
+      }
+      if (!/^[0-9a-f]{3904}$/.test(publicKey)) {
+        message("That is not a 3,904-character agent public key. Paste the .hex file from lotus agent-keygen; do not paste the .seed file.");
+        return;
+      }
+    } else if (!generateInVault) {
+      message("Add a public key file, or select “Let Lotus generate the keypair instead”.");
+      return;
+    }
+    const data = await api("/api/agents", {
+      method: "POST",
+      body: JSON.stringify({
+        name: el("agent-name").value,
+        public_key: publicKey || null,
+      }),
+    });
+    el("agent-form").reset();
+    showEnrollment(data);
+    await loadManagement();
+    message("Agent added.");
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+function ingestAgentKey(text, source = "file") {
+  const raw = String(text || "").trim();
+  const prefixed = raw.match(/public_key=([0-9a-f]+)/i);
+  const value = (prefixed ? prefixed[1] : raw.replace(/\s+/g, "")).toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(value)) {
+    el("agent-public-key").value = "";
+    message("That file contains a 64-character private seed. It is not a public key; do not paste it here or into chat.");
+    return;
+  }
+  if (!/^[0-9a-f]{3904}$/.test(value)) {
+    el("agent-public-key").value = "";
+    message("That file does not contain a 3,904-character agent public key. Use the .hex or .pub file from lotus agent-keygen.");
+    return;
+  }
+  el("agent-public-key").value = value;
+  message(`Public key loaded from ${source}. It is safe to share.`);
+}
+
+function readAgentKeyFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => ingestAgentKey(reader.result, file.name || "file");
+  reader.onerror = () => message("Could not read that file.");
+  reader.readAsText(file);
+}
+
+function setupAgentKeyDrop() {
+  const drop = el("agent-key-drop");
+  const input = el("agent-key-file");
+  const browse = el("agent-key-browse");
+  if (!drop || !input || !browse) return;
+  browse.addEventListener("click", () => input.click());
+  input.addEventListener("change", () => {
+    if (input.files && input.files[0]) readAgentKeyFile(input.files[0]);
+    input.value = "";
+  });
+  drop.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    drop.classList.add("drop-active");
+  });
+  drop.addEventListener("dragleave", () => drop.classList.remove("drop-active"));
+  drop.addEventListener("drop", (event) => {
+    event.preventDefault();
+    drop.classList.remove("drop-active");
+    const file = event.dataTransfer.files && event.dataTransfer.files[0];
+    if (file) readAgentKeyFile(file);
+  });
+  drop.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      input.click();
+    }
+  });
+  el("agent-vault-generate")?.addEventListener("change", (event) => {
+    if (event.target.checked) {
+      el("agent-public-key").value = "";
+      message("Lotus will generate the keypair. The private seed and claim token will be secret.");
+    }
+  });
+}
+
+function showEnrollment(data) {
+  pendingEnrollment = {
+    id: data.id,
+    seed: data.agent_seed || "",
+    token: data.claim_token || "",
+  };
+  el("enrollment-title").textContent = `Agent ${data.name} added`;
+  el("enrollment-id").textContent = data.id;
+  const hasSeed = Boolean(data.agent_seed);
+  const hasToken = Boolean(data.claim_token);
+  el("enrollment-note").textContent = hasSeed
+    ? "This agent used the vault-generated fallback. The private seed below is secret; give the one-time claim token to the agent so it can claim that seed."
+    : "This agent supplied its own public key. Its private seed never entered the vault; share only the agent ID and connection details with the agent.";
+  el("agent-seed").textContent = data.agent_seed || "";
+  el("claim-token").textContent = data.claim_token || "";
+  show("seed-label", hasSeed);
+  show("seed-row", hasSeed);
+  show("copy-agent-seed", hasSeed);
+  show("claim-token-label", hasToken);
+  show("claim-token-row", hasToken);
+  show("copy-claim-token", hasToken);
+  show("seed-warning", hasSeed);
+  show("enrollment-done", true);
+  el("enrollment-done").textContent = hasSeed
+    ? "I stored the private seed"
+    : "Done";
+  show("enrollment-result", true);
+  show("agent-form", false);
+  el("enrollment-done").focus();
+}
+
+function updateEnrollmentState() {
+  if (!pendingEnrollment || !pendingEnrollment.token) return;
+  const agent = state.agents.find((entry) => entry.id === pendingEnrollment.id);
+  if (!agent || agent.seed_status === "pending") return;
+  const wasClaimed = agent.seed_status === "claimed";
+  const result = el("enrollment-result");
+  result.classList.add("fade-out");
+  window.setTimeout(() => {
+    clearEnrollment();
+    message(wasClaimed ? "Agent claimed its seed." : "Seed is no longer pending.");
+  }, 900);
+}
+
+function clearEnrollment() {
+  pendingEnrollment = null;
+  el("agent-seed").textContent = "";
+  el("claim-token").textContent = "";
+  el("enrollment-id").textContent = "";
+  el("enrollment-result").classList.remove("fade-out");
+  show("enrollment-result", false);
+  show("agent-form", true);
+}
+
+async function copyValue(value, label) {
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    message(`${label} copied.`);
+  } catch {
+    message("Clipboard unavailable; select the value and copy it manually.");
+  }
+}
+
+el("copy-agent-id").addEventListener("click", () => {
+  copyValue(pendingEnrollment?.id || "", "Agent ID");
+});
+
+el("copy-agent-seed").addEventListener("click", () => {
+  copyValue(pendingEnrollment?.seed || "", "Agent seed");
+});
+
+el("copy-claim-token").addEventListener("click", () => {
+  copyValue(pendingEnrollment?.token || "", "Claim token");
+});
+
+el("enrollment-done").addEventListener("click", () => {
+  clearEnrollment();
+  message("Enrollment result hidden. Store the seed before leaving this page.");
+});
+
+el("tls-enable").addEventListener("click", () => setTls(true));
+el("tls-disable").addEventListener("click", () => setTls(false));
+
+el("backup-kind").addEventListener("change", toggleBackupFields);
+el("backup-frequency").addEventListener("change", toggleBackupFields);
+el("backup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const kind = el("backup-kind").value;
+  const payload = {
+    destination: {
+      kind,
+      server: kind === "nfs" ? el("backup-nfs-server").value : kind === "smb" ? el("backup-smb-server").value : "",
+      export: kind === "nfs" ? el("backup-nfs-export").value : "",
+      share: kind === "smb" ? el("backup-smb-share").value : "",
+      folder: kind === "nfs" ? el("backup-nfs-folder").value : kind === "smb" ? el("backup-smb-folder").value : "lotus-bearer",
+      username: kind === "smb" ? el("backup-smb-username").value : "",
+      password: kind === "smb" ? el("backup-smb-password").value : "",
+      domain: kind === "smb" ? el("backup-smb-domain").value : "",
+    },
+    schedule: {
+      frequency: el("backup-frequency").value,
+      time: el("backup-time").value,
+      weekday: Number(el("backup-weekday").value),
+      timezone: el("backup-timezone").value,
+    },
+  };
+  try {
+    await api("/api/backups", { method: "POST", body: JSON.stringify(payload) });
+    await loadManagement();
+    message("Backup settings saved.");
+  } catch (error) {
+    message(error.message);
+  }
+});
+el("backup-run").addEventListener("click", async () => {
+  const button = el("backup-run");
+  button.disabled = true;
+  button.textContent = "Backing up…";
+  message("");
+  try {
+    await api("/api/backups/run", { method: "POST" });
+    await loadManagement();
+    message("Backup complete.");
+  } catch (error) {
+    await loadManagement();
+    message(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Back up now";
+  }
+});
+
+el("group-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const payload = {
+    name: el("group-name").value,
+    can_unlock: el("group-unlock").checked,
+    item_ids: [...groupDraftItems],
+    agent_ids: [...groupDraftAgents],
+  };
+  const editing = editingGroup;
+  try {
+    const saved = await api(editing ? `/api/groups/${editing}` : "/api/groups", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const groupId = editing || saved.group?.id;
+    let applied = null;
+    let applyError = "";
+    if (groupId) {
+      try {
+        applied = await api(`/api/groups/${groupId}/apply`, { method: "POST" });
+      } catch (error) {
+        applyError = error.message;
+      }
+    }
+    resetGroupForm();
+    closeGroupSheet();
+    if (groupId) state.selectedEnvironment = { kind: "group", id: groupId };
+    await loadManagement();
+    if (applyError) {
+      message(`Group saved, but applying access failed: ${applyError}`);
+    } else if (applied) {
+      const parts = [];
+      if (applied.created) parts.push(`${applied.created} new access rule${applied.created === 1 ? "" : "s"}`);
+      if (applied.updated) parts.push(`${applied.updated} legacy approval flag${applied.updated === 1 ? "" : "s"} cleared`);
+      if (applied.skipped) parts.push(`${applied.skipped} already present`);
+      if (applied.revoked_agents) parts.push(`${applied.revoked_agents} revoked agents skipped`);
+      message(`Group saved. ${parts.length ? parts.join(", ") : "No policy changes were needed"}.`);
+    } else {
+      message("Group saved.");
+    }
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+el("group-new").addEventListener("click", () => {
+  resetGroupForm();
+  message("");
+  openGroupSheet(el("group-new"));
+});
+
+el("env-tree-edit").addEventListener("click", () => {
+  const selected = state.selectedEnvironment;
+  if (selected?.kind === "group") beginGroupEdit(selected.id, el("env-tree-edit"));
+  else if (selected?.kind === "agent") openAgentSheet(selected.id, el("env-tree-edit"));
+});
+
+el("env-tree-delete").addEventListener("click", () => {
+  const selected = state.selectedEnvironment;
+  if (selected?.kind === "group") {
+    const group = groupById(selected.id);
+    if (group) deleteGroup(group.id, group.name);
+  }
+});
+
+el("group-sheet-close").addEventListener("click", () => {
+  resetGroupForm();
+  closeGroupSheet();
+});
+
+el("agent-sheet-close").addEventListener("click", () => closeAgentSheet());
+
+el("agent-direct-add").addEventListener("click", () => {
+  grantDirectAccess().catch((error) => message(error.message));
+});
+
+el("sheet-scrim").addEventListener("click", () => {
+  resetGroupForm();
+  closeGroupSheet();
+  closeAgentSheet();
+});
+
+document.addEventListener("keydown", (event) => {
+  const groupOpen = !el("group-sheet").hidden;
+  const agentOpen = !el("agent-sheet").hidden;
+  if (!groupOpen && !agentOpen) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    if (groupOpen) {
+      resetGroupForm();
+      closeGroupSheet();
+    }
+    if (agentOpen) closeAgentSheet();
+    return;
+  }
+  if (!groupOpen || event.key !== "Tab") return;
+  const focusables = groupSheetFocusables();
+  if (!focusables.length) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+el("group-item-search").addEventListener("input", renderGroups);
+el("group-agent-search").addEventListener("input", renderGroups);
+
+el("refresh-events").addEventListener("click", () => {
+  loadEvents().catch((error) => message(error.message));
+});
+
+el("events-newest").addEventListener("click", () => {
+  loadEvents().catch((error) => message(error.message));
+});
+
+el("events-older").addEventListener("click", () => {
+  if (state.eventNextBefore === null) return;
+  loadEvents({ append: true, before: state.eventNextBefore }).catch((error) =>
+    message(error.message),
+  );
+});
+
+el("event-limit").addEventListener("change", () => {
+  loadEvents().catch((error) => message(error.message));
+});
+
+el("policy-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const split = (value) =>
+    value
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+  try {
+    await api("/api/policies", {
+      method: "POST",
+      body: JSON.stringify({
+        agent_id: el("policy-agent").value,
+        item_id: el("policy-item").value,
+        mode: "proxy",
+        allowed_hosts: split(el("policy-hosts").value),
+        allowed_paths: split(el("policy-paths").value),
+        proxy_header: el("policy-header").value || null,
+      }),
+    });
+    await loadManagement();
+    message("Proxy route saved.");
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+el("season-mode").addEventListener("change", toggleSeasonWindow);
+
+el("season-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const agentId = el("season-agent").value;
+  if (!agentId) {
+    message("Choose an agent first.");
+    return;
+  }
+  const mode = el("season-mode").value;
+  const days = [...document.querySelectorAll("#season-days input:checked")].map(
+    (input) => Number(input.value),
+  );
+  if (mode === "window" && days.length === 0) {
+    message("Choose at least one day for the window.");
+    return;
+  }
+  try {
+    await api(`/api/agents/${agentId}/season`, {
+      method: "POST",
+      body: JSON.stringify({
+        mode,
+        days,
+        start: el("season-start").value,
+        end: el("season-end").value,
+        timezone: el("season-timezone").value,
+        expires_at: localInputToIso(el("season-expires").value),
+        auto_delete_at: localInputToIso(el("season-autodelete").value),
+      }),
+    });
+    await loadManagement();
+    el("season-clear").disabled = false;
+    message("Schedule saved.");
+  } catch (error) {
+    message(error.message);
+  }
+});
+
+el("season-clear").addEventListener("click", () => {
+  const agentId = el("season-agent").value;
+  const agent = state.agents.find((entry) => entry.id === agentId);
+  if (agentId) clearSeason(agentId, agent ? agent.name : agentId);
+});
+
+el("quick-add-credential").addEventListener("click", () => {
+  resetCredentialForm();
+  activateTab("credentials");
+  el("item-name").focus();
+});
+
+el("quick-add-agent").addEventListener("click", () => {
+  activateTab("agents");
+  el("agent-name").focus();
+});
+
+el("item-search").addEventListener("input", renderItems);
+
+setupAgentKeyDrop();
+toggleSeasonWindow();
+activateTab("environment");
+refreshStatus().catch((error) => message(error.message));
+
+window.setInterval(() => {
+  refreshStatus().catch(() => {});
+}, 30_000);

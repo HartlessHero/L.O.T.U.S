@@ -1,0 +1,295 @@
+//! Agent identity, policies and grants. Signatures use ML-DSA-65.
+
+use ml_dsa::{
+    EncodedSignature, Generate, KeyExport, KeyInit, Keypair, MlDsa65, Signature, SignatureEncoding,
+    Signer, SigningKey, Verifier, VerifyingKey,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::audit::canonical_json;
+use crate::error::Error;
+
+pub const MAX_TTL_SECONDS: u64 = 3_600;
+pub const MAX_USES: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantMode {
+    Deny,
+    Grant,
+    Proxy,
+}
+
+impl GrantMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Grant => "grant",
+            Self::Proxy => "proxy",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "deny" => Ok(Self::Deny),
+            "grant" => Ok(Self::Grant),
+            "proxy" => Ok(Self::Proxy),
+            _ => Err(Error::UnsupportedSuite("unknown grant mode".into())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatus {
+    Active,
+    Disabled,
+    Revoked,
+}
+
+impl AgentStatus {
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "active" => Ok(Self::Active),
+            "disabled" => Ok(Self::Disabled),
+            "revoked" => Ok(Self::Revoked),
+            _ => Err(Error::UnsupportedSuite("unknown agent status".into())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantStatus {
+    Pending,
+    Active,
+    Spent,
+    Expired,
+    Revoked,
+    Denied,
+}
+
+impl GrantStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Spent => "spent",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::Denied => "denied",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "active" => Ok(Self::Active),
+            "spent" => Ok(Self::Spent),
+            "expired" => Ok(Self::Expired),
+            "revoked" => Ok(Self::Revoked),
+            "denied" => Ok(Self::Denied),
+            _ => Err(Error::UnsupportedSuite("unknown grant status".into())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_public_key: Option<String>,
+    pub status: AgentStatus,
+    pub created_at: String,
+    pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub id: String,
+    pub agent_id: String,
+    pub item_id: String,
+    pub mode: GrantMode,
+    pub high_risk: bool,
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyPolicy {
+    pub allowed_hosts: Vec<String>,
+    pub allowed_paths: Vec<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    pub header: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub id: String,
+    pub agent_id: String,
+    pub item_id: String,
+    pub mode: GrantMode,
+    pub ttl_s: u64,
+    pub uses_left: u32,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub status: GrantStatus,
+    pub request_id: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRequest {
+    pub agent_id: String,
+    pub item_id: String,
+    pub mode: GrantMode,
+    pub purpose: String,
+    pub ttl_s: u64,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedAgentRequest {
+    pub request: AgentRequest,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemRequest {
+    pub agent_id: String,
+    pub grant_id: String,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyRequest {
+    pub agent_id: String,
+    pub grant_id: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedProxyRequest {
+    pub request: ProxyRequest,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRedeemRequest {
+    pub request: RedeemRequest,
+    pub signature: String,
+}
+
+/// An agent-held signing key. The seed is generated at enrollment and handed to
+/// the agent once; the daemon stores only the verifying key.
+pub struct AgentKey {
+    signing: SigningKey<MlDsa65>,
+}
+
+impl AgentKey {
+    pub fn generate() -> Self {
+        Self {
+            signing: SigningKey::generate(),
+        }
+    }
+
+    pub fn from_seed(seed: &[u8]) -> Result<Self, Error> {
+        let signing = SigningKey::<MlDsa65>::new_from_slice(seed)
+            .map_err(|_| Error::UnsupportedSuite("bad agent signing seed".into()))?;
+        Ok(Self { signing })
+    }
+
+    pub fn seed_hex(&self) -> String {
+        hex::encode(self.signing.as_seed().as_slice())
+    }
+
+    pub fn verifying_key_hex(&self) -> String {
+        hex::encode(self.signing.verifying_key().to_bytes().as_slice())
+    }
+
+    pub fn sign<T: Serialize>(&self, value: &T) -> Result<String, Error> {
+        let message = canonical_value(value)?;
+        let signature = self
+            .signing
+            .try_sign(&message)
+            .map_err(|_| Error::UnsupportedSuite("agent signing failed".into()))?;
+        Ok(hex::encode(signature.to_bytes().as_slice()))
+    }
+}
+
+pub fn valid_public_key_hex(public_key_hex: &str) -> bool {
+    let Ok(bytes) = hex::decode(public_key_hex) else {
+        return false;
+    };
+    VerifyingKey::<MlDsa65>::new_from_slice(&bytes).is_ok()
+}
+
+pub fn verify<T: Serialize>(public_key_hex: &str, value: &T, signature_hex: &str) -> bool {
+    let Ok(public_key) = hex::decode(public_key_hex) else {
+        return false;
+    };
+    let Ok(signature) = hex::decode(signature_hex) else {
+        return false;
+    };
+    let Ok(verifying_key) = VerifyingKey::<MlDsa65>::new_from_slice(&public_key) else {
+        return false;
+    };
+    let Ok(encoded) = EncodedSignature::<MlDsa65>::try_from(signature.as_slice()) else {
+        return false;
+    };
+    let Some(signature) = Signature::<MlDsa65>::decode(&encoded) else {
+        return false;
+    };
+    let Ok(message) = canonical_value(value) else {
+        return false;
+    };
+    verifying_key.verify(&message, &signature).is_ok()
+}
+
+pub fn canonical_value<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
+    let value: Value =
+        serde_json::to_value(value).map_err(|_| Error::UnsupportedSuite("bad payload".into()))?;
+    Ok(canonical_json(&value))
+}
+
+pub fn sign_grant(key: &crate::audit::AuditKey, grant: &Grant) -> Result<String, Error> {
+    let value =
+        serde_json::to_value(grant).map_err(|_| Error::UnsupportedSuite("bad grant".into()))?;
+    let message = canonical_json(&value);
+    let signature = key
+        .sign(&message)
+        .map_err(|_| Error::UnsupportedSuite("grant signing failed".into()))?;
+    Ok(hex::encode(signature))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_signature_round_trip() {
+        let key = AgentKey::generate();
+        let request = AgentRequest {
+            agent_id: "a".repeat(32),
+            item_id: "b".repeat(32),
+            mode: GrantMode::Grant,
+            purpose: "test".into(),
+            ttl_s: 60,
+            nonce: "nonce-1".into(),
+        };
+        let signature = key.sign(&request).unwrap();
+        assert!(verify(&key.verifying_key_hex(), &request, &signature));
+        let mut changed = request.clone();
+        changed.ttl_s = 61;
+        assert!(!verify(&key.verifying_key_hex(), &changed, &signature));
+    }
+}

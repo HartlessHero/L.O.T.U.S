@@ -1,0 +1,2616 @@
+use std::fmt;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::aead;
+use crate::agent::{Agent, AgentStatus, Grant, GrantMode, GrantStatus, Policy};
+use crate::audit::AuditKey;
+use crate::envelope::Envelope;
+use crate::error::Error;
+use crate::item::{open_item, seal_item};
+use crate::kdf::KdfParams;
+use crate::kem;
+use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
+use crate::secret::VaultKey;
+use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
+
+const SCHEMA_VERSION: &str = "6";
+const SUITE_AEAD: &str = "v1:xchacha20poly1305";
+const AUDIT_KEY_META: &str = "audit_signing_key";
+const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
+const BACKUP_CONFIG_META: &str = "backup_config";
+const BACKUP_CONFIG_AAD: &[u8] = b"lotus-bearer:backup-config:v1";
+const BACKUP_STATUS_META: &str = "backup_status";
+const POLICY_AAD: &[u8] = b"lotus-bearer:policy:v1";
+const AGENT_SEED_AAD: &[u8] = b"lotus-bearer:agent-seed:v1";
+const RECOVERY_META: &str = "recovery_envelope";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PolicyBody {
+    mode: GrantMode,
+    high_risk: bool,
+    #[serde(default)]
+    proxy: Option<crate::agent::ProxyPolicy>,
+}
+
+/// A named bundle of credentials and the agents it is applied to.
+#[derive(Debug, Clone, Serialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub high_risk: bool,
+    pub can_unlock: bool,
+    pub item_ids: Vec<String>,
+    pub agent_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// An owner-encrypted group-key wrap delivered to one agent.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentUnlockWrap {
+    pub group_id: String,
+    pub group_name: String,
+    pub kem_ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
+
+type AgentRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+);
+
+/// A pending agent enrollment awaiting GUI approval. Only public keys are
+/// stored; the private ML-DSA and ML-KEM keys stay with the agent.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentEnrollment {
+    pub id: String,
+    pub name: String,
+    pub public_key: String,
+    pub kem_public_key: String,
+    pub code: String,
+    pub status: String,
+    pub agent_id: Option<String>,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeasonMode {
+    Always,
+    Window,
+}
+
+impl SeasonMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Window => "window",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "always" => Ok(Self::Always),
+            "window" => Ok(Self::Window),
+            _ => Err(Error::UnsupportedSuite("unknown season mode".into())),
+        }
+    }
+}
+
+/// A recurring access window plus optional expiry and auto-prune dates.
+/// All weekdays use a Monday-first bitmask (bit 0 = Monday .. bit 6 = Sunday).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Season {
+    pub agent_id: String,
+    pub mode: SeasonMode,
+    pub days: u8,
+    pub start_minute: u32,
+    pub end_minute: u32,
+    pub timezone: String,
+    pub expires_at: Option<String>,
+    pub auto_delete_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl Season {
+    pub fn allows(&self, now: DateTime<Utc>) -> bool {
+        if let Some(value) = self.expires_at.as_deref() {
+            let Ok(expires) = DateTime::parse_from_rfc3339(value) else {
+                return false;
+            };
+            if now >= expires.with_timezone(&Utc) {
+                return false;
+            }
+        }
+        if let Some(value) = self.auto_delete_at.as_deref() {
+            let Ok(delete_at) = DateTime::parse_from_rfc3339(value) else {
+                return false;
+            };
+            if now >= delete_at.with_timezone(&Utc) {
+                return false;
+            }
+        }
+        if self.mode == SeasonMode::Always {
+            return true;
+        }
+        let Ok(tz) = self.timezone.parse::<Tz>() else {
+            return false;
+        };
+        let local = now.with_timezone(&tz);
+        let weekday = local.format("%u").to_string().parse::<u8>().unwrap_or(0);
+        if weekday == 0 || self.days & (1 << (weekday - 1)) == 0 {
+            return false;
+        }
+        let minute = local.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
+            + local.format("%M").to_string().parse::<u32>().unwrap_or(0);
+        if self.start_minute <= self.end_minute {
+            minute >= self.start_minute && minute <= self.end_minute
+        } else {
+            minute >= self.start_minute || minute <= self.end_minute
+        }
+    }
+
+    pub fn allows_now(&self) -> bool {
+        self.allows(Utc::now())
+    }
+
+    pub fn valid_timezone(value: &str) -> bool {
+        value.parse::<Tz>().is_ok()
+    }
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS items (
+    id         BLOB PRIMARY KEY,
+    type       TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    suite      TEXT NOT NULL,
+    blob       BLOB NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS items_created_at ON items(created_at);
+
+CREATE TABLE IF NOT EXISTS agents (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    kem_public_key TEXT,
+    status     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS policies (
+    id         TEXT PRIMARY KEY,
+    agent_id   TEXT NOT NULL REFERENCES agents(id),
+    item_id    BLOB NOT NULL REFERENCES items(id),
+    mode       TEXT NOT NULL,
+    high_risk  INTEGER NOT NULL DEFAULT 0,
+    version    INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    blob       BLOB NOT NULL,
+    UNIQUE(agent_id, item_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS grants (
+    id         TEXT PRIMARY KEY,
+    agent_id   TEXT NOT NULL REFERENCES agents(id),
+    item_id    BLOB NOT NULL REFERENCES items(id),
+    mode       TEXT NOT NULL,
+    ttl_s      INTEGER NOT NULL,
+    uses_left  INTEGER NOT NULL,
+    issued_at  TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    signature  BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS groups (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    high_risk  INTEGER NOT NULL DEFAULT 0,
+    can_unlock INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_items (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    item_id  BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    PRIMARY KEY(group_id, item_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_agents (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    PRIMARY KEY(group_id, agent_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_unlock_keys (
+    group_id     TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+    key_nonce    BLOB NOT NULL,
+    key_cipher   BLOB NOT NULL,
+    created_at   TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_unlock_vault (
+    group_id     TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+    nonce        BLOB NOT NULL,
+    ciphertext   BLOB NOT NULL,
+    created_at   TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_agent_wraps (
+    group_id       TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    agent_id       TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    kem_ciphertext BLOB NOT NULL,
+    nonce          BLOB NOT NULL,
+    ciphertext     BLOB NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY(group_id, agent_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_seeds (
+    agent_id   TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    blob       BLOB,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    claimed_at TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_enrollments (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    public_key     TEXT NOT NULL,
+    kem_public_key TEXT NOT NULL,
+    nonce          TEXT NOT NULL,
+    code           TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    agent_id       TEXT,
+    created_at     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL,
+    decided_at     TEXT
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS agent_enrollments_status
+    ON agent_enrollments(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS agent_seasons (
+    agent_id      TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    mode          TEXT NOT NULL,
+    days          INTEGER NOT NULL,
+    start_minute  INTEGER NOT NULL,
+    end_minute    INTEGER NOT NULL,
+    timezone      TEXT NOT NULL,
+    expires_at    TEXT,
+    auto_delete_at TEXT,
+    updated_at    TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS agent_seasons_auto_delete ON agent_seasons(auto_delete_at);
+
+CREATE INDEX IF NOT EXISTS grants_agent ON grants(agent_id);
+"#;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("core: {0}")]
+    Core(#[from] Error),
+
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("vault already initialized")]
+    AlreadyInitialized,
+
+    #[error("vault not initialized")]
+    NotInitialized,
+
+    #[error("unsupported schema version")]
+    UnsupportedSchema,
+
+    #[error("item not found")]
+    NotFound,
+
+    #[error("version conflict")]
+    Conflict,
+
+    #[error("invalid item type")]
+    InvalidItemType,
+
+    #[error("invalid item id")]
+    InvalidItemId,
+
+    #[error("invalid agent key")]
+    InvalidAgentKey,
+
+    #[error("agent revoked")]
+    AgentRevoked,
+
+    #[error("group name already exists")]
+    GroupExists,
+
+    #[error("grant is not redeemable")]
+    GrantUnavailable,
+
+    #[error("recovery key is not configured")]
+    RecoveryUnavailable,
+
+    #[error("corrupt stored value: {0}")]
+    Corrupt(&'static str),
+
+    #[error("audit: {0}")]
+    Audit(#[from] crate::audit::AuditError),
+}
+
+/// A random 16-byte item identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ItemId([u8; 16]);
+
+impl ItemId {
+    pub fn random() -> Result<Self, StoreError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| StoreError::Core(Error::Randomness))?;
+        Ok(Self(bytes))
+    }
+
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn from_hex(value: &str) -> Result<Self, StoreError> {
+        let bytes = hex::decode(value).map_err(|_| StoreError::InvalidItemId)?;
+        let bytes: [u8; 16] = bytes.try_into().map_err(|_| StoreError::InvalidItemId)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl fmt::Display for ItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// The clear, indexed item type. Names and secrets remain inside the blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemType {
+    Password,
+    Token,
+    SshKey,
+    RecoveryCode,
+    Note,
+}
+
+impl ItemType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Token => "token",
+            Self::SshKey => "ssh",
+            Self::RecoveryCode => "recovery",
+            Self::Note => "note",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "password" => Ok(Self::Password),
+            "token" => Ok(Self::Token),
+            "ssh" => Ok(Self::SshKey),
+            "recovery" => Ok(Self::RecoveryCode),
+            "note" => Ok(Self::Note),
+            _ => Err(StoreError::InvalidItemType),
+        }
+    }
+}
+
+/// The plaintext of an item. This structure is serialized and encrypted as one blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemPayload {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(with = "serde_bytes")]
+    pub secret: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub canary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemSummary {
+    pub id: ItemId,
+    pub item_type: ItemType,
+    pub version: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredItem {
+    pub id: ItemId,
+    pub item_type: ItemType,
+    pub version: u32,
+    pub payload: ItemPayload,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A SQLite-backed item store. The daemon owns the only open connection.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::from_conn(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_conn(conn)
+    }
+
+    fn from_conn(conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+
+        if let Some(raw) = meta_get(&conn, "schema_version")? {
+            let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
+            match version {
+                "6" => {}
+                "1" | "2" | "3" | "4" | "5" => {
+                    if !column_exists(&conn, "agents", "kem_public_key")? {
+                        conn.execute("ALTER TABLE agents ADD COLUMN kem_public_key TEXT", [])?;
+                    }
+                    if !column_exists(&conn, "groups", "can_unlock")? {
+                        conn.execute(
+                            "ALTER TABLE groups ADD COLUMN can_unlock INTEGER NOT NULL DEFAULT 0",
+                            [],
+                        )?;
+                    }
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
+                _ => return Err(StoreError::UnsupportedSchema),
+            }
+        }
+
+        Ok(Self { conn })
+    }
+
+    /// Create the vault envelope and store it. Returns the unlocked vault key.
+    /// The recovery phrase is generated by `initialize_with_recovery`; this
+    /// wrapper exists for callers that do not need a recovery key.
+    pub fn initialize(
+        &mut self,
+        passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<VaultKey, StoreError> {
+        Ok(self.initialize_with_recovery(passphrase, params)?.0)
+    }
+
+    /// Create the vault, the recovery wrap and the one-time recovery phrase in
+    /// one transaction. The phrase is returned once and never stored.
+    pub fn initialize_with_recovery(
+        &mut self,
+        passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<(VaultKey, String), StoreError> {
+        if meta_get(&self.conn, "vault_envelope")?.is_some() {
+            return Err(StoreError::AlreadyInitialized);
+        }
+
+        let (vault, envelope) = create_vault(passphrase, params)?;
+        let recovery = RecoveryKey::generate()?;
+        let recovery_envelope = wrap_vault(&vault, &recovery)?;
+        let phrase = recovery.phrase()?;
+        let now = now_rfc3339()?;
+
+        let mut vault_id = [0u8; 16];
+        getrandom::fill(&mut vault_id).map_err(|_| StoreError::Core(Error::Randomness))?;
+
+        let tx = self.conn.transaction()?;
+        meta_insert(&tx, "schema_version", SCHEMA_VERSION.as_bytes())?;
+        meta_insert(&tx, "vault_id", hex::encode(vault_id).as_bytes())?;
+        meta_insert(&tx, "vault_envelope", envelope.encode().as_bytes())?;
+        meta_insert(&tx, RECOVERY_META, recovery_envelope.encode().as_bytes())?;
+        meta_insert(&tx, "created_at", now.as_bytes())?;
+        tx.commit()?;
+
+        Ok((vault, phrase))
+    }
+
+    /// Whether a recovery wrap exists for this vault.
+    pub fn has_recovery(&self) -> Result<bool, StoreError> {
+        Ok(meta_get(&self.conn, RECOVERY_META)?.is_some())
+    }
+
+    /// Unlock with the recovery phrase and replace the passphrase wrap. The
+    /// vault key is unchanged, so item ciphertext and the audit key stay valid.
+    pub fn recover(
+        &mut self,
+        phrase: &str,
+        new_passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<VaultKey, StoreError> {
+        let raw = meta_get(&self.conn, RECOVERY_META)?.ok_or(StoreError::RecoveryUnavailable)?;
+        let text =
+            std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("recovery envelope"))?;
+        let envelope = RecoveryEnvelope::parse(text)?;
+        let recovery = RecoveryKey::from_phrase(phrase)?;
+        let vault = unwrap_vault(&envelope, &recovery)?;
+        let new_envelope = wrap_vault_key(&vault, new_passphrase, params)?;
+
+        let tx = self.conn.transaction()?;
+        meta_insert(&tx, "vault_envelope", new_envelope.encode().as_bytes())?;
+        tx.commit()?;
+
+        Ok(vault)
+    }
+
+    /// The stable random identifier of this vault.
+    pub fn vault_id(&self) -> Result<String, StoreError> {
+        let raw = meta_get(&self.conn, "vault_id")?.ok_or(StoreError::NotInitialized)?;
+        String::from_utf8(raw).map_err(|_| StoreError::Corrupt("vault id"))
+    }
+
+    /// Consistent SQLite snapshot using SQLite's online backup API. The
+    /// destination must not already exist.
+    pub fn backup_to(&self, path: impl AsRef<Path>) -> Result<(), StoreError> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Err(StoreError::Corrupt("backup destination exists"));
+        }
+        self.conn.backup(
+            rusqlite::MAIN_DB,
+            path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        Ok(())
+    }
+
+    /// Whether a vault envelope exists in this database.
+    pub fn is_initialized(&self) -> Result<bool, StoreError> {
+        Ok(meta_get(&self.conn, "vault_envelope")?.is_some())
+    }
+
+    /// Unlock the vault with the passphrase stored at initialization.
+    pub fn unlock(&self, passphrase: &[u8]) -> Result<VaultKey, StoreError> {
+        let raw = meta_get(&self.conn, "vault_envelope")?.ok_or(StoreError::NotInitialized)?;
+        let text = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("vault envelope"))?;
+        let envelope = Envelope::parse(text)?;
+        Ok(unlock_vault(passphrase, &envelope)?)
+    }
+
+    /// Load the checkpoint signing seed, or generate and store one under the
+    /// vault key on first use. The seed never touches disk in clear.
+    pub fn audit_key(&self, vault: &VaultKey) -> Result<AuditKey, StoreError> {
+        if let Some(raw) = meta_get(&self.conn, AUDIT_KEY_META)? {
+            let text =
+                std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("audit signing key"))?;
+            let envelope = Envelope::parse(text)?;
+            let envelope = match envelope {
+                Envelope::Aead(envelope) => envelope,
+                _ => return Err(StoreError::Corrupt("wrong audit envelope kind")),
+            };
+            let seed = open_secret(vault, AUDIT_KEY_AAD, &envelope)?;
+            return Ok(AuditKey::from_seed(&seed)?);
+        }
+
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|_| StoreError::Core(Error::Randomness))?;
+        let envelope = seal_secret(vault, AUDIT_KEY_AAD, &seed)?;
+        let encoded = Envelope::Aead(envelope).encode();
+        meta_insert(&self.conn, AUDIT_KEY_META, encoded.as_bytes())?;
+        Ok(AuditKey::from_seed(&seed)?)
+    }
+
+    /// Save backup destination and schedule. The destination may contain an
+    /// SMB password, so the whole configuration is sealed under the vault key.
+    pub fn set_backup_config(
+        &self,
+        vault: &VaultKey,
+        config: &crate::BackupConfig,
+    ) -> Result<(), StoreError> {
+        let plaintext = serde_json::to_vec(config)?;
+        let envelope = seal_secret(vault, BACKUP_CONFIG_AAD, &plaintext)?;
+        let encoded = Envelope::Aead(envelope).encode();
+        meta_insert(&self.conn, BACKUP_CONFIG_META, encoded.as_bytes())
+    }
+
+    pub fn backup_config(
+        &self,
+        vault: &VaultKey,
+    ) -> Result<Option<crate::BackupConfig>, StoreError> {
+        let Some(raw) = meta_get(&self.conn, BACKUP_CONFIG_META)? else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("backup config"))?;
+        let envelope = Envelope::parse(text)?;
+        let envelope = match envelope {
+            Envelope::Aead(envelope) => envelope,
+            _ => return Err(StoreError::Corrupt("wrong backup config envelope kind")),
+        };
+        let plaintext = open_secret(vault, BACKUP_CONFIG_AAD, &envelope)?;
+        Ok(Some(serde_json::from_slice(&plaintext)?))
+    }
+
+    /// Backup status is not secret; keep it in clear meta so the GUI can show
+    /// the last result without unlocking a second time.
+    pub fn backup_status(&self) -> Result<crate::BackupStatus, StoreError> {
+        let Some(raw) = meta_get(&self.conn, BACKUP_STATUS_META)? else {
+            return Ok(crate::BackupStatus::default());
+        };
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    pub fn set_backup_status(&self, status: &crate::BackupStatus) -> Result<(), StoreError> {
+        let encoded = serde_json::to_vec(status)?;
+        meta_insert(&self.conn, BACKUP_STATUS_META, &encoded)
+    }
+
+    /// Insert a new item and return its id.
+    pub fn insert_item(
+        &self,
+        vault: &VaultKey,
+        item_type: ItemType,
+        payload: &ItemPayload,
+    ) -> Result<ItemId, StoreError> {
+        let id = ItemId::random()?;
+        self.insert_item_with_id(vault, &id, item_type, payload)?;
+        Ok(id)
+    }
+
+    /// Insert an item under a caller-chosen id so the audit event can name it
+    /// before the row exists.
+    pub fn insert_item_with_id(
+        &self,
+        vault: &VaultKey,
+        id: &ItemId,
+        item_type: ItemType,
+        payload: &ItemPayload,
+    ) -> Result<(), StoreError> {
+        let version = 1u32;
+        let now = now_rfc3339()?;
+        let plaintext = serde_json::to_vec(payload)?;
+        let envelope = seal_item(vault, id.as_bytes(), version, &plaintext)?;
+        let encoded = Envelope::Aead(envelope).encode();
+
+        self.conn.execute(
+            "INSERT INTO items (id, type, version, created_at, updated_at, suite, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &id.0[..],
+                item_type.as_str(),
+                i64::from(version),
+                now,
+                now,
+                SUITE_AEAD,
+                encoded.as_bytes()
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// Decrypt and return one item.
+    pub fn get_item(&self, vault: &VaultKey, id: &ItemId) -> Result<StoredItem, StoreError> {
+        let row: Option<(String, i64, String, String, String, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT type, version, created_at, updated_at, suite, blob
+                 FROM items WHERE id = ?1",
+                params![&id.0[..]],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (item_type, version, created_at, updated_at, suite, blob) =
+            row.ok_or(StoreError::NotFound)?;
+        let version = u32::try_from(version).map_err(|_| StoreError::Corrupt("version"))?;
+        if suite != SUITE_AEAD {
+            return Err(StoreError::Corrupt("unexpected suite"));
+        }
+
+        let text = std::str::from_utf8(&blob).map_err(|_| StoreError::Corrupt("blob utf8"))?;
+        let envelope = Envelope::parse(text)?;
+        let aead = match envelope {
+            Envelope::Aead(envelope) => envelope,
+            _ => return Err(StoreError::Corrupt("wrong envelope kind")),
+        };
+
+        let plaintext = open_item(vault, id.as_bytes(), version, &aead)?;
+        let payload: ItemPayload = serde_json::from_slice(&plaintext)?;
+
+        Ok(StoredItem {
+            id: *id,
+            item_type: ItemType::parse(&item_type)?,
+            version,
+            payload,
+            created_at,
+            updated_at,
+        })
+    }
+
+    /// Re-encrypt an item at the next version. Returns the new version.
+    pub fn update_item(
+        &mut self,
+        vault: &VaultKey,
+        id: &ItemId,
+        payload: &ItemPayload,
+    ) -> Result<u32, StoreError> {
+        let tx = self.conn.transaction()?;
+
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM items WHERE id = ?1",
+                params![&id.0[..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = current.ok_or(StoreError::NotFound)?;
+        let current = u32::try_from(current).map_err(|_| StoreError::Corrupt("version"))?;
+        let next = current.checked_add(1).ok_or(StoreError::Conflict)?;
+
+        let plaintext = serde_json::to_vec(payload)?;
+        let envelope = seal_item(vault, id.as_bytes(), next, &plaintext)?;
+        let encoded = Envelope::Aead(envelope).encode();
+        let now = now_rfc3339()?;
+
+        let changed = tx.execute(
+            "UPDATE items SET version = ?1, updated_at = ?2, blob = ?3
+             WHERE id = ?4 AND version = ?5",
+            params![
+                i64::from(next),
+                now,
+                encoded.as_bytes(),
+                &id.0[..],
+                i64::from(current)
+            ],
+        )?;
+
+        if changed == 0 {
+            return Err(StoreError::Conflict);
+        }
+
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn delete_item(&self, id: &ItemId) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM items WHERE id = ?1", params![&id.0[..]])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// List the clear index without decrypting anything.
+    pub fn list_items(&self) -> Result<Vec<ItemSummary>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, type, version, created_at, updated_at
+             FROM items ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            let (id, item_type, version, created_at, updated_at) = row?;
+            let id: [u8; 16] = id.try_into().map_err(|_| StoreError::Corrupt("item id"))?;
+            let version = u32::try_from(version).map_err(|_| StoreError::Corrupt("version"))?;
+            items.push(ItemSummary {
+                id: ItemId::from_bytes(id),
+                item_type: ItemType::parse(&item_type)?,
+                version,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Enroll a new agent. Its private key is generated by the caller and only
+    /// the verifying key is stored.
+    pub fn create_agent(&self, name: &str, public_key: &str) -> Result<Agent, StoreError> {
+        self.create_agent_with_kem(name, public_key, None)
+    }
+
+    /// Enroll a new agent with an optional ML-KEM-768 encapsulation key. The
+    /// private KEM key never leaves the agent.
+    pub fn create_agent_with_kem(
+        &self,
+        name: &str,
+        public_key: &str,
+        kem_public_key: Option<&str>,
+    ) -> Result<Agent, StoreError> {
+        if !crate::agent::valid_public_key_hex(public_key) {
+            return Err(StoreError::InvalidAgentKey);
+        }
+        if let Some(kem) = kem_public_key
+            && !crate::kem::valid_public_key_hex(kem)
+        {
+            return Err(StoreError::InvalidAgentKey);
+        }
+        let name = name.trim();
+        if name.is_empty() || name.len() > 128 {
+            return Err(StoreError::Corrupt("agent name"));
+        }
+        let id = random_id_hex()?;
+        let now = now_rfc3339()?;
+        self.conn.execute(
+            "INSERT INTO agents (id, name, public_key, kem_public_key, status, created_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, 'active', ?5, NULL)",
+            params![id, name, public_key, kem_public_key, now],
+        )?;
+        Ok(Agent {
+            id,
+            name: name.to_owned(),
+            public_key: public_key.to_owned(),
+            kem_public_key: kem_public_key.map(str::to_owned),
+            status: AgentStatus::Active,
+            created_at: now,
+            revoked_at: None,
+        })
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, public_key, kem_public_key, status, created_at, revoked_at
+             FROM agents ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut agents = Vec::new();
+        for row in rows {
+            let (id, name, public_key, kem_public_key, status, created_at, revoked_at) = row?;
+            agents.push(Agent {
+                id,
+                name,
+                public_key,
+                kem_public_key,
+                status: AgentStatus::parse(&status)
+                    .map_err(|_| StoreError::Corrupt("agent status"))?,
+                created_at,
+                revoked_at,
+            });
+        }
+        Ok(agents)
+    }
+
+    pub fn get_agent(&self, id: &str) -> Result<Agent, StoreError> {
+        let row: Option<AgentRow> = self
+            .conn
+            .query_row(
+                "SELECT id, name, public_key, kem_public_key, status, created_at, revoked_at
+                 FROM agents WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (id, name, public_key, kem_public_key, status, created_at, revoked_at) =
+            row.ok_or(StoreError::NotFound)?;
+        Ok(Agent {
+            id,
+            name,
+            public_key,
+            kem_public_key,
+            status: AgentStatus::parse(&status).map_err(|_| StoreError::Corrupt("agent status"))?,
+            created_at,
+            revoked_at,
+        })
+    }
+
+    /// Create a pending enrollment with a short-lived GUI verification code.
+    pub fn create_agent_enrollment(
+        &self,
+        name: &str,
+        public_key: &str,
+        kem_public_key: &str,
+        nonce: &str,
+        code: &str,
+        ttl_seconds: i64,
+    ) -> Result<AgentEnrollment, StoreError> {
+        if !crate::agent::valid_public_key_hex(public_key)
+            || !crate::kem::valid_public_key_hex(kem_public_key)
+        {
+            return Err(StoreError::InvalidAgentKey);
+        }
+        let name = name.trim();
+        if name.is_empty() || name.len() > 128 {
+            return Err(StoreError::Corrupt("agent name"));
+        }
+        let id = random_id_hex()?;
+        let now = now_rfc3339()?;
+        let expires_at = (Utc::now() + chrono::Duration::seconds(ttl_seconds)).to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO agent_enrollments
+             (id, name, public_key, kem_public_key, nonce, code, status, agent_id, created_at, expires_at, decided_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', NULL, ?7, ?8, NULL)",
+            params![id, name, public_key, kem_public_key, nonce, code, now, expires_at],
+        )?;
+        self.get_agent_enrollment(&id)
+    }
+
+    pub fn list_agent_enrollments(&self) -> Result<Vec<AgentEnrollment>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, public_key, kem_public_key, code, status, agent_id, created_at, expires_at
+             FROM agent_enrollments ORDER BY created_at DESC, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(AgentEnrollment {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                public_key: row.get(2)?,
+                kem_public_key: row.get(3)?,
+                code: row.get(4)?,
+                status: row.get(5)?,
+                agent_id: row.get(6)?,
+                created_at: row.get(7)?,
+                expires_at: row.get(8)?,
+            })
+        })?;
+        let mut enrollments = Vec::new();
+        for row in rows {
+            enrollments.push(row?);
+        }
+        Ok(enrollments)
+    }
+
+    pub fn get_agent_enrollment(&self, id: &str) -> Result<AgentEnrollment, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, public_key, kem_public_key, code, status, agent_id, created_at, expires_at
+                 FROM agent_enrollments WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(AgentEnrollment {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        public_key: row.get(2)?,
+                        kem_public_key: row.get(3)?,
+                        code: row.get(4)?,
+                        status: row.get(5)?,
+                        agent_id: row.get(6)?,
+                        created_at: row.get(7)?,
+                        expires_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    }
+
+    /// Approve a pending enrollment and create the agent. Group membership is
+    /// added here but policies still require an explicit apply.
+    pub fn approve_agent_enrollment(
+        &self,
+        id: &str,
+        group_ids: &[String],
+    ) -> Result<Agent, StoreError> {
+        let enrollment = self.get_agent_enrollment(id)?;
+        if enrollment.status != "pending" {
+            return Err(StoreError::Conflict);
+        }
+        if enrollment.expires_at <= now_rfc3339()? {
+            self.conn.execute(
+                "UPDATE agent_enrollments SET status = 'expired', decided_at = ?1 WHERE id = ?2",
+                params![now_rfc3339()?, id],
+            )?;
+            return Err(StoreError::NotFound);
+        }
+        for group_id in group_ids {
+            self.get_group(group_id)?;
+        }
+        let agent = self.create_agent_with_kem(
+            &enrollment.name,
+            &enrollment.public_key,
+            Some(&enrollment.kem_public_key),
+        )?;
+        for group_id in group_ids {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO group_agents (group_id, agent_id) VALUES (?1, ?2)",
+                params![group_id, agent.id],
+            )?;
+        }
+        self.conn.execute(
+            "UPDATE agent_enrollments SET status = 'approved', agent_id = ?1, decided_at = ?2 WHERE id = ?3",
+            params![agent.id, now_rfc3339()?, id],
+        )?;
+        Ok(agent)
+    }
+
+    pub fn deny_agent_enrollment(&self, id: &str) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE agent_enrollments SET status = 'denied', decided_at = ?1
+             WHERE id = ?2 AND status = 'pending'",
+            params![now_rfc3339()?, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Update an existing agent's ML-KEM-768 encapsulation key after a signed
+    /// agent request. Used to upgrade agents enrolled before KEM support.
+    pub fn set_agent_kem_public_key(
+        &self,
+        id: &str,
+        kem_public_key: &str,
+    ) -> Result<Agent, StoreError> {
+        if !crate::kem::valid_public_key_hex(kem_public_key) {
+            return Err(StoreError::InvalidAgentKey);
+        }
+        let changed = self.conn.execute(
+            "UPDATE agents SET kem_public_key = ?1 WHERE id = ?2",
+            params![kem_public_key, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.get_agent(id)
+    }
+
+    pub fn revoke_agent(&self, id: &str) -> Result<(), StoreError> {
+        let now = now_rfc3339()?;
+        let changed = self.conn.execute(
+            "UPDATE agents SET status = 'revoked', revoked_at = ?1
+             WHERE id = ?2 AND status IN ('active', 'disabled')",
+            params![now, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Toggle an agent between active and disabled without destroying its
+    /// identity. A revoked agent cannot be re-enabled.
+    pub fn set_agent_enabled(&self, id: &str, enabled: bool) -> Result<Agent, StoreError> {
+        let status = if enabled { "active" } else { "disabled" };
+        let changed = self.conn.execute(
+            "UPDATE agents SET status = ?1
+             WHERE id = ?2 AND status IN ('active', 'disabled')",
+            params![status, id],
+        )?;
+        if changed == 0 {
+            let agent = self.get_agent(id)?;
+            if agent.status == AgentStatus::Revoked {
+                return Err(StoreError::AgentRevoked);
+            }
+            return Err(StoreError::NotFound);
+        }
+        self.get_agent(id)
+    }
+
+    /// Rename an agent without changing its identity or key material.
+    pub fn rename_agent(&self, id: &str, name: &str) -> Result<Agent, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE agents SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.get_agent(id)
+    }
+
+    /// Delete an agent and its policies/grants/memberships. Audit history stays
+    /// in the log; this removes the live identity and its access rows.
+    pub fn delete_agent(&self, id: &str) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM agents WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute("DELETE FROM grants WHERE agent_id = ?1", params![id])?;
+        tx.execute("DELETE FROM policies WHERE agent_id = ?1", params![id])?;
+        tx.execute("DELETE FROM group_agents WHERE agent_id = ?1", params![id])?;
+        tx.execute("DELETE FROM agent_seasons WHERE agent_id = ?1", params![id])?;
+        tx.execute("DELETE FROM agent_seeds WHERE agent_id = ?1", params![id])?;
+        tx.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_agent_season(&self, season: &Season) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO agent_seasons
+                (agent_id, mode, days, start_minute, end_minute, timezone, expires_at, auto_delete_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                mode = excluded.mode,
+                days = excluded.days,
+                start_minute = excluded.start_minute,
+                end_minute = excluded.end_minute,
+                timezone = excluded.timezone,
+                expires_at = excluded.expires_at,
+                auto_delete_at = excluded.auto_delete_at,
+                updated_at = excluded.updated_at",
+            params![
+                season.agent_id,
+                season.mode.as_str(),
+                season.days,
+                season.start_minute,
+                season.end_minute,
+                season.timezone,
+                season.expires_at,
+                season.auto_delete_at,
+                season.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent_season(&self, agent_id: &str) -> Result<Option<Season>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT agent_id, mode, days, start_minute, end_minute, timezone,
+                        expires_at, auto_delete_at, updated_at
+                 FROM agent_seasons WHERE agent_id = ?1",
+                params![agent_id],
+                |row| {
+                    let mode: String = row.get(1)?;
+                    Ok(Season {
+                        agent_id: row.get(0)?,
+                        mode: SeasonMode::parse(&mode).map_err(|_| {
+                            rusqlite::Error::InvalidColumnType(1, mode, rusqlite::types::Type::Text)
+                        })?,
+                        days: row.get::<_, i64>(2)? as u8,
+                        start_minute: row.get::<_, i64>(3)? as u32,
+                        end_minute: row.get::<_, i64>(4)? as u32,
+                        timezone: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        auto_delete_at: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_agent_seasons(&self) -> Result<Vec<Season>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT agent_id, mode, days, start_minute, end_minute, timezone,
+                    expires_at, auto_delete_at, updated_at
+             FROM agent_seasons ORDER BY updated_at DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let mode: String = row.get(1)?;
+            Ok(Season {
+                agent_id: row.get(0)?,
+                mode: SeasonMode::parse(&mode).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(1, mode, rusqlite::types::Type::Text)
+                })?,
+                days: row.get::<_, i64>(2)? as u8,
+                start_minute: row.get::<_, i64>(3)? as u32,
+                end_minute: row.get::<_, i64>(4)? as u32,
+                timezone: row.get(5)?,
+                expires_at: row.get(6)?,
+                auto_delete_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_agent_season(&self, agent_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM agent_seasons WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn agents_due_for_deletion(&self, now: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT s.agent_id FROM agent_seasons s
+             JOIN agents a ON a.id = s.agent_id
+             WHERE s.auto_delete_at IS NOT NULL
+               AND s.auto_delete_at <= ?1
+               AND a.status != 'revoked'",
+        )?;
+        let rows = statement.query_map(params![now], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Hold a vault-generated agent seed, encrypted under the vault key, until
+    /// the agent claims it with the returned one-time token. The seed is never
+    /// stored in clear.
+    pub fn store_agent_seed(
+        &self,
+        vault: &VaultKey,
+        agent_id: &str,
+        seed_hex: &str,
+    ) -> Result<(String, String), StoreError> {
+        let mut token_bytes = [0u8; 32];
+        getrandom::fill(&mut token_bytes).map_err(|_| StoreError::Core(Error::Randomness))?;
+        let token = hex::encode(token_bytes);
+        let token_hash = seed_token_hash(&token);
+        let now = now_rfc3339()?;
+        let expires = format_rfc3339(OffsetDateTime::now_utc() + time::Duration::hours(24))?;
+        let aad = agent_seed_aad(agent_id);
+        let envelope = seal_secret(vault, &aad, seed_hex.as_bytes())?;
+        let encoded = Envelope::Aead(envelope).encode();
+        self.conn.execute(
+            "INSERT INTO agent_seeds (agent_id, blob, token_hash, created_at, expires_at, claimed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                blob = excluded.blob,
+                token_hash = excluded.token_hash,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at,
+                claimed_at = NULL",
+            params![agent_id, encoded.as_bytes(), token_hash, now, expires],
+        )?;
+        Ok((token, expires))
+    }
+
+    /// Consume a one-time seed claim token. Returns the agent id and the seed
+    /// exactly once; a second call fails because the encrypted blob is cleared.
+    pub fn claim_agent_seed(
+        &self,
+        vault: &VaultKey,
+        token: &str,
+    ) -> Result<(String, String), StoreError> {
+        let token_hash = seed_token_hash(token);
+        let now = now_rfc3339()?;
+        let row: Option<(String, Option<Vec<u8>>)> = self
+            .conn
+            .query_row(
+                "SELECT agent_id, blob FROM agent_seeds
+                 WHERE token_hash = ?1 AND claimed_at IS NULL AND expires_at > ?2",
+                params![token_hash, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (agent_id, blob) = row.ok_or(StoreError::NotFound)?;
+        let blob = blob.ok_or(StoreError::NotFound)?;
+        let encoded = std::str::from_utf8(&blob).map_err(|_| StoreError::Corrupt("agent seed"))?;
+        let envelope = Envelope::parse(encoded)?;
+        let Envelope::Aead(envelope) = envelope else {
+            return Err(StoreError::Corrupt("agent seed envelope"));
+        };
+        let aad = agent_seed_aad(&agent_id);
+        let plaintext = open_secret(vault, &aad, &envelope)?;
+        let seed = String::from_utf8(plaintext).map_err(|_| StoreError::Corrupt("agent seed"))?;
+        self.conn.execute(
+            "UPDATE agent_seeds SET blob = NULL, claimed_at = ?1 WHERE token_hash = ?2",
+            params![now, seed_token_hash(token)],
+        )?;
+        Ok((agent_id, seed))
+    }
+
+    pub fn agent_seed_status(&self, agent_id: &str) -> Result<String, StoreError> {
+        let row: Option<(Option<Vec<u8>>, Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT blob, claimed_at, expires_at FROM agent_seeds WHERE agent_id = ?1",
+                params![agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((blob, claimed_at, expires_at)) = row else {
+            return Ok("none".into());
+        };
+        if claimed_at.is_some() {
+            return Ok("claimed".into());
+        }
+        if blob.is_some() && expires_at > now_rfc3339()? {
+            Ok("pending".into())
+        } else {
+            Ok("expired".into())
+        }
+    }
+
+    /// Create a named credential/agent group. Membership is a bundle, not a
+    /// grant; callers must apply it separately to create policies.
+    pub fn create_group(
+        &self,
+        name: &str,
+        high_risk: bool,
+        item_ids: &[ItemId],
+        agent_ids: &[String],
+    ) -> Result<Group, StoreError> {
+        let name = valid_group_name(name)?;
+        for item_id in item_ids {
+            let exists: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM items WHERE id = ?1",
+                    params![&item_id.0[..]],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::NotFound);
+            }
+        }
+        for agent_id in agent_ids {
+            self.get_agent(agent_id)?;
+        }
+
+        let id = random_id_hex()?;
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO groups (id, name, high_risk, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, name, i64::from(high_risk), now],
+        )
+        .map_err(group_error)?;
+        for item_id in item_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_items (group_id, item_id) VALUES (?1, ?2)",
+                params![id, &item_id.0[..]],
+            )?;
+        }
+        for agent_id in agent_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_agents (group_id, agent_id) VALUES (?1, ?2)",
+                params![id, agent_id],
+            )?;
+        }
+        tx.commit()?;
+
+        self.get_group(&id)
+    }
+
+    /// Replace a group's name, risk flag and membership. Applying the group is
+    /// still a separate action; editing never grants access by itself.
+    pub fn update_group(
+        &self,
+        id: &str,
+        name: &str,
+        high_risk: bool,
+        item_ids: &[ItemId],
+        agent_ids: &[String],
+    ) -> Result<Group, StoreError> {
+        let name = valid_group_name(name)?;
+        for item_id in item_ids {
+            let exists: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM items WHERE id = ?1",
+                    params![&item_id.0[..]],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::NotFound);
+            }
+        }
+        for agent_id in agent_ids {
+            self.get_agent(agent_id)?;
+        }
+
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx
+            .execute(
+                "UPDATE groups SET name = ?1, high_risk = ?2, updated_at = ?3 WHERE id = ?4",
+                params![name, i64::from(high_risk), now, id],
+            )
+            .map_err(group_error)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute("DELETE FROM group_items WHERE group_id = ?1", params![id])?;
+        tx.execute("DELETE FROM group_agents WHERE group_id = ?1", params![id])?;
+        for item_id in item_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_items (group_id, item_id) VALUES (?1, ?2)",
+                params![id, &item_id.0[..]],
+            )?;
+        }
+        for agent_id in agent_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_agents (group_id, agent_id) VALUES (?1, ?2)",
+                params![id, agent_id],
+            )?;
+        }
+        tx.commit()?;
+
+        self.get_group(id)
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<Group>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, high_risk, can_unlock, created_at, updated_at
+             FROM groups ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let (id, name, high_risk, can_unlock, created_at, updated_at) = row?;
+            groups.push(Group {
+                item_ids: self.group_item_ids(&id)?,
+                agent_ids: self.group_agent_ids(&id)?,
+                id,
+                name,
+                high_risk: high_risk != 0,
+                can_unlock: can_unlock != 0,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(groups)
+    }
+
+    pub fn get_group(&self, id: &str) -> Result<Group, StoreError> {
+        let row: Option<(String, String, i64, i64, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name, high_risk, can_unlock, created_at, updated_at
+                 FROM groups WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (id, name, high_risk, can_unlock, created_at, updated_at) =
+            row.ok_or(StoreError::NotFound)?;
+        Ok(Group {
+            item_ids: self.group_item_ids(&id)?,
+            agent_ids: self.group_agent_ids(&id)?,
+            id,
+            name,
+            high_risk: high_risk != 0,
+            can_unlock: can_unlock != 0,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn delete_group(&self, id: &str) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM groups WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Enable or disable agent unlock for a group and issue ML-KEM-768 wraps
+    /// to every active member that has a KEM public key. The group key is
+    /// sealed under the vault key; only its per-agent wraps are usable while
+    /// the vault is locked.
+    pub fn set_group_unlock(
+        &self,
+        vault: &VaultKey,
+        group_id: &str,
+        enabled: bool,
+    ) -> Result<u32, StoreError> {
+        let group = self.get_group(group_id)?;
+        if !enabled {
+            self.conn.execute(
+                "DELETE FROM group_unlock_keys WHERE group_id = ?1",
+                params![group_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM group_unlock_vault WHERE group_id = ?1",
+                params![group_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM group_agent_wraps WHERE group_id = ?1",
+                params![group_id],
+            )?;
+            self.conn.execute(
+                "UPDATE groups SET can_unlock = 0, updated_at = ?1 WHERE id = ?2",
+                params![now_rfc3339()?, group_id],
+            )?;
+            return Ok(0);
+        }
+
+        let key_aad = format!("lotus-bearer:group-unlock-key:v1:{group_id}");
+        let existing: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT key_nonce, key_cipher FROM group_unlock_keys WHERE group_id = ?1",
+                params![group_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let group_key: [u8; aead::KEY_LEN] = if let Some((nonce, ciphertext)) = existing {
+            let nonce: [u8; aead::NONCE_LEN] = nonce
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("group key nonce"))?;
+            let plaintext = open_secret(
+                vault,
+                key_aad.as_bytes(),
+                &crate::envelope::AeadEnvelope { nonce, ciphertext },
+            )
+            .map_err(StoreError::Core)?;
+            plaintext
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("group key length"))?
+        } else {
+            let mut key = [0u8; aead::KEY_LEN];
+            getrandom::fill(&mut key).map_err(|_| StoreError::Core(Error::Randomness))?;
+            let sealed = seal_secret(vault, key_aad.as_bytes(), &key).map_err(StoreError::Core)?;
+            self.conn.execute(
+                "INSERT INTO group_unlock_keys (group_id, key_nonce, key_cipher, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    group_id,
+                    sealed.nonce.as_slice(),
+                    sealed.ciphertext,
+                    now_rfc3339()?
+                ],
+            )?;
+            key
+        };
+
+        let mut nonce = [0u8; aead::NONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|_| StoreError::Core(Error::Randomness))?;
+        let vault_aad = format!("lotus-bearer:group-unlock-vault:v1:{group_id}");
+        let vault_cipher = aead::seal(&group_key, &nonce, vault_aad.as_bytes(), vault.expose())
+            .map_err(StoreError::Core)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO group_unlock_vault (group_id, nonce, ciphertext, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![group_id, nonce.as_slice(), vault_cipher, now_rfc3339()?],
+        )?;
+
+        self.conn.execute(
+            "DELETE FROM group_agent_wraps WHERE group_id = ?1",
+            params![group_id],
+        )?;
+        let mut wrapped = 0u32;
+        for agent_id in &group.agent_ids {
+            let agent = self.get_agent(agent_id)?;
+            if agent.status != AgentStatus::Active {
+                continue;
+            }
+            let Some(kem_public_key) = agent.kem_public_key.as_deref() else {
+                continue;
+            };
+            let (kem_ciphertext, shared) =
+                kem::encapsulate(kem_public_key).map_err(StoreError::Core)?;
+            let mut wrap_nonce = [0u8; aead::NONCE_LEN];
+            getrandom::fill(&mut wrap_nonce).map_err(|_| StoreError::Core(Error::Randomness))?;
+            let wrap_aad = format!("lotus-bearer:group-agent-wrap:v1:{group_id}:{agent_id}");
+            let ciphertext = aead::seal(&shared[..], &wrap_nonce, wrap_aad.as_bytes(), &group_key)
+                .map_err(StoreError::Core)?;
+            self.conn.execute(
+                "INSERT INTO group_agent_wraps
+                 (group_id, agent_id, kem_ciphertext, nonce, ciphertext, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    group_id,
+                    agent_id,
+                    hex::decode(kem_ciphertext)
+                        .map_err(|_| StoreError::Corrupt("kem ciphertext"))?,
+                    wrap_nonce.as_slice(),
+                    ciphertext,
+                    now_rfc3339()?
+                ],
+            )?;
+            wrapped += 1;
+        }
+        self.conn.execute(
+            "UPDATE groups SET can_unlock = 1, updated_at = ?1 WHERE id = ?2",
+            params![now_rfc3339()?, group_id],
+        )?;
+        Ok(wrapped)
+    }
+
+    pub fn list_agent_unlock_wraps(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<AgentUnlockWrap>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT g.id, g.name, w.kem_ciphertext, w.nonce, w.ciphertext
+             FROM group_agent_wraps w
+             JOIN groups g ON g.id = w.group_id
+             WHERE w.agent_id = ?1 AND g.can_unlock = 1
+             ORDER BY g.name COLLATE NOCASE, g.id",
+        )?;
+        let rows = statement.query_map(params![agent_id], |row| {
+            Ok(AgentUnlockWrap {
+                group_id: row.get(0)?,
+                group_name: row.get(1)?,
+                kem_ciphertext: row.get(2)?,
+                nonce: row.get(3)?,
+                ciphertext: row.get(4)?,
+            })
+        })?;
+        let mut wraps = Vec::new();
+        for row in rows {
+            wraps.push(row?);
+        }
+        Ok(wraps)
+    }
+
+    pub fn open_group_vault(
+        &self,
+        group_id: &str,
+        group_key: &[u8],
+    ) -> Result<VaultKey, StoreError> {
+        let (nonce, ciphertext): (Vec<u8>, Vec<u8>) = self
+            .conn
+            .query_row(
+                "SELECT nonce, ciphertext FROM group_unlock_vault WHERE group_id = ?1",
+                params![group_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        let nonce: [u8; aead::NONCE_LEN] = nonce
+            .try_into()
+            .map_err(|_| StoreError::Corrupt("group vault nonce"))?;
+        let aad = format!("lotus-bearer:group-unlock-vault:v1:{group_id}");
+        let plaintext =
+            aead::open(group_key, &nonce, aad.as_bytes(), &ciphertext).map_err(StoreError::Core)?;
+        VaultKey::from_slice(&plaintext).map_err(StoreError::Core)
+    }
+
+    fn group_item_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT lower(hex(item_id)) FROM group_items WHERE group_id = ?1 ORDER BY item_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    fn group_agent_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT agent_id FROM group_agents WHERE group_id = ?1 ORDER BY agent_id")?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Set or replace one agent/item policy. The mode is duplicated in the
+    /// clear index and in the encrypted body; reads reject a mismatch.
+    pub fn set_policy(
+        &self,
+        vault: &VaultKey,
+        agent_id: &str,
+        item_id: &ItemId,
+        mode: GrantMode,
+        high_risk: bool,
+        proxy: Option<crate::agent::ProxyPolicy>,
+    ) -> Result<Policy, StoreError> {
+        let agent = self.get_agent(agent_id)?;
+        if agent.status != AgentStatus::Active {
+            return Err(StoreError::AgentRevoked);
+        }
+        let item_exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM items WHERE id = ?1",
+                params![&item_id.0[..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if item_exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+
+        let existing: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, version FROM policies WHERE agent_id = ?1 AND item_id = ?2",
+                params![agent_id, &item_id.0[..]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (id, version) = match existing {
+            Some((id, version)) => {
+                let version =
+                    u32::try_from(version).map_err(|_| StoreError::Corrupt("policy version"))?;
+                (id, version.saturating_add(1))
+            }
+            None => (random_id_hex()?, 1),
+        };
+
+        let body = PolicyBody {
+            mode,
+            high_risk,
+            proxy: proxy.clone(),
+        };
+        let plaintext = serde_json::to_vec(&body)?;
+        let envelope = seal_secret(vault, POLICY_AAD, &plaintext)?;
+        let encoded = Envelope::Aead(envelope).encode();
+        let now = now_rfc3339()?;
+
+        self.conn.execute(
+            "INSERT INTO policies
+                (id, agent_id, item_id, mode, high_risk, version, created_at, updated_at, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
+             ON CONFLICT(agent_id, item_id) DO UPDATE SET
+                mode = excluded.mode,
+                high_risk = excluded.high_risk,
+                version = excluded.version,
+                updated_at = excluded.updated_at,
+                blob = excluded.blob",
+            params![
+                id,
+                agent_id,
+                &item_id.0[..],
+                mode.as_str(),
+                i64::from(high_risk),
+                i64::from(version),
+                now,
+                encoded.as_bytes()
+            ],
+        )?;
+
+        Ok(Policy {
+            id,
+            agent_id: agent_id.to_owned(),
+            item_id: item_id.to_hex(),
+            mode,
+            high_risk,
+            version,
+            proxy,
+        })
+    }
+
+    /// Remove a direct grant policy. Group-applied policies look identical in
+    /// this table, so callers must only offer credentials that are not already
+    /// inherited through a group.
+    pub fn delete_policy(&self, agent_id: &str, item_id: &ItemId) -> Result<usize, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM policies WHERE agent_id = ?1 AND item_id = ?2 AND mode = 'grant'",
+            params![agent_id, &item_id.0[..]],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_policies(&self, vault: &VaultKey) -> Result<Vec<Policy>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, agent_id, item_id, mode, high_risk, version, blob
+             FROM policies ORDER BY agent_id, item_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
+            ))
+        })?;
+        let mut policies = Vec::new();
+        for row in rows {
+            let (id, agent_id, item_id, mode, high_risk, version, blob) = row?;
+            policies.push(policy_from_row(
+                vault, id, agent_id, item_id, mode, high_risk, version, blob,
+            )?);
+        }
+        Ok(policies)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn policy_for(
+        &self,
+        vault: &VaultKey,
+        agent_id: &str,
+        item_id: &ItemId,
+    ) -> Result<Option<Policy>, StoreError> {
+        let row: Option<(String, String, Vec<u8>, String, i64, i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT id, agent_id, item_id, mode, high_risk, version, blob
+                 FROM policies WHERE agent_id = ?1 AND item_id = ?2",
+                params![agent_id, &item_id.0[..]],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((id, agent_id, item_id, mode, high_risk, version, blob)) => Ok(Some(
+                policy_from_row(vault, id, agent_id, item_id, mode, high_risk, version, blob)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    pub fn create_grant(&self, grant: &Grant) -> Result<(), StoreError> {
+        let signature =
+            hex::decode(&grant.signature).map_err(|_| StoreError::Corrupt("grant signature"))?;
+        let item_id = ItemId::from_hex(&grant.item_id)?;
+        self.conn.execute(
+            "INSERT INTO grants
+                (id, agent_id, item_id, mode, ttl_s, uses_left, issued_at, expires_at,
+                 status, request_id, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                grant.id,
+                grant.agent_id,
+                &item_id.0[..],
+                grant.mode.as_str(),
+                i64::try_from(grant.ttl_s).map_err(|_| StoreError::Corrupt("grant ttl"))?,
+                i64::from(grant.uses_left),
+                grant.issued_at,
+                grant.expires_at,
+                grant.status.as_str(),
+                grant.request_id,
+                signature
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_grants(&self) -> Result<Vec<Grant>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, agent_id, item_id, mode, ttl_s, uses_left, issued_at,
+                    expires_at, status, request_id, signature
+             FROM grants ORDER BY issued_at DESC, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Vec<u8>>(10)?,
+            ))
+        })?;
+        let mut grants = Vec::new();
+        for row in rows {
+            grants.push(grant_from_row(row?)?);
+        }
+        Ok(grants)
+    }
+
+    pub fn get_grant(&self, id: &str) -> Result<Grant, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, agent_id, item_id, mode, ttl_s, uses_left, issued_at,
+                        expires_at, status, request_id, signature
+                 FROM grants WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, Vec<u8>>(10)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        grant_from_row(row)
+    }
+
+    pub fn set_grant_status(&self, id: &str, status: GrantStatus) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE grants SET status = ?1 WHERE id = ?2",
+            params![status.as_str(), id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Spend one use of a grant. Expired or inactive grants are refused and
+    /// marked expired without revealing anything.
+    pub fn redeem_grant(&mut self, id: &str, now: &str) -> Result<Grant, StoreError> {
+        let mut grant = self.get_grant(id)?;
+        if grant.status != GrantStatus::Active {
+            return Err(StoreError::GrantUnavailable);
+        }
+        if grant.uses_left == 0 {
+            self.set_grant_status(id, GrantStatus::Spent)?;
+            return Err(StoreError::GrantUnavailable);
+        }
+        let expires = OffsetDateTime::parse(&grant.expires_at, &Rfc3339)
+            .map_err(|_| StoreError::Corrupt("grant expiry"))?;
+        let now =
+            OffsetDateTime::parse(now, &Rfc3339).map_err(|_| StoreError::Corrupt("timestamp"))?;
+        if now >= expires {
+            self.set_grant_status(id, GrantStatus::Expired)?;
+            return Err(StoreError::GrantUnavailable);
+        }
+
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE grants
+             SET uses_left = uses_left - 1,
+                 status = CASE WHEN uses_left - 1 <= 0 THEN 'spent' ELSE status END
+             WHERE id = ?1 AND status = 'active' AND uses_left > 0",
+            params![id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::GrantUnavailable);
+        }
+        tx.commit()?;
+
+        grant.uses_left -= 1;
+        if grant.uses_left == 0 {
+            grant.status = GrantStatus::Spent;
+        }
+        Ok(grant)
+    }
+
+    pub fn expire_grant(&self, id: &str, now: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE grants SET status = 'expired'
+             WHERE id = ?1 AND status IN ('pending', 'active') AND expires_at <= ?2",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn count(&self) -> Result<usize, StoreError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    /// Run SQLite's integrity check.
+    pub fn integrity_check(&self) -> Result<bool, StoreError> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        Ok(result == "ok")
+    }
+
+    /// Fold the WAL back into the main database file.
+    pub fn checkpoint(&self) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn policy_from_row(
+    vault: &VaultKey,
+    id: String,
+    agent_id: String,
+    item_id: Vec<u8>,
+    mode: String,
+    high_risk: i64,
+    version: i64,
+    blob: Vec<u8>,
+) -> Result<Policy, StoreError> {
+    let clear_mode = GrantMode::parse(&mode).map_err(|_| StoreError::Corrupt("policy mode"))?;
+    let text = std::str::from_utf8(&blob).map_err(|_| StoreError::Corrupt("policy blob"))?;
+    let envelope = Envelope::parse(text)?;
+    let envelope = match envelope {
+        Envelope::Aead(envelope) => envelope,
+        _ => return Err(StoreError::Corrupt("wrong policy envelope")),
+    };
+    let plaintext = open_secret(vault, POLICY_AAD, &envelope)?;
+    let body: PolicyBody = serde_json::from_slice(&plaintext)?;
+    let clear_high_risk = high_risk != 0;
+    if body.mode != clear_mode || body.high_risk != clear_high_risk {
+        return Err(StoreError::Corrupt("policy mode mismatch"));
+    }
+    let item_id: [u8; 16] = item_id
+        .try_into()
+        .map_err(|_| StoreError::Corrupt("item id"))?;
+    let version = u32::try_from(version).map_err(|_| StoreError::Corrupt("policy version"))?;
+    Ok(Policy {
+        id,
+        agent_id,
+        item_id: hex::encode(item_id),
+        mode: clear_mode,
+        high_risk: clear_high_risk,
+        version,
+        proxy: body.proxy,
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn grant_from_row(
+    row: (
+        String,
+        String,
+        Vec<u8>,
+        String,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Vec<u8>,
+    ),
+) -> Result<Grant, StoreError> {
+    let (
+        id,
+        agent_id,
+        item_id,
+        mode,
+        ttl_s,
+        uses_left,
+        issued_at,
+        expires_at,
+        status,
+        request_id,
+        signature,
+    ) = row;
+    let item_id: [u8; 16] = item_id
+        .try_into()
+        .map_err(|_| StoreError::Corrupt("item id"))?;
+    Ok(Grant {
+        id,
+        agent_id,
+        item_id: hex::encode(item_id),
+        mode: GrantMode::parse(&mode).map_err(|_| StoreError::Corrupt("grant mode"))?,
+        ttl_s: u64::try_from(ttl_s).map_err(|_| StoreError::Corrupt("grant ttl"))?,
+        uses_left: u32::try_from(uses_left).map_err(|_| StoreError::Corrupt("grant uses"))?,
+        issued_at,
+        expires_at,
+        status: GrantStatus::parse(&status).map_err(|_| StoreError::Corrupt("grant status"))?,
+        request_id,
+        signature: hex::encode(signature),
+    })
+}
+
+fn valid_group_name(name: &str) -> Result<&str, StoreError> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err(StoreError::Corrupt("group name"));
+    }
+    Ok(name)
+}
+
+fn group_error(error: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(inner, _) = &error
+        && inner.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return StoreError::GroupExists;
+    }
+    StoreError::Sqlite(error)
+}
+
+fn seed_token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn agent_seed_aad(agent_id: &str) -> Vec<u8> {
+    [AGENT_SEED_AAD, agent_id.as_bytes()].concat()
+}
+
+fn format_rfc3339(value: OffsetDateTime) -> Result<String, StoreError> {
+    value
+        .replace_nanosecond(0)
+        .map_err(|_| StoreError::Corrupt("timestamp"))?
+        .format(&Rfc3339)
+        .map_err(|_| StoreError::Corrupt("timestamp"))
+}
+
+fn random_id_hex() -> Result<String, StoreError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| StoreError::Core(Error::Randomness))?;
+    Ok(hex::encode(bytes))
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn meta_get(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn meta_insert(conn: &Connection, key: &str, value: &[u8]) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn now_rfc3339() -> Result<String, StoreError> {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|_| StoreError::Corrupt("timestamp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload() -> ItemPayload {
+        ItemPayload {
+            name: "Example".into(),
+            username: Some("sam".into()),
+            url: Some("https://example.test".into()),
+            notes: Some("a note".into()),
+            secret: b"correct horse battery staple".to_vec(),
+            public_key: None,
+            canary: false,
+        }
+    }
+
+    fn initialized() -> (Store, VaultKey) {
+        let mut store = Store::open_in_memory().expect("open");
+        let vault = store
+            .initialize(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("initialize");
+        (store, vault)
+    }
+
+    #[test]
+    fn group_unlock_wraps_round_trip() {
+        let (store, vault) = initialized();
+        let item_id = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let signing = crate::AgentKey::generate();
+        let kem = crate::kem::AgentKemKey::generate();
+        let agent = store
+            .create_agent_with_kem(
+                "unlock-agent",
+                &signing.verifying_key_hex(),
+                Some(&kem.public_key_hex()),
+            )
+            .expect("agent");
+        let group = store
+            .create_group("Unlock", false, &[item_id], std::slice::from_ref(&agent.id))
+            .expect("group");
+        let wrapped = store
+            .set_group_unlock(&vault, &group.id, true)
+            .expect("enable");
+        assert_eq!(wrapped, 1);
+        let wraps = store.list_agent_unlock_wraps(&agent.id).expect("wraps");
+        assert_eq!(wraps.len(), 1);
+        let wrap = &wraps[0];
+        let shared = kem.decapsulate(&wrap.kem_ciphertext).expect("decap");
+        let nonce: [u8; aead::NONCE_LEN] = wrap.nonce[..].try_into().expect("nonce");
+        let aad = format!(
+            "lotus-bearer:group-agent-wrap:v1:{}:{}",
+            wrap.group_id, agent.id
+        );
+        let group_key =
+            aead::open(&shared, &nonce, aad.as_bytes(), &wrap.ciphertext).expect("group key");
+        let opened = store
+            .open_group_vault(&group.id, &group_key)
+            .expect("vault wrap");
+        assert_eq!(opened.expose(), vault.expose());
+
+        store
+            .set_group_unlock(&vault, &group.id, false)
+            .expect("disable");
+        assert!(
+            store
+                .list_agent_unlock_wraps(&agent.id)
+                .expect("wraps")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn backup_config_is_sealed_and_status_round_trips() {
+        let (store, vault) = initialized();
+        let config = crate::BackupConfig {
+            destination: crate::BackupDestination {
+                kind: crate::BackupDestinationKind::Smb,
+                server: "nas.example.com".into(),
+                share: "backups".into(),
+                folder: "lotus-bearer".into(),
+                username: "lotus".into(),
+                password: "hunter2".into(),
+                ..crate::BackupDestination::default()
+            },
+            ..crate::BackupConfig::default()
+        };
+        store.set_backup_config(&vault, &config).expect("save");
+        assert_eq!(store.backup_config(&vault).expect("load"), Some(config));
+        let raw = meta_get(&store.conn, BACKUP_CONFIG_META)
+            .expect("meta")
+            .expect("present");
+        assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+
+        let status = crate::BackupStatus {
+            last_run: Some("2026-12-12T13:00:00Z".into()),
+            last_ok: false,
+            message: "SMB connect: refused".into(),
+        };
+        store.set_backup_status(&status).expect("status save");
+        assert_eq!(store.backup_status().expect("status load"), status);
+    }
+
+    #[test]
+    fn version_one_database_migrates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;
+                 INSERT INTO meta (key, value) VALUES ('schema_version', X'31');",
+            )
+            .expect("seed");
+        }
+        let store = Store::open(&path).expect("migrate");
+        let version = meta_get(&store.conn, "schema_version")
+            .expect("version")
+            .expect("present");
+        assert_eq!(version, b"6");
+        assert!(store.list_agents().expect("agents").is_empty());
+    }
+
+    #[test]
+    fn recovery_phrase_unlocks_and_rewraps() {
+        let mut store = Store::open_in_memory().expect("open");
+        let (vault, phrase) = store
+            .initialize_with_recovery(b"old passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("initialize");
+        assert!(store.has_recovery().expect("recovery flag"));
+        assert_eq!(phrase.split_whitespace().count(), 24);
+
+        let item = payload();
+        store
+            .insert_item(&vault, ItemType::Password, &item)
+            .expect("insert");
+
+        let recovered = store
+            .recover(
+                &phrase,
+                b"new passphrase",
+                KdfParams::new(256, 2, 1).unwrap(),
+            )
+            .expect("recover");
+        assert_eq!(vault.expose(), recovered.expose());
+
+        assert!(store.unlock(b"old passphrase").is_err());
+        let unlocked = store.unlock(b"new passphrase").expect("new passphrase");
+        assert_eq!(vault.expose(), unlocked.expose());
+    }
+
+    #[test]
+    fn recovery_rejects_a_bad_checksum() {
+        let mut store = Store::open_in_memory().expect("open");
+        let (_vault, phrase) = store
+            .initialize_with_recovery(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("initialize");
+        let mut words: Vec<&str> = phrase.split_whitespace().collect();
+        words[23] = "abandon";
+        assert!(
+            store
+                .recover(
+                    &words.join(" "),
+                    b"new passphrase",
+                    KdfParams::new(256, 2, 1).unwrap()
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn item_round_trip() {
+        let (mut store, vault) = initialized();
+        let id = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .unwrap();
+
+        let listed = store.list_items().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(listed[0].version, 1);
+
+        let stored = store.get_item(&vault, &id).unwrap();
+        assert_eq!(stored.payload, payload());
+
+        let mut changed = payload();
+        changed.secret = b"a new secret".to_vec();
+        let version = store.update_item(&vault, &id, &changed).unwrap();
+        assert_eq!(version, 2);
+
+        let stored = store.get_item(&vault, &id).unwrap();
+        assert_eq!(stored.version, 2);
+        assert_eq!(stored.payload.secret, b"a new secret");
+
+        store.delete_item(&id).unwrap();
+        assert_eq!(store.count().unwrap(), 0);
+        assert!(matches!(
+            store.get_item(&vault, &id),
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn wrong_passphrase_is_rejected() {
+        let (store, _vault) = initialized();
+        assert!(matches!(store.unlock(b"wrong"), Err(StoreError::Core(_))));
+    }
+
+    #[test]
+    fn uninitialized_store_refuses_unlock() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(matches!(
+            store.unlock(b"anything"),
+            Err(StoreError::NotInitialized)
+        ));
+    }
+
+    #[test]
+    fn plaintext_is_not_in_the_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let mut store = Store::open(&path).unwrap();
+        let vault = store
+            .initialize(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .unwrap();
+
+        let mut item = payload();
+        item.name = "UNIQUE_NAME_9f2c".into();
+        item.secret = b"UNIQUE_SECRET_7d1a".to_vec();
+        store
+            .insert_item(&vault, ItemType::Password, &item)
+            .unwrap();
+        store.checkpoint().unwrap();
+        drop(store);
+
+        let main = std::fs::read(&path).unwrap();
+        assert!(!contains(&main, b"UNIQUE_NAME_9f2c"));
+        assert!(!contains(&main, b"UNIQUE_SECRET_7d1a"));
+
+        let wal = path.with_extension("db-wal");
+        if let Ok(bytes) = std::fs::read(&wal) {
+            assert!(!contains(&bytes, b"UNIQUE_NAME_9f2c"));
+            assert!(!contains(&bytes, b"UNIQUE_SECRET_7d1a"));
+        }
+    }
+
+    #[test]
+    fn tampered_blob_is_rejected() {
+        let (store, vault) = initialized();
+        let id = store
+            .insert_item(&vault, ItemType::Note, &payload())
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE items SET blob = ?1 WHERE id = ?2",
+                params![b"v1:xchacha20poly1305:AAAA:AAAA".as_slice(), &id.0[..]],
+            )
+            .unwrap();
+        assert!(store.get_item(&vault, &id).is_err());
+    }
+
+    #[test]
+    fn integrity_check_passes() {
+        let (store, _vault) = initialized();
+        assert!(store.integrity_check().unwrap());
+    }
+
+    #[test]
+    fn audit_key_is_stable_and_vault_bound() {
+        let (store, vault) = initialized();
+        let first = store.audit_key(&vault).unwrap().verifying_key_hex();
+        let second = store.audit_key(&vault).unwrap().verifying_key_hex();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn season_window_uses_its_timezone_and_days() {
+        use chrono::TimeZone;
+        let season = Season {
+            agent_id: "agent".into(),
+            mode: SeasonMode::Window,
+            days: 1 << 0,
+            start_minute: 9 * 60,
+            end_minute: 17 * 60,
+            timezone: "America/New_York".into(),
+            expires_at: Some("2026-12-31T00:00:00Z".into()),
+            auto_delete_at: None,
+            updated_at: "2026-12-14T00:00:00Z".into(),
+        };
+        let monday_10 = chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 12, 14, 10, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let monday_18 = chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 12, 14, 18, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let sunday_10 = chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 12, 20, 10, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(season.allows(monday_10));
+        assert!(!season.allows(monday_18));
+        assert!(!season.allows(sunday_10));
+        assert!(!season.allows(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap()));
+    }
+
+    #[test]
+    fn season_round_trips_and_auto_delete_is_due() {
+        let (store, _vault) = initialized();
+        let key = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("seasonal", &key.verifying_key_hex())
+            .unwrap();
+        let season = Season {
+            agent_id: agent.id.clone(),
+            mode: SeasonMode::Always,
+            days: 0b0111_1111,
+            start_minute: 0,
+            end_minute: 23 * 60 + 59,
+            timezone: "America/New_York".into(),
+            expires_at: None,
+            auto_delete_at: Some("2026-12-31T00:00:00Z".into()),
+            updated_at: "2026-12-14T00:00:00Z".into(),
+        };
+        store.set_agent_season(&season).unwrap();
+        assert_eq!(store.get_agent_season(&agent.id).unwrap(), Some(season));
+        assert!(
+            store
+                .agents_due_for_deletion("2026-12-30T23:59:59Z")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .agents_due_for_deletion("2026-12-31T00:00:00Z")
+                .unwrap(),
+            vec![agent.id.clone()]
+        );
+        store.delete_agent(&agent.id).unwrap();
+        assert_eq!(store.get_agent_season(&agent.id).unwrap(), None);
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+}

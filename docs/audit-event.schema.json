@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lotusbearer.invalid/audit-event.schema.json",
+  "title": "Lotus Bearer audit event",
+  "description": "One append-only audit record. `hash` is SHA-256 over the canonical JSON encoding of the record with `hash` removed; `prev_hash` links to the previous record (32 zero bytes for the first record in a chain).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v", "seq", "ts", "actor_type", "actor_id", "action",
+    "decision", "request_id", "prev_hash", "hash"
+  ],
+  "properties": {
+    "v": {
+      "type": "integer",
+      "const": 1,
+      "description": "Record format version. Unknown versions must be rejected by readers."
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic sequence number within the vault. Gaps are a verification failure."
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC timestamp, RFC 3339, second precision."
+    },
+    "actor_type": {
+      "type": "string",
+      "enum": ["human", "agent", "system"]
+    },
+    "actor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Agent name, `human:<name>`, or a system subsystem name."
+    },
+    "action": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+      "description": "Dotted action from the catalogue, for example `grant.redeem` or `item.reveal`."
+    },
+    "target": {
+      "type": ["string", "null"],
+      "pattern": "^[a-z]+:[A-Za-z0-9._:-]{1,128}$",
+      "description": "Opaque reference such as `item:9f2c…`, `grant:7d1a…`, `agent:example`. Never a secret value."
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["allow", "deny", "error"]
+    },
+    "reason": {
+      "type": ["string", "null"],
+      "maxLength": 128,
+      "description": "Policy id, rule name or coarse error code. No free text that could contain a secret."
+    },
+    "grant_id": {
+      "type": ["string", "null"],
+      "pattern": "^grant:[A-Za-z0-9._:-]{1,64}$"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^req:[A-Za-z0-9._:-]{1,64}$",
+      "description": "Correlates the intent event with the outcome event of the same request."
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "surface": {
+          "type": "string",
+          "enum": ["gui", "api", "mcp", "cli", "system", "proxy"]
+        },
+        "addr": {
+          "type": ["string", "null"],
+          "maxLength": 64,
+          "description": "Peer address or socket name. No hostnames that could encode data."
+        }
+      }
+    },
+    "detail": {
+      "type": "object",
+      "description": "Per-action allowlisted fields (mode, ttl_s, use_count, policy id, outcome code). Values are strings, numbers or booleans; secret material is forbidden by construction, not by filtering.",
+      "additionalProperties": {
+        "type": ["string", "integer", "boolean", "null"]
+      },
+      "maxProperties": 12
+    },
+    "prev_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "decision": { "const": "deny" } } },
+      "then": { "required": ["reason"] }
+    }
+  ]
+}

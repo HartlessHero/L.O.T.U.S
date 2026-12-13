@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lotus Bearer</title>
+  <link rel="icon" href="/assets/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-block">
+      <img class="emblem" src="/assets/emblem.png" alt="">
+      <div class="brand">
+        <h1>Lotus Bearer</h1>
+        <p class="tagline">Let Only The User See</p>
+      </div>
+    </div>
+    <span id="status-pill" class="pill">starting</span>
+  </header>
+
+  <main id="app">
+    <section id="setup-view" class="card narrow" hidden>
+      <h2>Create the vault</h2>
+      <p class="muted">Choose a passphrase. It is never stored. You will receive a 24-word recovery phrase once; write it down and keep it offline.</p>
+      <form id="setup-form">
+        <label for="setup-passphrase">Passphrase</label>
+        <input id="setup-passphrase" type="password" autocomplete="new-password" minlength="12" required>
+        <label for="setup-confirm">Confirm passphrase</label>
+        <input id="setup-confirm" type="password" autocomplete="new-password" minlength="12" required>
+        <button type="submit">Create vault</button>
+      </form>
+      <div id="recovery-panel" hidden>
+        <h3>Your recovery phrase</h3>
+        <p class="muted">Write these 24 words down, in order, and store them offline. They are shown once and cannot be recovered from the vault.</p>
+        <pre id="recovery-words" class="secret"></pre>
+        <button id="recovery-done" type="button">I saved the phrase</button>
+      </div>
+    </section>
+
+    <section id="unlock-view" class="card narrow" hidden>
+      <h2>Unlock</h2>
+      <p id="unlock-hint" class="muted">The vault is locked. Nothing is served until it is unlocked.</p>
+      <form id="unlock-form">
+        <label for="unlock-passphrase">Passphrase</label>
+        <input id="unlock-passphrase" type="password" autocomplete="current-password" required>
+        <button type="submit">Unlock</button>
+      </form>
+      <details id="recover-details">
+        <summary>Use the recovery phrase</summary>
+        <form id="recover-form">
+          <label for="recover-phrase">24-word recovery phrase</label>
+          <textarea id="recover-phrase" rows="3" autocomplete="off" required></textarea>
+          <label for="recover-passphrase">New passphrase</label>
+          <input id="recover-passphrase" type="password" autocomplete="new-password" minlength="12" required>
+          <label for="recover-confirm">Confirm new passphrase</label>
+          <input id="recover-confirm" type="password" autocomplete="new-password" minlength="12" required>
+          <button type="submit">Recover and unlock</button>
+        </form>
+      </details>
+    </section>
+
+    <section id="vault-view" class="app-shell" hidden>
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span class="sidebar-heading">Menu</span>
+          <button id="sidebar-toggle" type="button" class="sidebar-toggle" aria-label="Expand menu" aria-expanded="false" title="Expand menu">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+          </button>
+        </div>
+        <nav class="sidebar-nav" role="tablist" aria-label="Vault sections">
+          <button type="button" class="tab" role="tab" data-tab="environment" aria-selected="true" title="Environment">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"></path><path d="M5 9.5V21h14V9.5"></path><path d="M9 21v-6h6v6"></path></svg>
+            <span class="nav-label">Environment</span>
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="credentials" aria-selected="false" title="Credentials">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="4"></circle><path d="M12 12h9"></path><path d="M18 12v3"></path><path d="M21 12v2"></path></svg>
+            <span class="nav-label">Credentials</span>
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="agents" aria-selected="false" title="Agents">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7" width="14" height="12" rx="3"></rect><path d="M9 11h.01M15 11h.01"></path><path d="M9 15h6"></path><path d="M12 3v4"></path></svg>
+            <span class="nav-label">Agents</span>
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="schedules" aria-selected="false" title="Schedules">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M8 3v4M16 3v4M3 10h18"></path></svg>
+            <span class="nav-label">Schedules</span>
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="requests" aria-selected="false" title="Requests">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h11M4 12h16M4 17h9"></path><path d="m15 4 3 3-3 3"></path></svg>
+            <span class="nav-label">Requests</span>
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="activity" aria-selected="false" title="Activity">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"></path></svg>
+            <span class="nav-label">Activity</span>
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="backups" aria-selected="false" title="Backups">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="5" rx="1"></rect><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"></path><path d="M10 13h4"></path></svg>
+            <span class="nav-label">Backups</span>
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="settings" aria-selected="false" title="Settings">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19 12a7 7 0 0 0-.1-1l2-1.6-2-3.4-2.4 1a7 7 0 0 0-1.7-1L14.5 3h-5l-.3 2.6a7 7 0 0 0-1.7 1L5.1 5.6 3.1 9 5.1 10.6a7 7 0 0 0 0 2L3.1 15l2 3.4 2.4-1a7 7 0 0 0 1.7 1l.3 2.6h5l.3-2.6a7 7 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6a7 7 0 0 0 .1-1Z"></path></svg>
+            <span class="nav-label">Settings</span>
+          </button>
+        </nav>
+        <div class="sidebar-footer">
+          <button id="backup-button" type="button" class="quiet" title="Back up">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path></svg>
+            <span class="nav-label">Back up</span>
+          </button>
+          <button id="lock-button" type="button" class="quiet" title="Lock">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3"></path></svg>
+            <span class="nav-label">Lock</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="workspace-head">
+          <div>
+            <h2 id="tab-title">Environment</h2>
+            <p id="tab-subtitle" class="muted">Manage access groups and see exactly what each agent can reach.</p>
+          </div>
+          <div class="workspace-actions">
+            <button id="quick-add-credential" type="button" class="quiet">Add credential</button>
+            <button id="quick-add-agent" type="button" class="quiet">Add agent</button>
+          </div>
+        </header>
+
+        <section id="tab-environment" class="tab-panel" role="tabpanel" aria-label="Environment">
+          <div class="env-workbench">
+            <div class="env-board">
+              <section class="card env-board-section env-groups-section">
+                <div class="section-head">
+                  <div>
+                    <h3>Groups</h3>
+                    <p class="muted">A group bundles credentials and the agents that may use them.</p>
+                  </div>
+                  <button id="group-new" type="button">+ New group</button>
+                </div>
+                <div class="group-tools">
+                  <span id="group-count" class="count"></span>
+                  <span class="muted">Click for its tree. Drop credentials or agents here.</span>
+                </div>
+                <ul id="group-list" class="group-grid env-group-list"></ul>
+                <p id="group-empty" class="empty-state" hidden>No access groups yet. Create one to bundle credentials for agents.</p>
+              </section>
+
+              <section class="card env-board-section">
+                <div class="section-head">
+                  <div><h3>Agents</h3><p class="muted">Machine identities.</p></div>
+                  <span id="env-agent-total" class="count"></span>
+                </div>
+                <div id="env-agents" class="env-list"></div>
+                <p id="env-agent-empty" class="empty-state" hidden>No agents yet.</p>
+              </section>
+
+              <section class="card env-board-section">
+                <div class="section-head">
+                  <div><h3>Credentials</h3><p class="muted">Secrets and the hosts they open.</p></div>
+                  <span id="env-item-total" class="count"></span>
+                </div>
+                <div id="env-credentials" class="env-list"></div>
+                <p id="env-item-empty" class="empty-state" hidden>No credentials yet.</p>
+              </section>
+
+              <section class="card env-board-section">
+                <div class="section-head">
+                  <div><h3>Hosts</h3><p class="muted">Destinations derived from credential URLs.</p></div>
+                  <span id="env-host-total" class="count"></span>
+                </div>
+                <div id="env-hosts" class="env-list"></div>
+                <p id="env-host-empty" class="empty-state" hidden>No hosts yet.</p>
+              </section>
+            </div>
+
+            <section class="card env-tree-pane">
+              <div class="section-head">
+                <div>
+                  <h3 id="env-tree-title">Access tree</h3>
+                  <p id="env-tree-summary" class="muted">Select a group, agent, credential, or host.</p>
+                </div>
+                <div id="env-tree-actions" class="workspace-actions" hidden>
+                  <button id="env-tree-edit" type="button" class="quiet">Edit group</button>
+                  <button id="env-tree-delete" type="button" class="danger">Delete group</button>
+                </div>
+              </div>
+              <div id="env-tree" class="env-tree"></div>
+              <p id="env-tree-empty" class="empty-state">Select a group, agent, credential, or host to see its tree.</p>
+            </section>
+          </div>
+        </section>
+
+        <section id="tab-credentials" class="tab-panel" role="tabpanel" aria-label="Credentials" hidden>
+          <div class="split">
+            <section class="card">
+              <div class="section-head">
+                <h3>All credentials</h3>
+                <span id="item-count" class="count"></span>
+              </div>
+              <input id="item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter credentials">
+              <ul id="item-list" class="item-list"></ul>
+              <p id="empty-state" class="empty-state" hidden>No credentials yet. Add your first one below.</p>
+            </section>
+
+            <section class="card detail-card">
+              <div id="detail-empty" class="muted">Select a credential to view its details.</div>
+              <article id="detail" hidden>
+                <div class="detail-head">
+                  <div>
+                    <h2 id="detail-name"></h2>
+                    <p id="detail-meta" class="muted"></p>
+                  </div>
+                  <div class="button-row">
+                    <button id="edit-credential" type="button" class="quiet">Edit</button>
+                    <button id="reveal-button" type="button">Reveal secret</button>
+                  </div>
+                </div>
+                <dl id="detail-fields" class="detail-fields"></dl>
+                <pre id="detail-secret" class="secret" hidden></pre>
+                <button id="delete-button" type="button" class="danger">Delete credential</button>
+              </article>
+            </section>
+          </div>
+
+          <section class="card form-card">
+            <div class="section-head">
+              <h3 id="credential-form-title">Add a credential</h3>
+              <div class="button-row">
+                <span class="field-hint">The secret is encrypted before it is stored.</span>
+                <button id="cancel-edit-credential" type="button" class="quiet" hidden>Cancel edit</button>
+              </div>
+            </div>
+            <form id="create-form" class="form-grid">
+              <div>
+                <label for="item-type">Type</label>
+                <select id="item-type">
+                  <option value="password">Login</option>
+                  <option value="token">API token</option>
+                  <option value="ssh">SSH key</option>
+                  <option value="recovery">Recovery code</option>
+                  <option value="note">Secure note</option>
+                </select>
+              </div>
+              <div>
+                <label for="item-name">Name</label>
+                <input id="item-name" type="text" maxlength="128" required>
+              </div>
+              <div>
+                <label for="item-username">Account or username <span class="optional">optional</span></label>
+                <input id="item-username" type="text" maxlength="128">
+              </div>
+              <div>
+                <label for="item-url">Host or URL <span class="optional">optional</span></label>
+                <input id="item-url" type="text" maxlength="512" placeholder="https://api.example.com">
+              </div>
+              <div class="span-2">
+                <label for="item-notes">Notes <span class="optional">optional</span></label>
+                <textarea id="item-notes" rows="2" maxlength="1024"></textarea>
+              </div>
+              <div class="span-2">
+                <label id="item-secret-label" for="item-secret">Secret</label>
+                <textarea id="item-secret" rows="3" required></textarea>
+              </div>
+              <div id="ssh-key-panel" class="span-2" hidden>
+                <div class="button-row">
+                  <button id="generate-ssh-key" type="button">Generate SSH key</button>
+                  <span class="field-hint">Ed25519. The private key is encrypted in the vault; the public key goes in GitHub or another authorized_keys file.</span>
+                </div>
+                <label for="item-public-key">Public key</label>
+                <textarea id="item-public-key" rows="3" readonly placeholder="Generate a key to fill this field"></textarea>
+                <button id="copy-public-key" type="button" class="quiet">Copy public key</button>
+              </div>
+              <div class="span-2 form-actions">
+                <button id="credential-submit" type="submit">Add credential</button>
+              </div>
+            </form>
+          </section>
+        </section>
+
+        <section id="tab-agents" class="tab-panel" role="tabpanel" aria-label="Agents" hidden>
+          <div class="section-head">
+            <div>
+              <h3>Agents</h3>
+              <p class="muted">Machine identities. Click an agent to see every path to credentials and hosts.</p>
+            </div>
+            <span id="agent-count" class="count"></span>
+          </div>
+          <ul id="agent-list" class="agent-grid"></ul>
+          <p id="agent-empty" class="empty-state" hidden>No agents yet. Add one below.</p>
+
+          <section id="pending-enrollments-card" class="card" hidden>
+            <div class="section-head">
+              <div>
+                <h3>Pending agents</h3>
+                <p class="muted">Compare the short code with the agent before approving.</p>
+              </div>
+              <span id="enrollment-count" class="count"></span>
+            </div>
+            <ul id="enrollment-list" class="item-list"></ul>
+          </section>
+
+          <section class="card form-card">
+            <div class="section-head"><h3>Add an agent</h3><span class="safe-label">public key is safe to share</span></div>
+            <form id="agent-form" class="form-grid">
+              <div class="span-2">
+                <label for="agent-name">Agent name</label>
+                <input id="agent-name" type="text" maxlength="128" required>
+              </div>
+              <div class="span-2 dropzone" id="agent-key-drop" tabindex="0">
+                <strong>Recommended: use a key generated on the agent</strong>
+                <span>Run <code>lotus agent-keygen</code> on the agent host, then drag the <code>.hex</code> or <code>.pub</code> file here.</span>
+                <input id="agent-key-file" type="file" accept=".hex,.pub,.txt" hidden>
+                <button id="agent-key-browse" type="button" class="quiet">Choose public key file</button>
+              </div>
+              <div class="span-2">
+                <label for="agent-public-key">Agent public key <span class="safe-label">safe to share</span></label>
+                <textarea id="agent-public-key" rows="3" maxlength="8192"
+                          placeholder="Paste the 3,904-character hex public key — never a 64-character private seed"></textarea>
+                <p class="field-hint">Public key only. A 64-character value is a private seed, not a public key, and is rejected here.</p>
+              </div>
+              <div class="span-2">
+                <label class="inline"><input id="agent-vault-generate" type="checkbox"> Let Lotus generate the keypair instead <span class="optional">advanced</span></label>
+                <p class="field-hint">Only use this if the agent cannot generate its own key. The result shows a private seed and a one-time claim token; both are secret. Give the token to the agent and keep the seed out of chat.</p>
+              </div>
+              <div class="span-2 form-actions">
+                <button type="submit">Add agent</button>
+              </div>
+            </form>
+          </section>
+
+          <section id="enrollment-result" class="enrollment" hidden>
+            <h3 id="enrollment-title">Agent added</h3>
+            <p id="enrollment-note" class="muted"></p>
+            <dl class="enrollment-fields">
+              <dt>Agent ID</dt>
+              <dd><code id="enrollment-id"></code>
+                <button id="copy-agent-id" type="button" class="quiet">Copy</button></dd>
+              <dt id="seed-label">Private seed — secret; give only to your agent</dt>
+              <dd id="seed-row">
+                <pre id="agent-seed" class="secret"></pre>
+                <button id="copy-agent-seed" type="button" class="quiet">Copy private seed (secret)</button>
+              </dd>
+              <dt id="claim-token-label">One-time claim token — give to your agent</dt>
+              <dd id="claim-token-row">
+                <code id="claim-token"></code>
+                <button id="copy-claim-token" type="button" class="quiet">Copy claim token (secret)</button>
+              </dd>
+            </dl>
+            <p id="seed-warning" class="warning">
+              <strong>What to share:</strong> the public key is safe to share. The private seed and
+              one-time claim token are secret. Give the token or seed to your agent through a secure
+              channel; never paste either into chat, tickets, or shell history.
+            </p>
+            <button id="enrollment-done" type="button">I stored the private seed</button>
+          </section>
+        </section>
+
+        <section id="tab-schedules" class="tab-panel" role="tabpanel" aria-label="Schedules" hidden>
+          <p class="muted">An access schedule controls when an agent may act. Outside its window the vault refuses every request; an expiry stops access without deleting the agent, and an auto-delete date removes it.</p>
+          <form id="season-form" class="card form-grid">
+            <div>
+              <label for="season-agent">Agent</label>
+              <select id="season-agent" required></select>
+            </div>
+            <div>
+              <label for="season-mode">Access</label>
+              <select id="season-mode">
+                <option value="always">Always open</option>
+                <option value="window">Certain days and times</option>
+              </select>
+            </div>
+            <fieldset id="season-window" class="span-2">
+              <legend>Window</legend>
+              <div id="season-days" class="checklist">
+                <label><input type="checkbox" value="1"> Mon</label>
+                <label><input type="checkbox" value="2"> Tue</label>
+                <label><input type="checkbox" value="3"> Wed</label>
+                <label><input type="checkbox" value="4"> Thu</label>
+                <label><input type="checkbox" value="5"> Fri</label>
+                <label><input type="checkbox" value="6"> Sat</label>
+                <label><input type="checkbox" value="7"> Sun</label>
+              </div>
+              <div class="season-times">
+                <label for="season-start">From</label>
+                <input id="season-start" type="time" value="09:00">
+                <label for="season-end">Until</label>
+                <input id="season-end" type="time" value="17:00">
+              </div>
+              <label for="season-timezone">Timezone</label>
+              <select id="season-timezone">
+                <option value="America/New_York">Eastern</option>
+                <option value="America/Chicago">Central</option>
+                <option value="America/Denver">Mountain</option>
+                <option value="America/Los_Angeles">Pacific</option>
+                <option value="UTC">UTC</option>
+              </select>
+            </fieldset>
+            <div>
+              <label for="season-expires">Access expires <span class="optional">optional</span></label>
+              <input id="season-expires" type="datetime-local">
+            </div>
+            <div>
+              <label for="season-autodelete">Auto-delete agent <span class="optional">optional</span></label>
+              <input id="season-autodelete" type="datetime-local">
+            </div>
+            <p class="field-hint span-2">The window uses the selected timezone, including daylight saving. Expiry stops access; auto-delete removes the agent, its groups, and its grants.</p>
+            <div class="span-2 button-row">
+              <button id="season-save" type="submit">Save schedule</button>
+              <button id="season-clear" type="button" class="quiet" disabled>Clear schedule</button>
+            </div>
+          </form>
+          <ul id="season-list" class="item-list"></ul>
+          <p id="season-empty" class="empty-state" hidden>No schedules yet. Every agent is always open until you set one.</p>
+        </section>
+
+        <section id="tab-requests" class="tab-panel" role="tabpanel" aria-label="Requests" hidden>
+          <div class="section-head">
+            <div>
+              <h3>Requests and proxy routes</h3>
+              <p class="muted">Proxy routes let an agent borrow a credential for a narrow outbound call without seeing the secret.</p>
+            </div>
+            <span id="grant-count" class="count"></span>
+          </div>
+          <div class="split">
+            <section class="card">
+              <h3>Proxy routes</h3>
+              <form id="policy-form" class="form-grid">
+                <div>
+                  <label for="policy-agent">Agent</label>
+                  <select id="policy-agent" required></select>
+                </div>
+                <div>
+                  <label for="policy-item">Credential</label>
+                  <select id="policy-item" required></select>
+                </div>
+                <div class="span-2">
+                  <label for="policy-hosts">Allowed hosts <span class="optional">host:port, comma separated</span></label>
+                  <input id="policy-hosts" type="text" placeholder="api.example.com:443">
+                </div>
+                <div class="span-2">
+                  <label for="policy-paths">Allowed paths <span class="optional">comma separated</span></label>
+                  <input id="policy-paths" type="text" placeholder="/v1/">
+                </div>
+                <div class="span-2">
+                  <label for="policy-header">Injected header <span class="optional">optional</span></label>
+                  <input id="policy-header" type="text" placeholder="Authorization">
+                </div>
+                <p class="field-hint span-2">Proxy routes define a route only. Access is granted by group membership.</p>
+                <div class="span-2 form-actions"><button type="submit">Save proxy route</button></div>
+              </form>
+              <ul id="policy-list" class="item-list"></ul>
+              <p id="policy-empty" class="empty-state" hidden>No proxy routes yet.</p>
+            </section>
+            <section class="card">
+              <h3>One-time grants</h3>
+              <ul id="grant-list" class="item-list"></ul>
+              <p id="grant-empty" class="empty-state" hidden>No grants.</p>
+            </section>
+          </div>
+        </section>
+
+        <section id="tab-activity" class="tab-panel" role="tabpanel" aria-label="Activity" hidden>
+          <div class="section-head">
+            <h3>Activity</h3>
+            <div class="event-controls">
+              <label for="event-limit">Per page</label>
+              <select id="event-limit">
+                <option value="25">25</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+              </select>
+              <button id="events-newest" type="button" class="quiet">Newest</button>
+              <button id="refresh-events" type="button" class="quiet">Refresh</button>
+            </div>
+          </div>
+          <ul id="event-list" class="event-list"></ul>
+          <p id="event-empty" class="empty-state" hidden>No activity yet.</p>
+          <div class="event-pager">
+            <span id="event-status" class="muted"></span>
+            <button id="events-older" type="button" class="quiet" hidden>Older events</button>
+          </div>
+        </section>
+
+        <section id="tab-backups" class="tab-panel" role="tabpanel" aria-label="Backups" hidden>
+          <p class="muted">Back up the encrypted vault and audit chain on a schedule. Choose a local folder, an NFS export, or an SMB share. Remote credentials are sealed under the vault key.</p>
+          <form id="backup-form" class="card form-grid">
+            <div>
+              <label for="backup-kind">Destination</label>
+              <select id="backup-kind">
+                <option value="local">This server</option>
+                <option value="nfs">NFS share</option>
+                <option value="smb">SMB share</option>
+              </select>
+            </div>
+            <div id="backup-nfs-fields" class="span-2" hidden>
+              <label for="backup-nfs-server">NFS server</label>
+              <input id="backup-nfs-server" type="text" placeholder="nas.example.com">
+              <label for="backup-nfs-export">Export path</label>
+              <input id="backup-nfs-export" type="text" placeholder="/volume1/backups">
+              <label for="backup-nfs-folder">Folder</label>
+              <input id="backup-nfs-folder" type="text" value="lotus-bearer">
+            </div>
+            <div id="backup-smb-fields" class="span-2" hidden>
+              <label for="backup-smb-server">SMB server</label>
+              <input id="backup-smb-server" type="text" placeholder="nas.example.com">
+              <label for="backup-smb-share">Share</label>
+              <input id="backup-smb-share" type="text" placeholder="backups">
+              <label for="backup-smb-folder">Folder</label>
+              <input id="backup-smb-folder" type="text" value="lotus-bearer">
+              <label for="backup-smb-username">Username <span class="optional">optional</span></label>
+              <input id="backup-smb-username" type="text" autocomplete="off">
+              <label for="backup-smb-password">Password <span class="optional">leave blank to keep saved</span></label>
+              <input id="backup-smb-password" type="password" autocomplete="new-password">
+              <label for="backup-smb-domain">Domain <span class="optional">optional</span></label>
+              <input id="backup-smb-domain" type="text">
+            </div>
+            <div>
+              <label for="backup-frequency">Schedule</label>
+              <select id="backup-frequency">
+                <option value="off">Off</option>
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+              </select>
+            </div>
+            <div id="backup-schedule-fields" hidden>
+              <label for="backup-time">Time</label>
+              <input id="backup-time" type="time" value="02:00">
+              <div id="backup-weekly-fields" hidden>
+                <label for="backup-weekday">Day</label>
+                <select id="backup-weekday">
+                  <option value="1">Monday</option>
+                  <option value="2">Tuesday</option>
+                  <option value="3">Wednesday</option>
+                  <option value="4">Thursday</option>
+                  <option value="5">Friday</option>
+                  <option value="6">Saturday</option>
+                  <option value="7">Sunday</option>
+                </select>
+              </div>
+              <label for="backup-timezone">Timezone</label>
+              <select id="backup-timezone">
+                <option value="America/New_York">Eastern</option>
+                <option value="America/Chicago">Central</option>
+                <option value="America/Denver">Mountain</option>
+                <option value="America/Los_Angeles">Pacific</option>
+                <option value="UTC">UTC</option>
+              </select>
+            </div>
+            <div class="span-2 button-row">
+              <button id="backup-save" type="submit">Save backup settings</button>
+              <button id="backup-run" type="button" class="quiet">Back up now</button>
+            </div>
+          </form>
+          <div class="section-head"><h3>Status</h3><span id="backup-next" class="count"></span></div>
+          <p id="backup-status" class="muted">No backups yet.</p>
+          <div class="section-head"><h3>Local backups</h3><span id="backup-count" class="count"></span></div>
+          <ul id="backup-list" class="item-list"></ul>
+          <p id="backup-empty" class="empty-state" hidden>No local backups yet.</p>
+        </section>
+
+        <section id="tab-settings" class="tab-panel" role="tabpanel" aria-label="Settings" hidden>
+          <section class="card">
+            <div class="section-head">
+              <h3>Remote access (TLS)</h3>
+              <span id="tls-pill" class="status-pill">off</span>
+            </div>
+            <p id="tls-summary" class="muted">Remote agents are off. Turn them on to let agents connect over TLS without an SSH tunnel.</p>
+            <dl class="tls-details" id="tls-details" hidden>
+              <dt>Endpoint</dt>
+              <dd><code id="tls-endpoint"></code></dd>
+              <dt>CA certificate</dt>
+              <dd><a id="tls-ca-link" href="/api/tls/ca.pem" download="lotus-ca.pem">Download lotus-ca.pem</a></dd>
+            </dl>
+            <div class="button-row">
+              <button id="tls-enable" type="button">Turn on remote access</button>
+              <button id="tls-disable" type="button" class="quiet" hidden>Turn off</button>
+            </div>
+            <p class="field-hint">Turning this on generates a private CA and a server certificate automatically. Give the CA to each agent; it pins that CA and connects to the endpoint. The GUI stays on loopback.</p>
+          </section>
+        </section>
+      </div>
+    </section>
+
+    <p id="message" class="message" role="status"></p>
+  </main>
+
+  <footer class="footer">
+    <span>Local only · 127.0.0.1</span>
+    <span id="version-label"></span>
+  </footer>
+
+  <div id="sheet-scrim" class="sheet-scrim" hidden></div>
+
+  <aside id="group-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="group-form-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="group-form-title">Access group</h2>
+        <p id="group-tree-summary" class="muted"></p>
+      </div>
+      <button id="group-sheet-close" type="button" class="quiet sheet-close" aria-label="Close group settings">Close</button>
+    </div>
+    <div id="group-tree-panel" class="tree-panel" hidden>
+      <h3>Access tree</h3>
+      <div id="group-tree"></div>
+    </div>
+    <form id="group-form" class="create-form sheet-form">
+      <label for="group-name">Group name</label>
+      <input id="group-name" type="text" maxlength="128" placeholder="Engineering, on-call, finance" required>
+
+      <div class="transfer-grid">
+        <section class="transfer-column">
+          <div class="transfer-head"><span>Available credentials</span><span id="group-item-count" class="count"></span></div>
+          <input id="group-item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter available credentials">
+          <ul id="group-items-available" class="transfer-list" data-drop="items-remove"></ul>
+          <p class="field-hint">Click or drag a credential into this group.</p>
+        </section>
+        <section class="transfer-column">
+          <div class="transfer-head"><span>In this group</span><span id="group-item-selected-count" class="count"></span></div>
+          <div class="filter-spacer" aria-hidden="true"></div>
+          <ul id="group-items-selected" class="transfer-list selected-list" data-drop="items-add"></ul>
+          <p class="field-hint">Click a credential here to remove it.</p>
+        </section>
+      </div>
+
+      <div class="transfer-grid">
+        <section class="transfer-column">
+          <div class="transfer-head"><span>Available agents</span><span id="group-agent-count" class="count"></span></div>
+          <input id="group-agent-search" class="filter" type="search" placeholder="Filter agents" aria-label="Filter available agents">
+          <ul id="group-agents-available" class="transfer-list" data-drop="agents-remove"></ul>
+          <p class="field-hint">Click or drag an active agent into this group.</p>
+        </section>
+        <section class="transfer-column">
+          <div class="transfer-head"><span>Agents in this group</span><span id="group-agent-selected-count" class="count"></span></div>
+          <div class="filter-spacer" aria-hidden="true"></div>
+          <ul id="group-agents-selected" class="transfer-list selected-list" data-drop="agents-add"></ul>
+          <p class="field-hint">Click an agent here to remove it.</p>
+        </section>
+      </div>
+
+      <label class="inline"><input id="group-unlock" type="checkbox"> Allow members to unlock the vault</label>
+      <p class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
+      <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group; removing a member does not revoke access already granted.</p>
+    </form>
+    <div class="sheet-actions">
+      <button id="group-submit" type="submit" form="group-form">Save and apply access</button>
+    </div>
+  </aside>
+
+  <aside id="agent-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="agent-sheet-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="agent-sheet-title">Agent</h2>
+        <p id="agent-sheet-meta" class="muted"></p>
+      </div>
+      <button id="agent-sheet-close" type="button" class="quiet sheet-close" aria-label="Close agent details">Close</button>
+    </div>
+    <div id="agent-tree" class="tree-panel"></div>
+    <div class="agent-access-editor">
+      <div class="section-head">
+        <div>
+          <h3>Direct credentials</h3>
+          <p class="muted">Access assigned to this agent outside a group.</p>
+        </div>
+        <span id="agent-direct-count" class="count"></span>
+      </div>
+      <ul id="agent-direct-list" class="item-list"></ul>
+      <p id="agent-direct-empty" class="empty-state" hidden>No direct credentials.</p>
+      <div class="agent-direct-add">
+        <label for="agent-direct-select">Grant direct access</label>
+        <div class="button-row">
+          <select id="agent-direct-select"></select>
+          <button id="agent-direct-add" type="button">Grant</button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
