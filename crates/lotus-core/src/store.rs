@@ -13,7 +13,7 @@ use crate::agent::{Agent, AgentStatus, Grant, GrantMode, GrantStatus, Policy};
 use crate::audit::AuditKey;
 use crate::envelope::Envelope;
 use crate::error::Error;
-use crate::item::{open_item, seal_item};
+use crate::item::{SshPolicy, open_item, seal_item};
 use crate::kdf::KdfParams;
 use crate::kem;
 use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
@@ -453,6 +453,8 @@ pub struct ItemPayload {
     pub secret: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_policy: Option<SshPolicy>,
     #[serde(default)]
     pub canary: bool,
 }
@@ -1865,6 +1867,27 @@ impl Store {
         })
     }
 
+    /// True when the credential reaches the agent through an access group.
+    /// A policy row created by `apply_group` looks identical to a direct
+    /// grant, so deleting the row would silently remove group access.
+    pub fn item_inherited_by_agent_group(
+        &self,
+        agent_id: &str,
+        item_id: &ItemId,
+    ) -> Result<bool, StoreError> {
+        let found: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM group_agents ga
+                 JOIN group_items gi ON gi.group_id = ga.group_id
+                 WHERE ga.agent_id = ?1 AND gi.item_id = ?2
+             )",
+            params![agent_id, &item_id.0[..]],
+            |row| row.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
     /// Remove a direct grant policy. Group-applied policies look identical in
     /// this table, so callers must only offer credentials that are not already
     /// inherited through a group.
@@ -2275,6 +2298,7 @@ mod tests {
             notes: Some("a note".into()),
             secret: b"correct horse battery staple".to_vec(),
             public_key: None,
+            ssh_policy: None,
             canary: false,
         }
     }
@@ -2285,6 +2309,63 @@ mod tests {
             .initialize(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
             .expect("initialize");
         (store, vault)
+    }
+
+    #[test]
+    fn group_inheritance_is_distinct_from_a_direct_policy() {
+        let (store, vault) = initialized();
+        let group_item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("group item");
+        let direct_item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("direct item");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("direct-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Readers",
+                false,
+                &[group_item],
+                std::slice::from_ref(&agent.id),
+            )
+            .expect("group");
+        assert!(
+            store
+                .item_inherited_by_agent_group(&agent.id, &group_item)
+                .expect("query")
+        );
+        assert!(
+            !store
+                .item_inherited_by_agent_group(&agent.id, &direct_item)
+                .expect("query")
+        );
+        assert_eq!(group.agent_ids, vec![agent.id.clone()]);
+        assert_eq!(group.item_ids, vec![group_item.to_hex()]);
+        store
+            .set_policy(
+                &vault,
+                &agent.id,
+                &direct_item,
+                GrantMode::Grant,
+                false,
+                None,
+            )
+            .expect("direct policy");
+        assert_eq!(
+            store
+                .delete_policy(&agent.id, &direct_item)
+                .expect("delete direct"),
+            1
+        );
+        assert!(
+            store
+                .policy_for(&vault, &agent.id, &direct_item)
+                .expect("policy")
+                .is_none()
+        );
     }
 
     #[test]

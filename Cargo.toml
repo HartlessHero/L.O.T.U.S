@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/lotus-core",
     "crates/lotusd",
+    "crates/lotus-exec",
     "crates/lotus",
     "crates/lotus-verify",
     "crates/lotus-release",

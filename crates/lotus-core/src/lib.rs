@@ -23,9 +23,9 @@ pub mod store;
 pub mod vault;
 
 pub use agent::{
-    Agent, AgentKey, AgentRequest, AgentStatus, Grant, GrantMode, GrantStatus, Policy, ProxyPolicy,
-    ProxyRequest, RedeemRequest, SignedAgentRequest, SignedProxyRequest, SignedRedeemRequest,
-    verify as verify_agent_signature,
+    Agent, AgentKey, AgentRequest, AgentStatus, ExecRequest, Grant, GrantMode, GrantStatus, Policy,
+    ProxyPolicy, ProxyRequest, RedeemRequest, SignedAgentRequest, SignedExecRequest,
+    SignedProxyRequest, SignedRedeemRequest, verify as verify_agent_signature,
 };
 pub use audit::{
     ActorType, AuditEvent, AuditKey, AuditLog, Decision, DetailValue, EventInput, Source, Surface,
@@ -37,6 +37,7 @@ pub use backup::{
 };
 pub use envelope::Envelope;
 pub use error::Error;
+pub use item::SshPolicy;
 pub use kdf::KdfParams;
 pub use recovery::{RecoveryEnvelope, RecoveryKey};
 pub use secret::{ItemKey, RootKey, VaultKey};

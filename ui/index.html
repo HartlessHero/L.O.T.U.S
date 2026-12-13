@@ -127,7 +127,76 @@
         </header>
 
         <section id="tab-environment" class="tab-panel" role="tabpanel" aria-label="Environment">
-          <div class="env-workbench">
+          <div class="env-focus">
+            <section class="card env-focus-canvas">
+              <div class="env-focus-head">
+                <div>
+                  <h3>Inheritance tree</h3>
+                  <p class="muted">Select a branch to inspect it. Reorder rows with the arrows or by dragging — ordering never changes access.</p>
+                </div>
+                <div class="env-focus-head-actions">
+                  <div class="env-focus-stats" aria-label="Environment totals">
+                    <span><b id="env-focus-agent-count">0</b> <span id="env-focus-agent-label">agents</span></span>
+                    <span><b id="env-focus-group-count">0</b> <span id="env-focus-group-label">groups</span></span>
+                    <span><b id="env-focus-credential-count">0</b> <span id="env-focus-credential-label">credentials</span></span>
+                    <span><b id="env-focus-host-count">0</b> <span id="env-focus-host-label">hosts</span></span>
+                  </div>
+                  <div class="button-row">
+                    <button id="env-focus-new-group" type="button">+ New group</button>
+                    <button id="env-focus-add-credential" type="button" class="quiet">+ Credential</button>
+                  </div>
+                </div>
+              </div>
+              <div id="env-focus-tree" class="env-focus-tree"></div>
+              <p id="env-focus-empty" class="empty-state" hidden>No groups, agents, credentials, or hosts yet. Create a group or add a credential to begin.</p>
+              <div class="env-focus-foot">
+                <span class="env-focus-legend group"><i></i>Group</span>
+                <span class="env-focus-legend agent"><i></i>Agent</span>
+                <span class="env-focus-legend credential"><i></i>Credential</span>
+                <span class="env-focus-legend host"><i></i>Host</span>
+                <span class="env-focus-hint">Ordering is a view preference; it never changes access.</span>
+              </div>
+            </section>
+
+            <aside class="card env-focus-inspector" id="env-focus-inspector" aria-live="polite">
+              <div class="env-focus-inspector-head">
+                <p class="eyebrow">Selected</p>
+                <div class="env-focus-inspector-title">
+                  <h2 id="env-focus-title">Environment</h2>
+                  <span id="env-focus-kind" class="env-focus-kind">Root</span>
+                </div>
+                <p id="env-focus-meta" class="muted">Select a branch in the tree.</p>
+              </div>
+              <div class="env-focus-inspector-body">
+                <section class="env-focus-section">
+                  <h3>What this is</h3>
+                  <p id="env-focus-note" class="muted"></p>
+                </section>
+                <section class="env-focus-section">
+                  <h3>Access path</h3>
+                  <div id="env-focus-path" class="env-focus-path"></div>
+                </section>
+                <section class="env-focus-section">
+                  <h3>Order in tree</h3>
+                  <div class="env-focus-order">
+                    <button id="env-focus-up" type="button" class="quiet" disabled>↑ Move up</button>
+                    <button id="env-focus-down" type="button" class="quiet" disabled>↓ Move down</button>
+                  </div>
+                  <p class="env-focus-note">Arrange branches the way you think about them. This is saved in this browser only.</p>
+                </section>
+                <section class="env-focus-section" id="env-focus-related-section" hidden>
+                  <h3>Related</h3>
+                  <div id="env-focus-related" class="env-focus-related"></div>
+                </section>
+                <section class="env-focus-section">
+                  <h3>Actions</h3>
+                  <div id="env-focus-actions" class="env-focus-actions"></div>
+                </section>
+              </div>
+            </aside>
+          </div>
+
+          <div class="env-workbench" hidden aria-hidden="true">
             <div class="env-board">
               <section class="card env-board-section env-groups-section">
                 <div class="section-head">
@@ -189,6 +258,7 @@
             </section>
           </div>
         </section>
+
 
         <section id="tab-credentials" class="tab-panel" role="tabpanel" aria-label="Credentials" hidden>
           <div class="split">
@@ -269,6 +339,20 @@
                 <label for="item-public-key">Public key</label>
                 <textarea id="item-public-key" rows="3" readonly placeholder="Generate a key to fill this field"></textarea>
                 <button id="copy-public-key" type="button" class="quiet">Copy public key</button>
+              </div>
+              <div id="ssh-policy-panel" class="span-2" hidden>
+                <div class="section-head">
+                  <div>
+                    <h3>Use-only SSH</h3>
+                    <p class="field-hint">Optional. When set, agents can run only these commands through Lotus and cannot retrieve the password or key.</p>
+                  </div>
+                </div>
+                <label for="item-ssh-hosts">Allowed hosts <span class="optional">comma separated</span></label>
+                <input id="item-ssh-hosts" type="text" maxlength="1024" placeholder="service.example, github.com">
+                <label for="item-ssh-users">Allowed users <span class="optional">comma separated</span></label>
+                <input id="item-ssh-users" type="text" maxlength="1024" placeholder="admin, git">
+                <label for="item-ssh-commands">Allowed commands <span class="optional">one per line</span></label>
+                <textarea id="item-ssh-commands" rows="3" maxlength="4096" placeholder="systemctl status radarr"></textarea>
               </div>
               <div class="span-2 form-actions">
                 <button id="credential-submit" type="submit">Add credential</button>

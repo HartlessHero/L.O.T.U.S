@@ -1,0 +1,44 @@
+[Unit]
+Description=Lotus Bearer use-only SSH executor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lotusexec
+Group=lotus
+ExecStart=/usr/local/bin/lotus-exec --socket /run/lotus/exec.sock --known-hosts /etc/lotus-bearer/known_hosts --allowed-user lotus --data-dir /var/lib/lotus-exec --ssh /usr/bin/ssh
+RuntimeDirectory=lotus
+RuntimeDirectoryMode=0770
+Restart=on-failure
+RestartSec=5
+LimitCORE=0
+LimitNOFILE=1024
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service @network-io
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=/etc/lotus-bearer/known_hosts
+ReadWritePaths=/var/lib/lotus-exec /run/lotus
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

@@ -160,6 +160,29 @@ pub struct SignedAgentRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecRequest {
+    pub agent_id: String,
+    pub item_id: String,
+    pub grant_id: String,
+    pub host: String,
+    pub user: String,
+    pub command: Vec<String>,
+    pub nonce: String,
+    #[serde(default = "default_exec_timeout")]
+    pub timeout_s: u64,
+}
+
+fn default_exec_timeout() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedExecRequest {
+    pub request: ExecRequest,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedeemRequest {
     pub agent_id: String,
     pub grant_id: String,

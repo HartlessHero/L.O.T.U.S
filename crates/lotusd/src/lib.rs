@@ -28,14 +28,16 @@ use sha2::{Digest, Sha256};
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use subtle::ConstantTimeEq;
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixStream};
 use tower::ServiceExt;
 
 use lotus_core::{
     ActorType, AgentKey, AgentStatus, AuditLog, BackupConfig, BackupFrequency, BackupStatus,
     Decision, EventInput, Grant, GrantMode, GrantStatus, ItemId, ItemPayload, ItemType, KdfParams,
-    ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedProxyRequest, SignedRedeemRequest,
-    Store, StoreError, Surface, VaultKey, create_bundle, verify_agent_signature,
+    ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
+    SignedRedeemRequest, Store, StoreError, Surface, VaultKey, create_bundle,
+    verify_agent_signature,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -56,6 +58,7 @@ pub struct Config {
     pub agent_tls_bind: Option<SocketAddr>,
     pub agent_tls_cert: Option<PathBuf>,
     pub agent_tls_key: Option<PathBuf>,
+    pub exec_socket: PathBuf,
     pub bind: SocketAddr,
     pub idle: Duration,
     pub kdf: KdfParams,
@@ -75,6 +78,9 @@ impl Config {
             std::env::var_os("LOTUS_AGENT_TLS_CERT").map(PathBuf::from);
         let mut agent_tls_key: Option<PathBuf> =
             std::env::var_os("LOTUS_AGENT_TLS_KEY").map(PathBuf::from);
+        let mut exec_socket: PathBuf = std::env::var_os("LOTUS_EXEC_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/run/lotus/exec.sock"));
         let mut bind: SocketAddr = "127.0.0.1:8710"
             .parse()
             .map_err(|_| "bad default bind".to_owned())?;
@@ -93,6 +99,7 @@ impl Config {
                 &mut agent_tls_bind,
                 &mut agent_tls_cert,
                 &mut agent_tls_key,
+                &mut exec_socket,
                 &mut bind,
                 &mut idle,
                 &mut kdf,
@@ -119,6 +126,7 @@ impl Config {
                 }
                 "--agent-tls-cert" => agent_tls_cert = Some(PathBuf::from(value(&mut args)?)),
                 "--agent-tls-key" => agent_tls_key = Some(PathBuf::from(value(&mut args)?)),
+                "--exec-socket" => exec_socket = PathBuf::from(value(&mut args)?),
                 "--bind" => {
                     bind = value(&mut args)?
                         .parse()
@@ -153,7 +161,7 @@ impl Config {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: lotusd [--config FILE] [--data-dir DIR] [--agent-socket PATH] [--agent-tls-bind ADDR] [--agent-tls-cert FILE] [--agent-tls-key FILE] [--bind ADDR] [--idle-seconds N]"
+                        "usage: lotusd [--config FILE] [--data-dir DIR] [--agent-socket PATH] [--agent-tls-bind ADDR] [--agent-tls-cert FILE] [--agent-tls-key FILE] [--exec-socket PATH] [--bind ADDR] [--idle-seconds N]"
                             .into(),
                     );
                 }
@@ -166,6 +174,7 @@ impl Config {
             agent_tls_bind,
             agent_tls_cert,
             agent_tls_key,
+            exec_socket,
             data_dir,
             bind,
             idle,
@@ -179,6 +188,7 @@ impl Config {
             agent_tls_bind: None,
             agent_tls_cert: None,
             agent_tls_key: None,
+            exec_socket: data_dir.join("exec.sock"),
             data_dir,
             bind: "127.0.0.1:8710".parse().expect("test bind"),
             idle,
@@ -197,6 +207,7 @@ fn apply_config(
     agent_tls_bind: &mut Option<SocketAddr>,
     agent_tls_cert: &mut Option<PathBuf>,
     agent_tls_key: &mut Option<PathBuf>,
+    exec_socket: &mut PathBuf,
     bind: &mut SocketAddr,
     idle: &mut Duration,
     kdf: &mut KdfParams,
@@ -228,6 +239,7 @@ fn apply_config(
             }
             "agent_tls_cert" => *agent_tls_cert = Some(PathBuf::from(value)),
             "agent_tls_key" => *agent_tls_key = Some(PathBuf::from(value)),
+            "exec_socket" => *exec_socket = PathBuf::from(value),
             "bind" => {
                 *bind = value
                     .parse()
@@ -294,6 +306,7 @@ pub struct AppState {
     inner: Arc<Mutex<Inner>>,
     allowed_hosts: Arc<Vec<String>>,
     allowed_origins: Arc<Vec<String>>,
+    exec_socket: Arc<PathBuf>,
 }
 
 impl AppState {
@@ -324,6 +337,7 @@ impl AppState {
             format!("http://127.0.0.1:{port}"),
             format!("http://localhost:{port}"),
         ];
+        let exec_socket = config.exec_socket.clone();
 
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -346,6 +360,7 @@ impl AppState {
             })),
             allowed_hosts: Arc::new(allowed_hosts),
             allowed_origins: Arc::new(allowed_origins),
+            exec_socket: Arc::new(exec_socket),
         })
     }
 
@@ -1327,15 +1342,21 @@ async fn list_items(
     let items: Vec<Value> = summaries
         .into_iter()
         .map(|item| {
-            let name = inner
+            let (name, host) = inner
                 .store
                 .get_item(vault, &item.id)
-                .map(|stored| stored.payload.name)
+                .map(|stored| {
+                    (
+                        stored.payload.name,
+                        item_host(stored.payload.url.as_deref()),
+                    )
+                })
                 .unwrap_or_default();
             json!({
                 "id": item.id.to_hex(),
                 "name": name,
                 "type": item.item_type.as_str(),
+                "host": host,
                 "version": item.version,
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
@@ -1343,6 +1364,19 @@ async fn list_items(
         })
         .collect();
     Ok(Json(json!({ "items": items })).into_response())
+}
+
+/// Return only the host name for the environment tree. The full URL remains
+/// behind the audited reveal path.
+fn item_host(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(raw)
+        .or_else(|_| reqwest::Url::parse(&format!("https://{raw}")))
+        .ok()?;
+    parsed.host_str().map(str::to_owned)
 }
 
 #[derive(Deserialize)]
@@ -1360,6 +1394,8 @@ struct ItemRequest {
     #[serde(default)]
     public_key: Option<String>,
     #[serde(default)]
+    ssh_policy: Option<lotus_core::SshPolicy>,
+    #[serde(default)]
     canary: Option<bool>,
 }
 
@@ -1368,6 +1404,14 @@ impl ItemRequest {
         if self.name.trim().is_empty() {
             return Err(api_error(StatusCode::BAD_REQUEST, "name is required"));
         }
+        let ssh_policy = match self.ssh_policy.clone() {
+            Some(policy) => Some(
+                policy
+                    .normalized()
+                    .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid SSH use policy"))?,
+            ),
+            None => None,
+        };
         Ok(ItemPayload {
             name: self.name.clone(),
             username: self.username.clone(),
@@ -1375,6 +1419,7 @@ impl ItemRequest {
             notes: self.notes.clone(),
             secret: self.secret.as_bytes().to_vec(),
             public_key: self.public_key.clone(),
+            ssh_policy,
             canary: self.canary.unwrap_or(false),
         })
     }
@@ -1433,6 +1478,12 @@ async fn create_item(
 
     let item_type = request.kind()?;
     let payload = request.payload()?;
+    if payload.ssh_policy.is_some() && !matches!(item_type, ItemType::SshKey | ItemType::Password) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "SSH use policy is only valid for login or SSH key credentials",
+        ));
+    }
     let id = ItemId::random().map_err(|error| internal(&error))?;
     let target = format!("item:{}", id.to_hex());
     audit_optional(
@@ -1562,6 +1613,7 @@ async fn reveal_item(
             "url": stored.payload.url,
             "notes": stored.payload.notes,
             "public_key": stored.payload.public_key,
+            "ssh_policy": stored.payload.ssh_policy,
         },
         "secret": secret,
         "secret_encoding": encoding,
@@ -2544,7 +2596,33 @@ async fn delete_policy(
         return Err(api_error(StatusCode::LOCKED, "locked"));
     }
     inner.last_activity = Instant::now();
-    let target = format!("item:{}", item_id.to_hex());
+    let target = format!("agent:{}:item:{}", request.agent_id, item_id.to_hex());
+    let inherited = {
+        let vault = inner
+            .vault
+            .as_ref()
+            .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+        let policy = inner
+            .store
+            .policy_for(vault, &request.agent_id, &item_id)
+            .map_err(|error| internal(&error))?;
+        let Some(policy) = policy else {
+            return Err(api_error(StatusCode::NOT_FOUND, "policy not found"));
+        };
+        if policy.mode != GrantMode::Grant {
+            return Err(api_error(StatusCode::NOT_FOUND, "policy not found"));
+        }
+        inner
+            .store
+            .item_inherited_by_agent_group(&request.agent_id, &item_id)
+            .map_err(|error| internal(&error))?
+    };
+    if inherited {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "credential is inherited from a group",
+        ));
+    }
     audit_optional(
         &mut inner,
         "policy.delete",
@@ -2684,6 +2762,7 @@ pub fn agent_router(state: AppState) -> Router {
         .route("/agent/claim-seed", post(claim_agent_seed))
         .route("/agent/request", post(agent_request))
         .route("/agent/redeem", post(agent_redeem))
+        .route("/agent/exec", post(agent_exec))
         .route("/agent/proxy", post(agent_proxy))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
@@ -3632,6 +3711,17 @@ async fn agent_redeem(
         .store
         .get_item(vault, &item_id)
         .map_err(|error| internal(&error))?;
+    if item.payload.ssh_policy.is_some() {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "grant.redeem",
+            Decision::Deny,
+            Some("use_only"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
     let (secret, encoding) = match String::from_utf8(item.payload.secret.clone()) {
         Ok(text) => (text, "utf8"),
         Err(_) => (URL_SAFE_NO_PAD.encode(&item.payload.secret), "base64"),
@@ -3644,6 +3734,296 @@ async fn agent_redeem(
         "secret_encoding": encoding,
     }))
     .into_response())
+}
+
+#[derive(serde::Serialize)]
+struct ExecutorRequest<'a> {
+    host: &'a str,
+    user: &'a str,
+    command: &'a [String],
+    secret: &'a str,
+    timeout_s: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct ExecutorResponse {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+    error: Option<String>,
+}
+
+struct PreparedExec {
+    exec_socket: PathBuf,
+    host: String,
+    user: String,
+    command: Vec<String>,
+    secret: String,
+    timeout_s: u64,
+    grant_id: String,
+}
+
+#[axum::debug_handler]
+async fn agent_exec(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(signed): Json<SignedExecRequest>,
+) -> Result<Response, ApiError> {
+    let prepared = prepare_agent_exec(&state, &headers, signed)?;
+    let executor_request = ExecutorRequest {
+        host: &prepared.host,
+        user: &prepared.user,
+        command: &prepared.command,
+        secret: &prepared.secret,
+        timeout_s: prepared.timeout_s,
+    };
+    let response =
+        call_executor(&prepared.exec_socket, &executor_request, prepared.timeout_s).await?;
+    if let Some(error) = response.error {
+        return Err(internal(&format!("executor: {error}")));
+    }
+    Ok(Json(json!({
+        "grant_id": prepared.grant_id,
+        "status": response.status,
+        "stdout": response.stdout,
+        "stderr": response.stderr,
+    }))
+    .into_response())
+}
+
+fn prepare_agent_exec(
+    state: &AppState,
+    headers: &HeaderMap,
+    signed: SignedExecRequest,
+) -> Result<PreparedExec, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let agent_id = agent_header(headers)?;
+    if agent_id != signed.request.agent_id {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    let agent = match inner.store.get_agent(&agent_id) {
+        Ok(agent) => agent,
+        Err(_) => return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed")),
+    };
+    if agent.status != AgentStatus::Active
+        || !lotus_core::verify_agent_signature(
+            &agent.public_key,
+            &signed.request,
+            &signed.signature,
+        )
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("authentication"),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    active_agent(&inner, &agent_id)?;
+
+    let request = signed.request;
+    if request.timeout_s == 0 || request.timeout_s > 300 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "timeout is out of range",
+        ));
+    }
+    if request.grant_id.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "grant_id is required"));
+    }
+    let item_id = ItemId::from_hex(&request.item_id)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad item id"))?;
+    let vault = inner
+        .vault
+        .as_ref()
+        .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+
+    let item = match inner.store.get_item(vault, &item_id) {
+        Ok(item) => item,
+        Err(_) => {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "exec.request",
+                Decision::Deny,
+                Some("item_not_found"),
+                Some(format!("item:{}", item_id.to_hex())),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
+    };
+    if item.payload.canary {
+        inner.canary_alerts = inner.canary_alerts.saturating_add(1);
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "item.reveal",
+            Decision::Deny,
+            Some("canary"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    if !matches!(item.item_type, ItemType::SshKey | ItemType::Password) {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("item_type"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    let Some(ssh_policy) = item.payload.ssh_policy.clone() else {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("no_use_policy"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    };
+    if !ssh_policy.allows(&request.host, &request.user, &request.command) {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("use_policy"),
+            Some(format!("host:{}", request.host)),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+
+    let grant = inner
+        .store
+        .get_grant(&request.grant_id)
+        .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+    if grant.agent_id != agent_id
+        || grant.item_id != request.item_id
+        || grant.status != GrantStatus::Active
+        || grant.mode != GrantMode::Grant
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("grant_unavailable"),
+            Some(format!("grant:{}", request.grant_id)),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    let now = now_rfc3339().map_err(|_| internal(&"clock"))?;
+    let expires = OffsetDateTime::parse(&grant.expires_at, &Rfc3339)
+        .map_err(|_| internal(&"grant expiry"))?;
+    let current = OffsetDateTime::parse(&now, &Rfc3339).map_err(|_| internal(&"clock"))?;
+    if current >= expires || grant.uses_left == 0 {
+        let _ = inner
+            .store
+            .set_grant_status(&grant.id, GrantStatus::Expired);
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("expired"),
+            Some(format!("grant:{}", grant.id)),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+
+    let command_hash = Sha256::digest(request.command.join("\u{1f}").as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    audit_agent(
+        &mut inner,
+        &agent_id,
+        "exec.request",
+        Decision::Allow,
+        Some("grant"),
+        Some(format!(
+            "agent:{agent_id} item:{} host:{} user:{} cmd_sha256:{command_hash}",
+            item_id.to_hex(),
+            request.host,
+            request.user
+        )),
+    )?;
+    let grant = inner
+        .store
+        .redeem_grant(&grant.id, &now)
+        .map_err(|error| internal(&error))?;
+    let secret = String::from_utf8(item.payload.secret)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "secret is not text"))?;
+    Ok(PreparedExec {
+        exec_socket: state.exec_socket.as_ref().clone(),
+        host: request.host,
+        user: request.user,
+        command: request.command,
+        secret,
+        timeout_s: request.timeout_s,
+        grant_id: grant.id,
+    })
+}
+
+async fn call_executor(
+    socket: &Path,
+    request: &ExecutorRequest<'_>,
+    timeout_s: u64,
+) -> Result<ExecutorResponse, ApiError> {
+    let body = serde_json::to_vec(request).map_err(|error| internal(&error))?;
+    if body.len() > 256 * 1024 {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request too large",
+        ));
+    }
+    let exchange = async {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "executor unavailable"))?;
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "executor write failed"))?;
+        stream
+            .write_all(&body)
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "executor write failed"))?;
+        let mut length = [0u8; 4];
+        stream
+            .read_exact(&mut length)
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "executor read failed"))?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length > 256 * 1024 {
+            return Err(api_error(
+                StatusCode::BAD_GATEWAY,
+                "executor response too large",
+            ));
+        }
+        let mut response = vec![0u8; length];
+        stream
+            .read_exact(&mut response)
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "executor read failed"))?;
+        serde_json::from_slice(&response)
+            .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "executor response invalid"))
+    };
+    tokio::time::timeout(Duration::from_secs(timeout_s + 5), exchange)
+        .await
+        .map_err(|_| api_error(StatusCode::GATEWAY_TIMEOUT, "executor timed out"))?
 }
 
 async fn agent_proxy(
@@ -4359,6 +4739,17 @@ mod tests {
     }
 
     #[test]
+    fn item_host_is_derived_without_exposing_the_url() {
+        assert_eq!(
+            item_host(Some("https://service.example:7878/path")).as_deref(),
+            Some("service.example")
+        );
+        assert_eq!(item_host(Some("github.com")).as_deref(), Some("github.com"));
+        assert_eq!(item_host(Some("")), None);
+        assert_eq!(item_host(None), None);
+    }
+
+    #[test]
     fn backup_schedule_uses_its_timezone() {
         use chrono::TimeZone;
         let after = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
@@ -4400,6 +4791,7 @@ mod tests {
         let mut agent_tls_bind = None;
         let mut agent_tls_cert = None;
         let mut agent_tls_key = None;
+        let mut exec_socket = PathBuf::from("/run/lotus/exec.sock");
         let mut bind: std::net::SocketAddr = "127.0.0.1:8710".parse().unwrap();
         let mut idle = Duration::from_secs(900);
         let mut kdf = KdfParams::DEFAULT;
@@ -4410,6 +4802,7 @@ mod tests {
             &mut agent_tls_bind,
             &mut agent_tls_cert,
             &mut agent_tls_key,
+            &mut exec_socket,
             &mut bind,
             &mut idle,
             &mut kdf,

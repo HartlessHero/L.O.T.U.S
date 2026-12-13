@@ -478,6 +478,7 @@ mod tests {
             notes: None,
             secret: b"backup-secret".to_vec(),
             public_key: None,
+            ssh_policy: None,
             canary: false,
         };
         store

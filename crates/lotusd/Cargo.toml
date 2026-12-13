@@ -6,7 +6,7 @@ rust-version.workspace = true
 description = "Lotus Bearer daemon: GUI and agent listeners"
 
 [dependencies]
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["macros"] }
 axum-server = { version = "0.7.2", features = ["tls-rustls"] }
 base64 = "0.23.1"
 chrono = "0.4.42"
@@ -26,7 +26,7 @@ smb2 = "0.44.0"
 ssh-key = { version = "0.7.0", features = ["ed25519"] }
 subtle = "2.6.1"
 time = { version = "0.3.55", features = ["formatting"] }
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [lints]

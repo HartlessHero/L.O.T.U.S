@@ -1,0 +1,484 @@
+//! Use-only SSH executor for Lotus Bearer.
+//!
+//! `lotusd` verifies the agent, grant and credential policy. This process only
+//! accepts a narrow request from the daemon over a Unix socket, performs the
+//! SSH operation, and returns command output. The agent never receives the
+//! password or private key.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+const MAX_FRAME: usize = 256 * 1024;
+const MAX_OUTPUT: usize = 64 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct Request {
+    host: String,
+    user: String,
+    command: Vec<String>,
+    secret: String,
+    #[serde(default = "default_timeout")]
+    timeout_s: u64,
+}
+
+fn default_timeout() -> u64 {
+    30
+}
+
+#[derive(Debug, Serialize)]
+struct Response {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+    error: Option<String>,
+}
+
+impl Response {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: Some(message.into()),
+        }
+    }
+}
+
+struct Config {
+    socket: PathBuf,
+    known_hosts: PathBuf,
+    allowed_user: String,
+    data_dir: PathBuf,
+    ssh: PathBuf,
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("lotus-exec: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let config = match Config::from_args() {
+        Ok(Some(config)) => config,
+        Ok(None) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    fs::create_dir_all(&config.data_dir)?;
+    fs::set_permissions(&config.data_dir, fs::Permissions::from_mode(0o700))?;
+    if !config.known_hosts.is_file() {
+        return Err(format!("known_hosts is missing: {}", config.known_hosts.display()).into());
+    }
+    let allowed_uid = lookup_uid(&config.allowed_user)
+        .ok_or_else(|| format!("allowed user {} does not exist", config.allowed_user))?;
+
+    if let Some(parent) = config.socket.parent() {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o770));
+    }
+    if config.socket.exists() {
+        match UnixStream::connect(&config.socket) {
+            Ok(_) => {
+                return Err(
+                    format!("executor already listening on {}", config.socket.display()).into(),
+                );
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&config.socket);
+            }
+        }
+    }
+    let listener = UnixListener::bind(&config.socket)?;
+    fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660))?;
+    eprintln!(
+        "lotus-exec listening on {} (known_hosts {})",
+        config.socket.display(),
+        config.known_hosts.display()
+    );
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let config = Config {
+                    socket: config.socket.clone(),
+                    known_hosts: config.known_hosts.clone(),
+                    allowed_user: config.allowed_user.clone(),
+                    data_dir: config.data_dir.clone(),
+                    ssh: config.ssh.clone(),
+                };
+                thread::spawn(move || handle(stream, &config, allowed_uid));
+            }
+            Err(error) => eprintln!("lotus-exec accept: {error}"),
+        }
+    }
+    Ok(())
+}
+
+impl Config {
+    fn from_args() -> Result<Option<Self>, String> {
+        let mut socket = PathBuf::from("/run/lotus/exec.sock");
+        let mut known_hosts = PathBuf::from("/etc/lotus-bearer/known_hosts");
+        let mut allowed_user = "lotus".to_owned();
+        let mut data_dir = PathBuf::from("/var/lib/lotus-exec");
+        let mut ssh = PathBuf::from("/usr/bin/ssh");
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            let value = |args: &mut std::iter::Skip<std::env::Args>| {
+                args.next().ok_or_else(|| format!("{arg} needs a value"))
+            };
+            match arg.as_str() {
+                "--socket" => socket = PathBuf::from(value(&mut args)?),
+                "--known-hosts" => known_hosts = PathBuf::from(value(&mut args)?),
+                "--allowed-user" => allowed_user = value(&mut args)?,
+                "--data-dir" => data_dir = PathBuf::from(value(&mut args)?),
+                "--ssh" => ssh = PathBuf::from(value(&mut args)?),
+                "--help" | "-h" => {
+                    println!(
+                        "usage: lotus-exec [--socket PATH] [--known-hosts FILE] [--allowed-user NAME] [--data-dir DIR] [--ssh PATH]"
+                    );
+                    return Ok(None);
+                }
+                other => return Err(format!("unknown argument: {other}")),
+            }
+        }
+        Ok(Some(Self {
+            socket,
+            known_hosts,
+            allowed_user,
+            data_dir,
+            ssh,
+        }))
+    }
+}
+
+fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
+    let peer = match getsockopt(&stream, PeerCredentials) {
+        Ok(peer) => peer,
+        Err(_) => return,
+    };
+    if peer.uid() != allowed_uid {
+        eprintln!("lotus-exec rejected peer uid {}", peer.uid());
+        let _ = write_response(&mut stream, &Response::error("unauthorized peer"));
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = write_response(&mut stream, &Response::error(error));
+            return;
+        }
+    };
+    let valid = valid_request(&request);
+    let mut secret = request.secret;
+    let response = if let Err(error) = valid {
+        Response::error(error)
+    } else {
+        exec_ssh(
+            config,
+            &request.host,
+            &request.user,
+            &request.command,
+            &secret,
+            request.timeout_s,
+        )
+    };
+    secret.zeroize();
+    let _ = write_response(&mut stream, &response);
+}
+
+fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
+    let mut length = [0u8; 4];
+    stream
+        .read_exact(&mut length)
+        .map_err(|_| "could not read request length".to_owned())?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_FRAME {
+        return Err("request size is out of range".into());
+    }
+    let mut body = vec![0u8; length];
+    stream
+        .read_exact(&mut body)
+        .map_err(|_| "could not read request".to_owned())?;
+    serde_json::from_slice(&body).map_err(|_| "request is not valid JSON".into())
+}
+
+fn write_response(stream: &mut UnixStream, response: &Response) -> io::Result<()> {
+    let body = serde_json::to_vec(response).map_err(io::Error::other)?;
+    if body.len() > MAX_FRAME {
+        return Err(io::Error::other("response too large"));
+    }
+    stream.write_all(&(body.len() as u32).to_be_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
+fn valid_request(request: &Request) -> Result<(), String> {
+    if request.host.is_empty()
+        || request.host.len() > 253
+        || request.host.starts_with('-')
+        || !request
+            .host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return Err("invalid host".into());
+    }
+    if request.user.is_empty()
+        || request.user.len() > 64
+        || !request
+            .user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid user".into());
+    }
+    if request.command.is_empty() || request.command.len() > 64 {
+        return Err("invalid command".into());
+    }
+    for arg in &request.command {
+        if arg.is_empty()
+            || arg.len() > 1024
+            || !arg.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%' | b'='
+                    )
+            })
+        {
+            return Err("invalid command argument".into());
+        }
+    }
+    if request.timeout_s == 0 || request.timeout_s > 300 {
+        return Err("invalid timeout".into());
+    }
+    Ok(())
+}
+
+fn exec_ssh(
+    config: &Config,
+    host: &str,
+    user: &str,
+    command: &[String],
+    secret: &str,
+    timeout_s: u64,
+) -> Response {
+    if !config.ssh.is_file() {
+        return Response::error("ssh binary is missing");
+    }
+    let tag = match random_tag() {
+        Ok(tag) => tag,
+        Err(_) => return Response::error("randomness failed"),
+    };
+    let key_path = config.data_dir.join(format!("key-{tag}"));
+    let password_path = config.data_dir.join(format!("password-{tag}"));
+    let askpass_path = config.data_dir.join(format!("askpass-{tag}.sh"));
+    let is_key = secret.contains("-----BEGIN OPENSSH PRIVATE KEY-----");
+
+    let cleanup = || {
+        let _ = fs::remove_file(&key_path);
+        let _ = fs::remove_file(&password_path);
+        let _ = fs::remove_file(&askpass_path);
+    };
+
+    let mut command_builder = Command::new(&config.ssh);
+    command_builder
+        .arg("-F")
+        .arg("/dev/null")
+        .arg("-o")
+        .arg("BatchMode=no")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=yes")
+        .arg("-o")
+        .arg(format!(
+            "UserKnownHostsFile={}",
+            config.known_hosts.display()
+        ))
+        .arg("-o")
+        .arg("GlobalKnownHostsFile=/dev/null")
+        .arg("-o")
+        .arg(format!("ConnectTimeout={}", timeout_s.min(10)))
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
+        .arg("-o")
+        .arg("NumberOfPasswordPrompts=1")
+        .arg("-o")
+        .arg("LogLevel=ERROR")
+        .arg("-l")
+        .arg(user)
+        .arg(host);
+    command_builder.env_clear();
+    command_builder
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &config.data_dir)
+        .env("LANG", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if is_key {
+        if let Err(error) = write_private(&key_path, secret.as_bytes(), 0o600) {
+            cleanup();
+            return Response::error(format!("could not stage SSH key: {error}"));
+        }
+        command_builder
+            .arg("-i")
+            .arg(&key_path)
+            .arg("-o")
+            .arg("IdentitiesOnly=yes")
+            .arg("-o")
+            .arg("PreferredAuthentications=publickey")
+            .arg("-o")
+            .arg("PasswordAuthentication=no")
+            .arg("-o")
+            .arg("KbdInteractiveAuthentication=no");
+    } else {
+        if let Err(error) = write_private(&password_path, secret.as_bytes(), 0o600) {
+            cleanup();
+            return Response::error(format!("could not stage SSH password: {error}"));
+        }
+        let script = "#!/bin/sh\ncat \"$LOTUS_ASKPASS_FILE\"\n";
+        if let Err(error) = write_private(&askpass_path, script.as_bytes(), 0o700) {
+            cleanup();
+            return Response::error(format!("could not stage askpass helper: {error}"));
+        }
+        command_builder
+            .env("SSH_ASKPASS", &askpass_path)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("LOTUS_ASKPASS_FILE", &password_path)
+            .env("DISPLAY", ":0")
+            .arg("-o")
+            .arg("PreferredAuthentications=password,keyboard-interactive")
+            .arg("-o")
+            .arg("PubkeyAuthentication=no")
+            .arg("-o")
+            .arg("KbdInteractiveAuthentication=yes");
+    }
+    command_builder.args(command);
+
+    let mut child = match command_builder.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup();
+            return Response::error(format!("could not start ssh: {error}"));
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = stdout.map(|stdout| thread::spawn(move || read_capped(stdout)));
+    let err_reader = stderr.map(|stderr| thread::spawn(move || read_capped(stderr)));
+
+    let started = Instant::now();
+    let deadline = Duration::from_secs(timeout_s);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= deadline => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup();
+                return Response::error(format!("ssh wait failed: {error}"));
+            }
+        }
+    };
+    let stdout = out_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    cleanup();
+
+    if timed_out {
+        return Response {
+            status: None,
+            stdout,
+            stderr,
+            error: Some("SSH command timed out".into()),
+        };
+    }
+    Response {
+        status: status.and_then(|status| status.code()),
+        stdout,
+        stderr,
+        error: None,
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn read_capped(mut reader: impl Read) -> String {
+    let mut collected = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                if collected.len() < MAX_OUTPUT {
+                    let remaining = MAX_OUTPUT - collected.len();
+                    collected.extend_from_slice(&buffer[..count.min(remaining)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&collected).into_owned()
+}
+
+fn random_tag() -> Result<String, ()> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| ())?;
+    Ok(hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        value.push(DIGITS[(byte >> 4) as usize] as char);
+        value.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    value
+}
+
+fn lookup_uid(name: &str) -> Option<u32> {
+    let text = fs::read_to_string("/etc/passwd").ok()?;
+    for line in text.lines() {
+        let mut fields = line.split(':');
+        if fields.next() == Some(name) {
+            return fields.next()?.parse().ok();
+        }
+    }
+    None
+}

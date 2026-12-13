@@ -368,6 +368,7 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .env-card .env-card-title { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; font-weight: 600; }
 .env-card .env-card-meta { color: var(--muted); font-size: 0.74rem; margin-top: 0.15rem; }
 .env-card .env-card-hint { color: var(--teal); font-size: 0.72rem; margin-top: 0.25rem; }
+.env-card .env-card-action { margin-top: 0.45rem; align-self: flex-start; }
 .env-card.group-card { border-left: 3px solid var(--teal); }
 .env-card.agent-card { border-left: 3px solid #6ea8df; }
 .env-card.credential-card { border-left: 3px solid var(--gold); }
@@ -589,3 +590,228 @@ body.sheet-open { overflow: hidden; }
   .enrollment-fields { grid-template-columns: 1fr; }
   .sheet { width: 100vw; }
 }
+
+/* Environment focus tree */
+.env-focus {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 1rem;
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+.env-focus-canvas,
+.env-focus-inspector {
+  min-width: 0;
+  min-height: 0;
+  background: linear-gradient(180deg, rgba(23, 42, 55, 0.78), rgba(15, 27, 36, 0.86));
+}
+.env-focus-canvas {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.env-focus-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--line-soft);
+  background: rgba(11, 21, 29, 0.35);
+}
+.env-focus-head h3 { margin: 0; font-size: 0.82rem; letter-spacing: 0.11em; text-transform: uppercase; }
+.env-focus-head .muted { margin-top: 0.2rem; font-size: 0.76rem; }
+.env-focus-head-actions { display: flex; align-items: center; justify-content: flex-end; gap: 0.8rem; flex-wrap: wrap; }
+.env-focus-stats { display: flex; align-items: center; gap: 0.8rem; color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+.env-focus-stats b { color: var(--text); font-size: 0.92rem; letter-spacing: -0.01em; }
+.env-focus-head-actions .button-row { flex-wrap: nowrap; }
+.env-focus-head-actions .button-row button { margin: 0; white-space: nowrap; }
+.env-focus-tree { flex: 1; min-height: 0; overflow: auto; padding: 0.8rem 1rem 1rem; }
+.env-focus-tree ul {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 1.15rem;
+  border-left: 1px solid rgba(78, 199, 180, 0.24);
+}
+.env-focus-tree > ul { padding-left: 0; border-left: 0; }
+.env-focus-tree li { position: relative; padding: 0.15rem 0 0.15rem 1rem; }
+.env-focus-tree li::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 1.35rem;
+  width: 0.8rem;
+  border-top: 1px solid rgba(78, 199, 180, 0.24);
+}
+.env-focus-tree > ul > li { padding-left: 0; }
+.env-focus-tree > ul > li::before { display: none; }
+.env-focus-item { min-width: 0; }
+.env-focus-node {
+  display: grid;
+  grid-template-columns: 1.2rem 1.55rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 42px;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid transparent;
+  border-left: 3px solid var(--line);
+  border-radius: 8px;
+  background: rgba(20, 34, 45, 0.58);
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+.env-focus-node:hover { background: var(--panel); }
+.env-focus-node:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+.env-focus-node.selected { background: var(--teal-soft); border-color: rgba(78, 199, 180, 0.5); border-left-color: var(--teal); }
+.env-focus-group > .env-focus-node { border-left-color: var(--teal); }
+.env-focus-agent > .env-focus-node { border-left-color: #76b9e8; }
+.env-focus-credential > .env-focus-node { border-left-color: var(--gold); }
+.env-focus-host > .env-focus-node { border-left-color: #526b7a; background: rgba(15, 27, 36, 0.5); }
+.env-focus-direct > .env-focus-node { border-left-color: var(--teal); }
+.env-focus-root > .env-focus-node { border-left-color: var(--teal); background: rgba(78, 199, 180, 0.08); }
+.env-focus-caret {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.8rem;
+  line-height: 1;
+}
+.env-focus-caret:hover { background: rgba(147, 169, 183, 0.12); color: var(--text); }
+.env-focus-caret.empty { visibility: hidden; }
+.env-focus-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  font-size: 0.62rem;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+}
+.env-focus-group .env-focus-mark,
+.env-focus-root .env-focus-mark { color: var(--teal); background: var(--teal-soft); }
+.env-focus-agent .env-focus-mark { color: #76b9e8; background: rgba(118, 185, 232, 0.12); }
+.env-focus-credential .env-focus-mark { color: var(--gold); background: var(--gold-soft); }
+.env-focus-host .env-focus-mark { color: var(--muted); background: rgba(147, 169, 183, 0.08); }
+.env-focus-direct .env-focus-mark { color: var(--teal); background: var(--teal-soft); }
+.env-focus-main { min-width: 0; }
+.env-focus-title { display: flex; align-items: center; gap: 0.4rem; min-width: 0; }
+.env-focus-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 620; letter-spacing: -0.01em; }
+.env-focus-sub { color: var(--muted); font-size: 0.71rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.env-focus-badge {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.1rem 0.4rem;
+  color: var(--muted);
+  font-size: 0.62rem;
+  white-space: nowrap;
+}
+.env-focus-badge.lock { color: var(--gold); border-color: rgba(214, 168, 79, 0.45); background: var(--gold-soft); }
+.env-focus-badge.direct { color: var(--teal); border-color: rgba(78, 199, 180, 0.35); }
+.env-focus-tools { display: flex; align-items: center; gap: 0.15rem; opacity: 0; transition: opacity 150ms ease; }
+.env-focus-node:hover .env-focus-tools,
+.env-focus-node.selected .env-focus-tools,
+.env-focus-node:focus-within .env-focus-tools { opacity: 1; }
+.env-focus-tools button {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.76rem;
+  line-height: 1;
+}
+.env-focus-tools button:hover { color: var(--text); border-color: var(--line); background: rgba(147, 169, 183, 0.08); }
+.env-focus-item.dragging > .env-focus-node { opacity: 0.4; }
+.env-focus-node.drop-before::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -5px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--teal);
+}
+.env-focus-foot {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+  padding: 0.6rem 1rem 0.75rem;
+  border-top: 1px solid var(--line-soft);
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+.env-focus-legend { display: inline-flex; align-items: center; gap: 0.3rem; }
+.env-focus-legend i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; }
+.env-focus-legend.group i { background: var(--teal); }
+.env-focus-legend.agent i { background: #76b9e8; }
+.env-focus-legend.credential i { background: var(--gold); }
+.env-focus-legend.host i { background: #526b7a; }
+.env-focus-hint { margin-left: auto; }
+.env-focus-inspector { display: flex; flex-direction: column; overflow: hidden; }
+.env-focus-inspector-head { padding: 1rem 1rem 0.9rem; border-bottom: 1px solid var(--line-soft); }
+.env-focus-inspector-head .eyebrow { margin: 0 0 0.4rem; }
+.env-focus-inspector-title { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }
+.env-focus-inspector-title h2 { margin: 0; font-size: 1.16rem; letter-spacing: -0.025em; }
+.env-focus-kind {
+  padding: 0.12rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.64rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.env-focus-inspector-head > .muted { margin-top: 0.4rem; font-size: 0.78rem; }
+.env-focus-inspector-body { flex: 1; overflow: auto; padding: 0.9rem 1rem 1rem; }
+.env-focus-section { padding: 0.8rem 0; border-bottom: 1px solid var(--line-soft); }
+.env-focus-section:first-child { padding-top: 0; }
+.env-focus-section:last-child { border-bottom: 0; }
+.env-focus-section h3 { margin: 0 0 0.5rem; font-size: 0.66rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+.env-focus-section .muted { font-size: 0.78rem; line-height: 1.5; }
+.env-focus-path { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; color: var(--muted); font-size: 0.75rem; line-height: 1.6; }
+.env-focus-path .chip { border: 1px solid var(--line); border-radius: 5px; padding: 0.12rem 0.38rem; color: var(--text); background: rgba(20, 34, 45, 0.65); }
+.env-focus-path .arrow { color: var(--teal); }
+.env-focus-order { display: flex; align-items: center; gap: 0.4rem; }
+.env-focus-order .quiet { padding: 0.35rem 0.55rem; }
+.env-focus-order .quiet:disabled { opacity: 0.45; cursor: not-allowed; }
+.env-focus-note { margin-top: 0.45rem; color: var(--muted); font-size: 0.71rem; line-height: 1.45; }
+.env-focus-actions { display: grid; gap: 0.5rem; }
+.env-focus-actions button { width: 100%; text-align: center; margin: 0; }
+.env-focus-empty-line { color: var(--muted); font-size: 0.78rem; }
+
+@media (max-width: 1100px) {
+  .env-focus { grid-template-columns: minmax(0, 1fr); flex: 0 0 auto; }
+  .env-focus-inspector { min-height: 260px; }
+  .env-focus-tree { max-height: 62vh; }
+}
+@media (max-width: 760px) {
+  .env-focus-head { flex-direction: column; }
+  .env-focus-head-actions { justify-content: flex-start; width: 100%; }
+  .env-focus-stats { flex-wrap: wrap; gap: 0.4rem 0.7rem; }
+  .env-focus-tree { padding: 0.65rem; }
+  .env-focus-node { grid-template-columns: 1.1rem 1.45rem minmax(0, 1fr) auto; gap: 0.4rem; }
+  .env-focus-hint { margin-left: 0; width: 100%; }
+}
+.env-focus-related { display: flex; flex-wrap: wrap; gap: 0.3rem; }

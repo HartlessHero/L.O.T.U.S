@@ -10,8 +10,20 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
 - Added `lotus-mcp`, a local MCP broker that owns the agent keys, exposes
   enrollment, unlock, identity, credential-list, request, and redeem tools, and
   forwards only signed requests.
-- The Environment access tree now uses the same shell height as the left
-  sidebar, so both columns end together; the tree body flexes and scrolls.
+- **Environment is now a full-width inheritance tree.** The four-panel resource
+  board is retired; groups, agents, credentials and hosts are nodes in one tree,
+  with a quiet inspector for the selected branch. Rows can be dragged or moved
+  with the arrow controls; ordering is a browser-local view preference and never
+  changes access. The tree retains the group editor, agent access editor and
+  credential actions. The old board remains hidden in the DOM for compatibility.
+- `GET /api/items` now returns a derived `host` for tree display without exposing
+  the full stored URL (which remains behind the audited reveal path).
+- Added the use-only SSH executor source: a separate `lotus-exec` binary, Unix-socket
+  protocol, peer-UID check, strict host/user/command policy, pinned `known_hosts`,
+  and output-only responses. The binary is installed, but the executor user,
+  `known_hosts`, and systemd service are not yet deployed, so `ssh_exec` is not
+  live; raw `redeem_credential` remains available for credentials without an
+  `ssh_policy`.
 - Added group `Can unlock`: Lotus seals a group key under the vault key, wraps the
   vault key under that group key, and delivers ML-KEM-768 wraps individually to
   active group members. Members can unlock; non-members cannot use a leaked key.
@@ -27,7 +39,12 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   line icons, expanded mode shows icons and labels; the choice persists locally.
 - Selecting an agent in Environment exposes **Edit agent access**. The agent
   sheet lists direct credentials with **Remove** and a grant control, so a
-  drag-and-drop assignment is not a one-way action.
+  drag-and-drop assignment is not a one-way action. The same **Edit access**
+  action is on the Environment agent card and the Agents-tab card; **Rename**
+  is a separate action.
+- Policy removal rejects credentials inherited through a group. Group-applied
+  policies look identical to direct grants, so the API checks group membership
+  before deleting and audits `policy.delete` with both agent and credential.
 - The topbar tagline is **Let Only The User See**. The old `L`/`Lotus Local
   vault` sidebar lockup is gone.
 - TLS SANs can be extended with `LOTUS_TLS_NAMES` (comma-separated) so an
@@ -36,7 +53,7 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   admin routes.
 - Schema v6: agent KEM keys, pending enrollments, group unlock keys, vault wraps,
   and per-agent wraps. Existing v5 data migrates by adding columns and tables.
-- 103 tests cover the vault; formatting and clippy are clean.
+- 106 tests cover the vault; formatting and clippy are clean.
 
 ## 0.11.2 — 2026-12-13
 

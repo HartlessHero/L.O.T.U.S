@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use lotus_core::aead;
 use lotus_core::agent::{
-    AgentKey, AgentRequest, GrantMode, RedeemRequest, SignedAgentRequest, SignedRedeemRequest,
+    AgentKey, AgentRequest, ExecRequest, GrantMode, RedeemRequest, SignedAgentRequest,
+    SignedExecRequest, SignedRedeemRequest,
 };
 use lotus_core::kem::AgentKemKey;
 use serde_json::{Value, json};
@@ -270,6 +271,72 @@ impl Broker {
         self.request("POST", "/agent/request", Some(json!(signed)), true)
     }
 
+    fn ssh_exec(&self, args: &Value) -> Result<Value, String> {
+        let item_id = args
+            .get("item_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "item_id is required".to_owned())?;
+        let host = args
+            .get("host")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "host is required".to_owned())?;
+        let user = args
+            .get("user")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "user is required".to_owned())?;
+        let command: Vec<String> = args
+            .get("command")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "command array is required".to_owned())?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "command entries must be strings".to_owned())
+            })
+            .collect::<Result<_, _>>()?;
+        let timeout_s = args
+            .get("timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 300);
+        let grant = self.request_credential(&json!({
+            "item_id": item_id,
+            "purpose": "use-only SSH",
+            "ttl_s": 60,
+        }))?;
+        let grant_id = grant
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Lotus did not issue a grant".to_owned())?
+            .to_owned();
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let request = ExecRequest {
+            agent_id,
+            item_id: item_id.to_owned(),
+            grant_id,
+            host: host.to_owned(),
+            user: user.to_owned(),
+            command,
+            nonce: hex::encode(nonce),
+            timeout_s,
+        };
+        let signature = self
+            .signing_key()?
+            .sign(&request)
+            .map_err(|error| error.to_string())?;
+        let signed = SignedExecRequest { request, signature };
+        self.request("POST", "/agent/exec", Some(json!(signed)), true)
+    }
+
     fn redeem_credential(&self, args: &Value) -> Result<Value, String> {
         let agent_id = self
             .state
@@ -358,6 +425,22 @@ fn tools() -> Value {
             "redeem_credential",
             "Redeem an active grant and return the secret.",
             json!({"type":"object","properties":{"grant_id":{"type":"string"}},"required":["grant_id"],"additionalProperties":false})
+        ),
+        tool(
+            "ssh_exec",
+            "Use an SSH credential without receiving it. Lotus verifies the agent and policy, runs the command, and returns only its output.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "item_id":{"type":"string"},
+                    "host":{"type":"string"},
+                    "user":{"type":"string"},
+                    "command":{"type":"array","items":{"type":"string"},"minItems":1},
+                    "timeout_s":{"type":"integer","minimum":1,"maximum":300}
+                },
+                "required":["item_id","host","user","command"],
+                "additionalProperties":false
+            })
         ),
     ])
 }
@@ -463,6 +546,7 @@ fn main() {
                             .map(str::to_owned),
                     ),
                     "request_credential" => broker.request_credential(&arguments),
+                    "ssh_exec" => broker.ssh_exec(&arguments),
                     "redeem_credential" => broker.redeem_credential(&arguments),
                     other => Err(format!("unknown tool {other}")),
                 };

@@ -28,6 +28,27 @@ let groupDraftAgents = new Set();
 let groupSheetReturnFocus = null;
 let agentSheetReturnFocus = null;
 
+const ENV_FOCUS_ORDER_KEY = "lotus.environment.order.v1";
+let envFocusOrder = loadEnvFocusOrder();
+let envFocusDragging = null;
+
+function loadEnvFocusOrder() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ENV_FOCUS_ORDER_KEY) || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveEnvFocusOrder() {
+  try {
+    localStorage.setItem(ENV_FOCUS_ORDER_KEY, JSON.stringify(envFocusOrder));
+  } catch {
+    // Storage can be disabled; ordering still works for this session.
+  }
+}
+
 const el = (id) => document.getElementById(id);
 
 const show = (id, visible) => {
@@ -439,10 +460,16 @@ function renderAgents() {
     const actions = document.createElement("div");
     actions.className = "row-actions";
     if (agent.status !== "revoked") {
+      const editAccess = document.createElement("button");
+      editAccess.type = "button";
+      editAccess.className = "quiet";
+      editAccess.textContent = "Edit access";
+      editAccess.addEventListener("click", () => openAgentSheet(agent.id, editAccess));
+      actions.append(editAccess);
       const edit = document.createElement("button");
       edit.type = "button";
       edit.className = "quiet";
-      edit.textContent = "Edit";
+      edit.textContent = "Rename";
       edit.addEventListener("click", () => renameAgent(agent.id, agent.name));
       actions.append(edit);
       const toggle = document.createElement("button");
@@ -631,6 +658,8 @@ function agentLabel(id) {
 }
 
 function hostForItem(item) {
+  const listed = (item?.host || "").trim();
+  if (listed) return listed;
   const raw = (item?.url || "").trim();
   if (!raw) return "Service only";
   try {
@@ -1005,6 +1034,7 @@ function setEnvironmentSelection(kind, id) {
   state.selectedEnvironment = { kind, id };
   syncEnvironmentSelection();
   renderEnvironmentTree();
+  renderEnvironmentFocus();
 }
 
 function syncEnvironmentSelection() {
@@ -1117,6 +1147,15 @@ function renderEnvironment() {
     const direct = directItemsForAgent(agent.id);
     const meta = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
     const card = envCard("agent", agent.id, agent.name, meta, "Drop a credential for direct access");
+    const editAccess = document.createElement("button");
+    editAccess.type = "button";
+    editAccess.className = "quiet env-card-action";
+    editAccess.textContent = "Edit access";
+    editAccess.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openAgentSheet(agent.id, editAccess);
+    });
+    card.append(editAccess);
     listAgents.append(card);
   }
   for (const item of state.items) {
@@ -1143,7 +1182,9 @@ function renderEnvironment() {
   el("env-host-empty").hidden = hosts.size > 0;
 
   const current = state.selectedEnvironment;
-  const stillExists = current?.kind === "group" ? Boolean(groupById(current.id))
+  const stillExists = current?.kind === "root"
+    ? true
+    : current?.kind === "group" ? Boolean(groupById(current.id))
     : current?.kind === "agent" ? Boolean(agentById(current.id))
     : current?.kind === "credential" ? Boolean(itemById(current.id))
     : current?.kind === "host" ? hosts.has(current.id)
@@ -1157,6 +1198,487 @@ function renderEnvironment() {
   }
   syncEnvironmentSelection();
   renderEnvironmentTree();
+  renderEnvironmentFocus();
+}
+
+function focusOrdered(scope, values, idOf) {
+  const stored = Array.isArray(envFocusOrder[scope]) ? envFocusOrder[scope] : [];
+  const rank = new Map(stored.map((id, index) => [id, index]));
+  return [...values].sort((left, right) => {
+    const leftRank = rank.has(idOf(left)) ? rank.get(idOf(left)) : Number.MAX_SAFE_INTEGER;
+    const rightRank = rank.has(idOf(right)) ? rank.get(idOf(right)) : Number.MAX_SAFE_INTEGER;
+    return leftRank - rightRank;
+  });
+}
+
+function focusList(scope) {
+  const list = document.createElement("ul");
+  list.dataset.scope = scope;
+  return list;
+}
+
+function attachFocusChildren(li, node, children) {
+  li.append(children);
+  const caret = node.querySelector(".env-focus-caret");
+  if (!caret) return;
+  caret.classList.remove("empty");
+  caret.textContent = "▾";
+  caret.setAttribute("aria-label", "Collapse branch");
+  caret.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const hidden = children.hidden;
+    children.hidden = !hidden;
+    caret.textContent = hidden ? "▾" : "▸";
+    caret.setAttribute("aria-label", hidden ? "Collapse branch" : "Expand branch");
+  });
+}
+
+function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
+  const li = document.createElement("li");
+  li.className = `env-focus-item env-focus-${kind}`;
+  li.dataset.kind = kind;
+  li.dataset.nodeId = id;
+  li.dataset.label = title;
+
+  const node = document.createElement("div");
+  node.className = "env-focus-node";
+  node.tabIndex = 0;
+  node.dataset.kind = kind;
+  node.dataset.id = id;
+  if (state.selectedEnvironment?.kind === kind && state.selectedEnvironment?.id === id) {
+    node.classList.add("selected");
+  }
+
+  const caret = document.createElement("button");
+  caret.type = "button";
+  caret.className = "env-focus-caret empty";
+  caret.textContent = "";
+  caret.tabIndex = -1;
+
+  const mark = document.createElement("span");
+  mark.className = "env-focus-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = {
+    root: "EN",
+    group: "G",
+    agent: "A",
+    credential: "C",
+    host: "H",
+    direct: "D",
+    unassigned: "U",
+  }[kind] || "?";
+
+  const main = document.createElement("div");
+  main.className = "env-focus-main";
+  const titleRow = document.createElement("div");
+  titleRow.className = "env-focus-title";
+  const strong = document.createElement("strong");
+  strong.textContent = title;
+  titleRow.append(strong);
+  if (badge) {
+    const badgeNode = document.createElement("span");
+    badgeNode.className = `env-focus-badge ${options.badgeClass || ""}`.trim();
+    badgeNode.textContent = badge;
+    titleRow.append(badgeNode);
+  }
+  const sub = document.createElement("div");
+  sub.className = "env-focus-sub";
+  sub.textContent = subtitle || "";
+  main.append(titleRow, sub);
+
+  const tools = document.createElement("div");
+  tools.className = "env-focus-tools";
+  if (options.movable !== false && kind !== "root") {
+    const up = document.createElement("button");
+    up.type = "button";
+    up.textContent = "↑";
+    up.title = `Move ${title} up`;
+    up.setAttribute("aria-label", `Move ${title} up`);
+    up.addEventListener("click", (event) => moveFocusNode(event, li, -1));
+    const down = document.createElement("button");
+    down.type = "button";
+    down.textContent = "↓";
+    down.title = `Move ${title} down`;
+    down.setAttribute("aria-label", `Move ${title} down`);
+    down.addEventListener("click", (event) => moveFocusNode(event, li, 1));
+    tools.append(up, down);
+  }
+
+  node.append(caret, mark, main, tools);
+  node.addEventListener("click", (event) => {
+    if (event.target.closest("button")) return;
+    setFocusSelection(kind, id);
+  });
+  node.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      setFocusSelection(kind, id);
+    }
+  });
+  if (kind !== "root") {
+    node.draggable = true;
+    node.addEventListener("dragstart", (event) => {
+      envFocusDragging = li;
+      node.classList.add("dragging");
+      li.classList.add("dragging");
+      try {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", `focus:${kind}:${id}`);
+      } catch {
+        // Some automation browsers do not expose dataTransfer.
+      }
+    });
+    node.addEventListener("dragend", () => {
+      envFocusDragging = null;
+      node.classList.remove("dragging");
+      li.classList.remove("dragging");
+      document.querySelectorAll(".env-focus-node.drop-before").forEach((entry) => entry.classList.remove("drop-before"));
+    });
+    li.addEventListener("dragover", (event) => {
+      if (!envFocusDragging || envFocusDragging === li || envFocusDragging.parentElement !== li.parentElement) return;
+      event.preventDefault();
+      document.querySelectorAll(".env-focus-node.drop-before").forEach((entry) => entry.classList.remove("drop-before"));
+      node.classList.add("drop-before");
+    });
+    li.addEventListener("dragleave", () => node.classList.remove("drop-before"));
+    li.addEventListener("drop", (event) => {
+      if (!envFocusDragging || envFocusDragging === li || envFocusDragging.parentElement !== li.parentElement) return;
+      event.preventDefault();
+      const moving = envFocusDragging;
+      const siblings = [...li.parentElement.children].filter((entry) => entry.classList.contains("env-focus-item"));
+      if (siblings.indexOf(moving) > siblings.indexOf(li)) li.parentElement.insertBefore(moving, li);
+      else li.parentElement.insertBefore(moving, li.nextSibling);
+      envFocusDragging = null;
+      persistFocusList(li.parentElement);
+      setFocusSelection(moving.dataset.kind, moving.dataset.nodeId);
+      message("Branch reordered in this browser.");
+    });
+  }
+
+  li.append(node);
+  return { li, node };
+}
+
+function focusAgentItem(agent, context) {
+  const groups = groupsForAgent(agent.id);
+  const direct = directItemsForAgent(agent.id);
+  const subtitle = context === "direct"
+    ? `${direct.length} direct credential${direct.length === 1 ? "" : "s"}`
+    : `${groups.length} group${groups.length === 1 ? "" : "s"} · ${direct.length} direct`;
+  const { li, node } = focusNode("agent", agent.id, agent.name, subtitle, agent.status);
+  if (context === "direct" && direct.length) {
+    const children = focusList(`focus:direct:${agent.id}`);
+    focusOrdered(`focus:direct:${agent.id}`, direct.map(itemById).filter(Boolean), (item) => item.id)
+      .forEach((item) => children.append(focusCredentialItem(item).li));
+    attachFocusChildren(li, node, children);
+  }
+  return { li, node };
+}
+
+function focusCredentialItem(item) {
+  const host = hostForItem(item);
+  const { li, node } = focusNode("credential", item.id, item.name || item.id, `Credential · ${item.type}`, item.type);
+  const children = focusList(`focus:credential:${item.id}`);
+  children.append(focusNode("host", host, host, "Host derived from credential URL", "host", { movable: false }).li);
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusGroupItem(group) {
+  const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
+  const items = group.item_ids.map((id) => itemById(id)).filter(Boolean);
+  const entries = [
+    ...agents.map((agent) => ({ id: agent.id, kind: "agent", value: agent })),
+    ...items.map((item) => ({ id: item.id, kind: "credential", value: item })),
+  ];
+  const { li, node } = focusNode(
+    "group",
+    group.id,
+    group.name,
+    `${plural(agents.length, "agent", "agents")} · ${plural(items.length, "credential", "credentials")}`,
+    group.can_unlock ? "can unlock" : "group",
+    { badgeClass: group.can_unlock ? "lock" : "" },
+  );
+  const children = focusList(`focus:group:${group.id}`);
+  focusOrdered(`focus:group:${group.id}`, entries, (entry) => entry.id).forEach((entry) => {
+    const child = entry.kind === "agent"
+      ? focusAgentItem(entry.value, "group")
+      : focusCredentialItem(entry.value);
+    children.append(child.li);
+  });
+  if (children.children.length) attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusDirectBranch() {
+  const agents = state.agents.filter((agent) => directItemsForAgent(agent.id).length > 0);
+  if (!agents.length) return null;
+  const { li, node } = focusNode(
+    "direct",
+    "direct",
+    "Direct grants",
+    "Access that does not come from a group",
+    "exceptions",
+    { badgeClass: "direct" },
+  );
+  const children = focusList("focus:direct");
+  focusOrdered("focus:direct", agents, (agent) => agent.id)
+    .forEach((agent) => children.append(focusAgentItem(agent, "direct").li));
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusUnassignedBranch() {
+  const direct = new Set(state.agents.flatMap((agent) => directItemsForAgent(agent.id)));
+  const inGroup = new Set(state.groups.flatMap((group) => group.item_ids));
+  const agents = state.agents.filter((agent) => !groupsForAgent(agent.id).length && !directItemsForAgent(agent.id).length);
+  const items = state.items.filter((item) => !inGroup.has(item.id) && !direct.has(item.id));
+  if (!agents.length && !items.length) return null;
+  const { li, node } = focusNode(
+    "unassigned",
+    "unassigned",
+    "Unassigned",
+    "Agents and credentials without a group or direct grant",
+    "unassigned",
+  );
+  const children = focusList("focus:unassigned");
+  const entries = [
+    ...agents.map((agent) => ({ id: agent.id, kind: "agent", value: agent })),
+    ...items.map((item) => ({ id: item.id, kind: "credential", value: item })),
+  ];
+  focusOrdered("focus:unassigned", entries, (entry) => entry.id).forEach((entry) => {
+    const child = entry.kind === "agent"
+      ? focusAgentItem(entry.value, "group")
+      : focusCredentialItem(entry.value);
+    children.append(child.li);
+  });
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function persistFocusList(list) {
+  if (!list?.dataset?.scope) return;
+  envFocusOrder[list.dataset.scope] = [...list.children]
+    .filter((entry) => entry.classList.contains("env-focus-item"))
+    .map((entry) => entry.dataset.nodeId)
+    .filter(Boolean);
+  saveEnvFocusOrder();
+}
+
+function moveFocusNode(event, li, direction) {
+  event.stopPropagation();
+  const parent = li.parentElement;
+  if (!parent) return;
+  const siblings = [...parent.children].filter((entry) => entry.classList.contains("env-focus-item"));
+  const index = siblings.indexOf(li);
+  const target = index + direction;
+  if (target < 0 || target >= siblings.length) return;
+  if (direction < 0) parent.insertBefore(li, siblings[target]);
+  else parent.insertBefore(siblings[target], li.nextSibling);
+  persistFocusList(parent);
+  setFocusSelection(li.dataset.kind, li.dataset.nodeId);
+  message("Branch reordered in this browser.");
+}
+
+function moveFocusSelected(direction) {
+  const li = document.querySelector("#env-focus-tree .env-focus-node.selected")?.closest("li");
+  if (!li) return;
+  moveFocusNode({ stopPropagation() {} }, li, direction);
+}
+
+function setFocusSelection(kind, id) {
+  state.selectedEnvironment = { kind, id };
+  syncEnvironmentSelection();
+  renderEnvironmentFocus();
+}
+
+function focusPathFrom(li) {
+  const path = [];
+  let cursor = li;
+  while (cursor && cursor.id !== "env-focus-tree") {
+    if (cursor.dataset?.label) path.unshift(cursor.dataset.label);
+    cursor = cursor.parentElement?.closest("li");
+  }
+  return path;
+}
+
+function addFocusAction(label, className, handler) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = label;
+  button.addEventListener("click", handler);
+  el("env-focus-actions").append(button);
+}
+
+function renderFocusRelated(entries) {
+  const section = el("env-focus-related-section");
+  const list = el("env-focus-related");
+  list.textContent = "";
+  section.hidden = !entries.length;
+  for (const entry of entries) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.textContent = entry;
+    list.append(chip);
+  }
+}
+
+function renderEnvironmentFocusInspector() {
+  const selected = state.selectedEnvironment;
+  const node = document.querySelector("#env-focus-tree .env-focus-node.selected");
+  const li = node?.closest("li");
+  const kind = selected?.kind || "root";
+  const title = li?.dataset.label || (kind === "root" ? "Environment" : "Select a branch");
+  const path = li ? focusPathFrom(li) : ["Environment"];
+  const pathNode = el("env-focus-path");
+  pathNode.textContent = "";
+  path.forEach((part, index) => {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.textContent = part;
+    pathNode.append(chip);
+    if (index < path.length - 1) {
+      const arrow = document.createElement("span");
+      arrow.className = "arrow";
+      arrow.textContent = "→";
+      pathNode.append(arrow);
+    }
+  });
+
+  const group = kind === "group" ? groupById(selected.id) : null;
+  const agent = kind === "agent" ? agentById(selected.id) : null;
+  const item = kind === "credential" ? itemById(selected.id) : null;
+  const host = kind === "host" ? selected.id : null;
+
+  el("env-focus-title").textContent = title;
+  el("env-focus-kind").textContent = kind === "root" ? "Root" : kind === "direct" ? "Exceptions" : kind;
+  el("env-focus-meta").textContent = "";
+  el("env-focus-note").textContent = "";
+  el("env-focus-actions").textContent = "";
+  renderFocusRelated([]);
+  el("env-focus-up").disabled = true;
+  el("env-focus-down").disabled = true;
+
+  if (li) {
+    const siblings = [...li.parentElement.children].filter((entry) => entry.classList.contains("env-focus-item"));
+    const index = siblings.indexOf(li);
+    el("env-focus-up").disabled = li.parentElement.id === "env-focus-tree" || index <= 0;
+    el("env-focus-down").disabled = li.parentElement.id === "env-focus-tree" || index === siblings.length - 1;
+  }
+
+  if (group) {
+    el("env-focus-meta").textContent = `${plural(group.agent_ids.length, "agent", "agents")} · ${plural(group.item_ids.length, "credential", "credentials")}${group.can_unlock ? " · can unlock the vault" : ""}`;
+    el("env-focus-note").textContent = "A named bundle of credentials and agents. Membership is the access boundary.";
+    renderFocusRelated([
+      ...group.agent_ids.map((id) => agentById(id)).filter(Boolean).map((entry) => `Agent ${entry.name}`),
+      ...group.item_ids.map((id) => itemById(id)).filter(Boolean).map((entry) => entry.name || entry.id),
+    ]);
+    addFocusAction("Edit group", "", () => beginGroupEdit(group.id, el("env-focus-actions")));
+    addFocusAction("Delete group", "danger", () => deleteGroup(group.id, group.name));
+  } else if (agent) {
+    const groups = groupsForAgent(agent.id);
+    const direct = directItemsForAgent(agent.id);
+    el("env-focus-meta").textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
+    el("env-focus-note").textContent = "A machine identity. Its branch shows every path it can take to a credential.";
+    renderFocusRelated([
+      ...groups.map((group) => `Group ${group.name}`),
+      ...direct.map((id) => itemById(id)).filter(Boolean).map((entry) => `Direct ${entry.name || entry.id}`),
+    ]);
+    addFocusAction("Edit access", "", () => openAgentSheet(agent.id, el("env-focus-actions")));
+    if (groups.length) addFocusAction("Open Agents", "quiet", () => activateTab("agents"));
+  } else if (item) {
+    el("env-focus-meta").textContent = `${item.type} · ${hostForItem(item)} · version ${item.version}`;
+    el("env-focus-note").textContent = "A stored secret. The host below it is derived from the credential URL.";
+    const groupPaths = state.groups.filter((group) => group.item_ids.includes(item.id));
+    const directAgents = state.agents.filter((agent) => directItemsForAgent(agent.id).includes(item.id));
+    renderFocusRelated([
+      ...groupPaths.map((entry) => `Group ${entry.name}`),
+      ...directAgents.map((entry) => `Direct ${entry.name}`),
+    ]);
+    addFocusAction("Open credential", "", () => {
+      activateTab("credentials");
+      selectItem(item.id).catch((error) => message(error.message));
+    });
+    addFocusAction("Edit credential", "quiet", () => {
+      activateTab("credentials");
+      selectItem(item.id)
+        .then(() => beginCredentialEdit())
+        .catch((error) => message(error.message));
+    });
+  } else if (host) {
+    const items = state.items.filter((entry) => hostForItem(entry) === host);
+    el("env-focus-meta").textContent = `${plural(items.length, "credential", "credentials")} reach this host`;
+    el("env-focus-note").textContent = "A destination derived from credential URLs. It is shown here so the access path ends in something recognizable.";
+    renderFocusRelated(items.map((entry) => entry.name || entry.id));
+    if (items[0]) {
+      addFocusAction("Open credential", "", () => {
+        activateTab("credentials");
+        selectItem(items[0].id).catch((error) => message(error.message));
+      });
+    }
+  } else if (kind === "root") {
+    el("env-focus-meta").textContent = `${plural(state.agents.length, "agent", "agents")} · ${plural(state.groups.length, "group", "groups")} · ${plural(state.items.length, "credential", "credentials")}`;
+    el("env-focus-note").textContent = "The environment root. Every group, agent, credential and host is a branch below.";
+    addFocusAction("New group", "", () => openGroupSheet(el("env-focus-actions")));
+  } else {
+    el("env-focus-meta").textContent = "Select a group, agent, credential, or host.";
+    el("env-focus-note").textContent = "The tree is the environment. Use the arrows to arrange branches; access is edited from the actions.";
+  }
+}
+
+function renderEnvironmentFocus() {
+  const container = el("env-focus-tree");
+  if (!container) return;
+  const hosts = new Set(state.items.map((item) => hostForItem(item)));
+  el("env-focus-agent-count").textContent = `${state.agents.length}`;
+  el("env-focus-group-count").textContent = `${state.groups.length}`;
+  el("env-focus-credential-count").textContent = `${state.items.length}`;
+  el("env-focus-host-count").textContent = `${hosts.size}`;
+  el("env-focus-agent-label").textContent = state.agents.length === 1 ? "agent" : "agents";
+  el("env-focus-group-label").textContent = state.groups.length === 1 ? "group" : "groups";
+  el("env-focus-credential-label").textContent = state.items.length === 1 ? "credential" : "credentials";
+  el("env-focus-host-label").textContent = hosts.size === 1 ? "host" : "hosts";
+  el("env-focus-empty").hidden = state.agents.length + state.groups.length + state.items.length > 0;
+
+  const current = state.selectedEnvironment;
+  const valid = current?.kind === "root"
+    || (current?.kind === "group" && groupById(current.id))
+    || (current?.kind === "agent" && agentById(current.id))
+    || (current?.kind === "credential" && itemById(current.id))
+    || (current?.kind === "host" && hosts.has(current.id));
+  if (!valid) {
+    state.selectedEnvironment = state.groups.length
+      ? { kind: "group", id: state.groups[0].id }
+      : state.agents.length
+        ? { kind: "agent", id: state.agents[0].id }
+        : state.items.length
+          ? { kind: "credential", id: state.items[0].id }
+          : { kind: "root", id: "environment" };
+  }
+
+  const root = focusNode(
+    "root",
+    "environment",
+    "Environment",
+    `${plural(state.groups.length, "group", "groups")} · ${plural(state.agents.length, "agent", "agents")} · ${plural(state.items.length, "credential", "credentials")}`,
+    "root",
+  );
+  const children = focusList("focus:root");
+  const rootEntries = [
+    ...state.groups.map((group) => ({ id: group.id, node: focusGroupItem(group).li })),
+  ];
+  const direct = focusDirectBranch();
+  if (direct) rootEntries.push({ id: "direct", node: direct.li });
+  const unassigned = focusUnassignedBranch();
+  if (unassigned) rootEntries.push({ id: "unassigned", node: unassigned.li });
+  focusOrdered("focus:root", rootEntries, (entry) => entry.id)
+    .forEach((entry) => children.append(entry.node));
+  if (children.children.length) attachFocusChildren(root.li, root.node, children);
+
+  container.textContent = "";
+  container.append(root.li);
+  renderEnvironmentFocusInspector();
 }
 
 function openAgentSheet(agentId, opener = null) {
@@ -1566,6 +2088,7 @@ function beginGroupEdit(id, opener = null) {
   renderGroupTree(id);
   syncEnvironmentSelection();
   renderEnvironmentTree();
+  renderEnvironmentFocus();
   activateTab("environment");
   openGroupSheet(opener);
 }
@@ -1736,12 +2259,43 @@ async function selectItem(id) {
 }
 
 function syncSshFields() {
-  const ssh = el("item-type").value === "ssh";
+  const type = el("item-type").value;
+  const ssh = type === "ssh";
+  const sshCapable = ssh || type === "password";
   show("ssh-key-panel", ssh);
+  show("ssh-policy-panel", sshCapable);
   el("item-secret-label").textContent = ssh ? "Private key" : "Secret";
   el("item-secret").placeholder = ssh
     ? "Generate a key, or paste an existing OpenSSH private key"
     : "";
+}
+
+function splitList(value) {
+  return String(value || "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function sshPolicyFromForm() {
+  const allowedHosts = splitList(el("item-ssh-hosts").value);
+  const allowedUsers = splitList(el("item-ssh-users").value);
+  const allowedCommands = String(el("item-ssh-commands").value || "")
+    .split("\n")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (!allowedHosts.length && !allowedUsers.length && !allowedCommands.length) return null;
+  return {
+    allowed_hosts: allowedHosts,
+    allowed_users: allowedUsers,
+    allowed_commands: allowedCommands,
+  };
+}
+
+function fillSshPolicy(policy) {
+  el("item-ssh-hosts").value = policy?.allowed_hosts?.join(", ") || "";
+  el("item-ssh-users").value = policy?.allowed_users?.join(", ") || "";
+  el("item-ssh-commands").value = policy?.allowed_commands?.join("\n") || "";
 }
 
 function resetCredentialForm() {
@@ -1752,6 +2306,7 @@ function resetCredentialForm() {
   el("credential-submit").textContent = "Add credential";
   el("cancel-edit-credential").hidden = true;
   el("item-public-key").value = "";
+  fillSshPolicy(null);
   syncSshFields();
 }
 
@@ -1767,6 +2322,7 @@ async function beginCredentialEdit() {
   el("item-notes").value = data.item.notes || "";
   el("item-secret").value = data.secret;
   el("item-public-key").value = data.item.public_key || "";
+  fillSshPolicy(data.item.ssh_policy);
   syncSshFields();
   el("credential-form-title").textContent = "Edit credential";
   el("credential-submit").textContent = "Save changes";
@@ -1801,6 +2357,13 @@ async function revealSelected() {
     const dd = document.createElement("dd");
     dd.className = "public-key";
     dd.textContent = data.item.public_key;
+    el("detail-fields").append(dt, dd);
+  }
+  if (data.item.ssh_policy) {
+    const dt = document.createElement("dt");
+    dt.textContent = "Use-only SSH";
+    const dd = document.createElement("dd");
+    dd.textContent = `${data.item.ssh_policy.allowed_hosts.join(", ")} · ${data.item.ssh_policy.allowed_users.join(", ")} · ${data.item.ssh_policy.allowed_commands.join(", ")}`;
     el("detail-fields").append(dt, dd);
   }
   if (data.secret_encoding === "base64") {
@@ -1937,6 +2500,7 @@ el("create-form").addEventListener("submit", async (event) => {
         notes: el("item-notes").value || null,
         secret: el("item-secret").value,
         public_key: el("item-public-key").value.trim() || null,
+        ssh_policy: sshPolicyFromForm(),
       }),
     });
     resetCredentialForm();
@@ -2274,6 +2838,18 @@ el("group-new").addEventListener("click", () => {
   message("");
   openGroupSheet(el("group-new"));
 });
+el("env-focus-new-group").addEventListener("click", () => {
+  resetGroupForm();
+  message("");
+  openGroupSheet(el("env-focus-new-group"));
+});
+el("env-focus-add-credential").addEventListener("click", () => {
+  resetCredentialForm();
+  activateTab("credentials");
+  el("item-name").focus();
+});
+el("env-focus-up").addEventListener("click", () => moveFocusSelected(-1));
+el("env-focus-down").addEventListener("click", () => moveFocusSelected(1));
 
 el("env-tree-edit").addEventListener("click", () => {
   const selected = state.selectedEnvironment;
