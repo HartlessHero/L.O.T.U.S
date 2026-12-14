@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lotus_core::aead;
 use lotus_core::agent::{
-    AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, RedeemRequest,
-    SignedAgentRequest, SignedExecRequest, SignedRedeemRequest,
+    AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, ProxyRequest, RedeemRequest,
+    SignedAgentRequest, SignedExecRequest, SignedProxyRequest, SignedRedeemRequest,
 };
 use lotus_core::kem::AgentKemKey;
 use serde_json::{Value, json};
@@ -254,12 +254,6 @@ impl Broker {
     }
 
     fn request_credential(&self, args: &Value) -> Result<Value, String> {
-        let agent_id = self
-            .state
-            .get("agent_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
-            .to_owned();
         let item_id = args
             .get("item_id")
             .and_then(Value::as_str)
@@ -273,12 +267,28 @@ impl Broker {
             .and_then(Value::as_u64)
             .unwrap_or(300)
             .min(3600);
+        self.request_grant(item_id, GrantMode::Grant, purpose, ttl_s)
+    }
+
+    fn request_grant(
+        &self,
+        item_id: &str,
+        mode: GrantMode,
+        purpose: &str,
+        ttl_s: u64,
+    ) -> Result<Value, String> {
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
         let request = AgentRequest {
             agent_id,
             item_id: item_id.to_owned(),
-            mode: GrantMode::Grant,
+            mode,
             purpose: purpose.to_owned(),
             ttl_s,
             nonce: hex::encode(nonce),
@@ -325,11 +335,7 @@ impl Broker {
             .and_then(Value::as_u64)
             .unwrap_or(30)
             .clamp(1, 300);
-        let grant = self.request_credential(&json!({
-            "item_id": item_id,
-            "purpose": "use-only SSH",
-            "ttl_s": 60,
-        }))?;
+        let grant = self.request_grant(item_id, GrantMode::Grant, "use-only SSH", 60)?;
         let grant_id = grant
             .get("grant_id")
             .and_then(Value::as_str)
@@ -363,6 +369,56 @@ impl Broker {
             .map_err(|error| error.to_string())?;
         let signed = SignedExecRequest { request, signature };
         self.request("POST", "/agent/exec", Some(json!(signed)), true)
+    }
+
+    fn proxy_request(&self, args: &Value) -> Result<Value, String> {
+        let item_id = args
+            .get("item_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "item_id is required".to_owned())?;
+        let method = args
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "method is required".to_owned())?
+            .to_owned();
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "url is required".to_owned())?
+            .to_owned();
+        let body = args.get("body").and_then(Value::as_str).map(str::to_owned);
+        let grant = self.request_grant(item_id, GrantMode::Proxy, "HTTP proxy", 60)?;
+        let grant_id = grant
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Lotus did not issue a grant".to_owned())?
+            .to_owned();
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let request = ProxyRequest {
+            agent_id,
+            grant_id,
+            method,
+            url,
+            body,
+            nonce: hex::encode(nonce),
+            issued_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "clock".to_owned())?
+                .as_secs() as i64,
+        };
+        let signature = self
+            .signing_key()?
+            .sign(&request)
+            .map_err(|error| error.to_string())?;
+        let signed = SignedProxyRequest { request, signature };
+        self.request("POST", "/agent/proxy", Some(json!(signed)), true)
     }
 
     fn redeem_credential(&self, args: &Value) -> Result<Value, String> {
@@ -440,7 +496,7 @@ fn tools() -> Value {
         ),
         tool(
             "list_credentials",
-            "List credentials this agent is allowed to use.",
+            "List credentials this agent is allowed to use, including each item's type and supported use modes.",
             json!({"type":"object","properties":{},"additionalProperties":false})
         ),
         tool(
@@ -450,7 +506,7 @@ fn tools() -> Value {
         ),
         tool(
             "request_credential",
-            "Request a one-use credential grant.",
+            "Request a one-use grant for redeem mode. Use ssh_exec or proxy_request for use-only modes.",
             json!({"type":"object","properties":{"item_id":{"type":"string"},"purpose":{"type":"string"},"ttl_s":{"type":"integer"}},"required":["item_id"],"additionalProperties":false})
         ),
         tool(
@@ -471,6 +527,21 @@ fn tools() -> Value {
                     "timeout_s":{"type":"integer","minimum":1,"maximum":300}
                 },
                 "required":["item_id","host","user","command"],
+                "additionalProperties":false
+            })
+        ),
+        tool(
+            "proxy_request",
+            "Use a proxied credential without receiving it. Lotus sends the HTTP request, injects the credential header, and returns the response.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "item_id":{"type":"string"},
+                    "method":{"type":"string"},
+                    "url":{"type":"string"},
+                    "body":{"type":"string"}
+                },
+                "required":["item_id","method","url"],
                 "additionalProperties":false
             })
         ),
@@ -579,6 +650,7 @@ fn main() {
                     ),
                     "request_credential" => broker.request_credential(&arguments),
                     "ssh_exec" => broker.ssh_exec(&arguments),
+                    "proxy_request" => broker.proxy_request(&arguments),
                     "redeem_credential" => broker.redeem_credential(&arguments),
                     other => Err(format!("unknown tool {other}")),
                 };
@@ -589,5 +661,22 @@ fn main() {
         };
         println!("{}", serde_json::to_string(&result).unwrap_or_default());
         let _ = std::io::stdout().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn broker_exposes_the_use_only_modes() {
+        let names: Vec<String> = super::tools()
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name").to_owned())
+            .collect();
+        assert!(names.contains(&"proxy_request".to_owned()));
+        assert!(names.contains(&"ssh_exec".to_owned()));
+        assert!(names.contains(&"list_credentials".to_owned()));
+        assert_eq!(names.len(), 9);
     }
 }

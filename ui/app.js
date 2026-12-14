@@ -2309,7 +2309,11 @@ async function selectItem(id) {
   show("detail-empty", false);
   el("detail-name").textContent = state.selected ? state.selected.name : "";
   el("detail-meta").textContent = state.selected
-    ? `${state.selected.type} · v${state.selected.version}`
+    ? `${state.selected.type} · v${state.selected.version}${
+        state.selected.use_modes?.length
+          ? ` · ${state.selected.use_modes.join(", ")}`
+          : ""
+      }`
     : "";
   el("detail-fields").textContent = "";
   el("detail-secret").hidden = true;
@@ -2406,6 +2410,7 @@ async function revealSelected() {
   secretTimer = setTimeout(hideRevealedSecret, 60_000);
   el("detail-fields").textContent = "";
   const fields = [
+    ["Use modes", (data.item.use_modes || []).join(", ")],
     ["Username", data.item.username],
     ["URL", data.item.url],
     ["Notes", data.item.notes],

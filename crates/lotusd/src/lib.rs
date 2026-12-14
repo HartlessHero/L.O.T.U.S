@@ -3169,6 +3169,7 @@ async fn agent_items(
             rows.push(json!({
                 "id": item.id.to_hex(),
                 "type": item.item_type.as_str(),
+                "use_modes": item.item_type.use_modes(),
                 "version": item.version,
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
@@ -6819,6 +6820,13 @@ mod tests {
         let items = body(response).await;
         assert_eq!(items["items"][0]["id"], item_id);
         assert!(items["items"][0].get("name").is_none());
+        assert!(
+            items["items"][0]["use_modes"]
+                .as_array()
+                .expect("use modes")
+                .iter()
+                .any(|mode| mode == "redeem")
+        );
 
         let response = agent_api
             .clone()
