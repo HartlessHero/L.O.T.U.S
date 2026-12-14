@@ -336,14 +336,10 @@ impl Broker {
             .get("item_id")
             .and_then(Value::as_str)
             .ok_or_else(|| "item_id is required".to_owned())?;
-        let host = args
-            .get("host")
+        let asset_id = args
+            .get("asset_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| "host is required".to_owned())?;
-        let user = args
-            .get("user")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "user is required".to_owned())?;
+            .ok_or_else(|| "asset_id is required".to_owned())?;
         let command: Vec<String> = args
             .get("command")
             .and_then(Value::as_array)
@@ -361,7 +357,7 @@ impl Broker {
             .and_then(Value::as_u64)
             .unwrap_or(30)
             .clamp(1, 300);
-        let grant = self.request_grant(item_id, GrantMode::Grant, "use-only SSH", 60)?;
+        let grant = self.request_grant(item_id, GrantMode::Grant, "brokered SSH", 60)?;
         let grant_id = grant
             .get("grant_id")
             .and_then(Value::as_str)
@@ -379,8 +375,7 @@ impl Broker {
             agent_id,
             item_id: item_id.to_owned(),
             grant_id,
-            host: host.to_owned(),
-            user: user.to_owned(),
+            asset_id: asset_id.to_owned(),
             command,
             nonce: hex::encode(nonce),
             issued_at: SystemTime::now()
@@ -532,7 +527,7 @@ fn tools() -> Value {
         ),
         tool(
             "request_credential",
-            "Request a one-use grant for redeem mode. Use ssh_exec or proxy_request for use-only modes.",
+            "Request a one-use grant for redeem mode. Use ssh_exec or proxy_request for brokered modes.",
             json!({"type":"object","properties":{"item_id":{"type":"string"},"purpose":{"type":"string"},"ttl_s":{"type":"integer"}},"required":["item_id"],"additionalProperties":false})
         ),
         tool(
@@ -542,17 +537,16 @@ fn tools() -> Value {
         ),
         tool(
             "ssh_exec",
-            "Use an SSH credential without receiving it. Lotus verifies the agent and policy, runs the command, and returns only its output.",
+            "Use an SSH credential against an authorized asset without receiving it. Lotus runs the command and returns only its output.",
             json!({
                 "type":"object",
                 "properties":{
                     "item_id":{"type":"string"},
-                    "host":{"type":"string"},
-                    "user":{"type":"string"},
+                    "asset_id":{"type":"string"},
                     "command":{"type":"array","items":{"type":"string"},"minItems":1},
                     "timeout_s":{"type":"integer","minimum":1,"maximum":300}
                 },
-                "required":["item_id","host","user","command"],
+                "required":["item_id","asset_id","command"],
                 "additionalProperties":false
             })
         ),

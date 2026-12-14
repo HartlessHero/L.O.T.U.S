@@ -8,6 +8,8 @@ const state = {
   policies: [],
   grants: [],
   groups: [],
+  assets: [],
+  assetGroups: [],
   enrollments: [],
   seasons: [],
   groupSeasons: [],
@@ -23,9 +25,13 @@ const state = {
 let pendingEnrollment = null;
 let editingGroup = null;
 let editingItem = null;
+let editingAsset = null;
+let editingAssetGroup = null;
 let activeAgentSheetId = null;
 let groupDraftItems = new Set();
 let groupDraftAgents = new Set();
+let groupDraftAssets = new Set();
+let groupDraftAssetGroups = new Set();
 let groupSheetReturnFocus = null;
 let agentSheetReturnFocus = null;
 
@@ -87,6 +93,7 @@ initSidebar();
 const TAB_TITLES = {
   environment: "Environment",
   credentials: "Credentials",
+  assets: "Assets",
   agents: "Agents",
   schedules: "Schedules",
   requests: "Requests",
@@ -98,6 +105,7 @@ const TAB_TITLES = {
 const TAB_SUBTITLES = {
   environment: "Manage access groups and see exactly what each agent can reach.",
   credentials: "Add, inspect, and reveal stored secrets.",
+  assets: "Hosts, networks and URLs that credentials can open.",
   agents: "Machine identities and their access paths.",
   schedules: "Control when an agent may act.",
   requests: "One-time grants and narrow proxy routes.",
@@ -313,6 +321,7 @@ async function loadItems() {
   const data = await api("/api/items");
   state.items = data.items || [];
   renderItems();
+  renderAlignments();
 }
 
 function renderItems() {
@@ -349,7 +358,7 @@ function renderItems() {
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments] =
+  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups] =
     await Promise.all([
       api("/api/agents"),
       api("/api/policies"),
@@ -359,6 +368,8 @@ async function loadManagement() {
       api("/api/group-seasons"),
       api("/api/backups"),
       api("/api/enrollments"),
+      api("/api/assets"),
+      api("/api/asset-groups"),
     ]);
   state.agents = agents.agents || [];
   state.policies = policies.policies || [];
@@ -368,6 +379,8 @@ async function loadManagement() {
   state.groupSeasons = groupSeasons.seasons || [];
   state.backups = backups;
   state.enrollments = enrollments.enrollments || [];
+  state.assets = assets.assets || [];
+  state.assetGroups = assetGroups.asset_groups || [];
   renderAgents();
   renderPolicies();
   renderGrants();
@@ -375,6 +388,9 @@ async function loadManagement() {
   renderSeasons();
   renderBackups();
   renderEnrollments();
+  renderAssets();
+  renderAssetGroups();
+  renderAlignments();
   renderEnvironment();
   renderBrokerWarning();
   updateEnrollmentState();
@@ -388,6 +404,248 @@ function fillSelect(select, values, label) {
     option.textContent = label(value);
     select.append(option);
   }
+}
+
+function assetById(id) {
+  return state.assets.find((asset) => asset.id === id) || null;
+}
+
+function assetGroupById(id) {
+  return state.assetGroups.find((group) => group.id === id) || null;
+}
+
+function assetKindLabel(kind) {
+  return kind === "network" ? "Network" : kind === "url" ? "URL" : "Host";
+}
+
+function assetLabel(asset) {
+  if (!asset) return "Unknown asset";
+  const address = asset.kind === "host" && asset.port !== 22
+    ? `${asset.address}:${asset.port}`
+    : asset.address;
+  return `${asset.name} · ${assetKindLabel(asset.kind)} · ${address}`;
+}
+
+function checkList(container, entries, selected, name) {
+  if (!container) return;
+  container.textContent = "";
+  if (!entries.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "Nothing available yet.";
+    container.append(empty);
+    return;
+  }
+  for (const entry of entries) {
+    const label = document.createElement("label");
+    label.className = "check-row";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.name = name;
+    input.value = entry.value;
+    input.checked = selected.has(entry.value);
+    const text = document.createElement("span");
+    text.textContent = entry.label;
+    label.append(input, text);
+    container.append(label);
+  }
+}
+
+function renderAssets() {
+  const query = (el("asset-search")?.value || "").trim().toLowerCase();
+  const assets = state.assets.filter((asset) => {
+    const haystack = `${asset.name} ${asset.address} ${asset.kind}`.toLowerCase();
+    return !query || haystack.includes(query);
+  });
+  const list = el("asset-list");
+  if (!list) return;
+  list.textContent = "";
+  el("asset-count").textContent = plural(state.assets.length, "asset", "assets");
+  for (const asset of assets) {
+    const row = document.createElement("li");
+    row.className = "group-row";
+    const body = document.createElement("div");
+    const name = document.createElement("span");
+    name.className = "group-name";
+    name.textContent = asset.name;
+    const meta = document.createElement("span");
+    meta.className = "group-meta";
+    const target = asset.kind === "host" && asset.port !== 22
+      ? `${asset.address}:${asset.port}`
+      : asset.address;
+    meta.textContent = `${assetKindLabel(asset.kind)} · ${target}`;
+    body.append(name, meta);
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "quiet";
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => beginAssetEdit(asset.id));
+    actions.append(edit);
+    row.append(body, actions);
+    list.append(row);
+  }
+  el("asset-empty").hidden = state.assets.length > 0;
+  renderAssetGroupMembers();
+}
+
+function renderAssetGroups() {
+  const list = el("asset-group-list");
+  if (!list) return;
+  list.textContent = "";
+  el("asset-group-count").textContent = plural(state.assetGroups.length, "group", "groups");
+  for (const group of state.assetGroups) {
+    const row = document.createElement("li");
+    row.className = "group-row";
+    const body = document.createElement("div");
+    const name = document.createElement("span");
+    name.className = "group-name";
+    name.textContent = group.name;
+    const meta = document.createElement("span");
+    meta.className = "group-meta";
+    meta.textContent = plural(group.asset_ids.length, "asset", "assets");
+    body.append(name, meta);
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "quiet";
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => beginAssetGroupEdit(group.id));
+    actions.append(edit);
+    row.append(body, actions);
+    list.append(row);
+  }
+  el("asset-group-empty").hidden = state.assetGroups.length > 0;
+  renderAssetGroupMembers();
+}
+
+function renderAssetGroupMembers() {
+  const container = el("asset-group-members");
+  if (!container) return;
+  const selected = editingAssetGroup
+    ? new Set(assetGroupById(editingAssetGroup)?.asset_ids || [])
+    : new Set();
+  checkList(
+    container,
+    state.assets.map((asset) => ({ value: asset.id, label: assetLabel(asset) })),
+    selected,
+    "asset-group-members",
+  );
+}
+
+function renderAlignments() {
+  const select = el("alignment-item");
+  if (!select) return;
+  const current = select.value;
+  fillSelect(select, state.items, (item) => item.name || item.id);
+  if ([...select.options].some((option) => option.value === current)) {
+    select.value = current;
+  }
+  checkList(
+    el("alignment-assets"),
+    state.assets.map((asset) => ({ value: asset.id, label: assetLabel(asset) })),
+    new Set(),
+    "alignment-assets",
+  );
+  checkList(
+    el("alignment-groups"),
+    state.assetGroups.map((group) => ({
+      value: group.id,
+      label: `${group.name} · ${plural(group.asset_ids.length, "asset", "assets")}`,
+    })),
+    new Set(),
+    "alignment-groups",
+  );
+  if (select.value) loadAlignmentSelection();
+}
+
+async function loadAlignmentSelection() {
+  const itemId = el("alignment-item")?.value;
+  if (!itemId) return;
+  try {
+    const links = await api(`/api/items/${itemId}/assets`);
+    const assets = new Set(links.asset_ids || []);
+    const groups = new Set(links.asset_group_ids || []);
+    for (const input of document.querySelectorAll("#alignment-assets input")) {
+      input.checked = assets.has(input.value);
+    }
+    for (const input of document.querySelectorAll("#alignment-groups input")) {
+      input.checked = groups.has(input.value);
+    }
+  } catch (error) {
+    message(error.message, "error");
+  }
+}
+
+function syncAssetFields() {
+  const kind = el("asset-kind").value;
+  const host = kind === "host";
+  el("asset-port").disabled = !host;
+  if (!host) el("asset-port").value = "0";
+  else if (el("asset-port").value === "0") el("asset-port").value = "22";
+  el("asset-address").placeholder = kind === "host"
+    ? "service.example"
+    : kind === "network"
+      ? "192.168.2.0/24"
+      : "https://api.example.com/v1";
+  el("asset-hint").textContent = kind === "host"
+    ? "A host is one exact destination. The credential's username supplies the login."
+    : kind === "network"
+      ? "A network uses CIDR notation. It is a grouping scope; it does not authorize every host in the range for SSH."
+      : "A URL is an HTTP origin with an optional path prefix. It is used by proxy routes.";
+}
+
+function resetAssetForm() {
+  editingAsset = null;
+  el("asset-form").reset();
+  el("asset-kind").value = "host";
+  el("asset-port").value = "22";
+  el("asset-form-title").textContent = "Add asset";
+  el("asset-submit").textContent = "Add asset";
+  el("asset-cancel").hidden = true;
+  el("asset-delete").hidden = true;
+  syncAssetFields();
+}
+
+function beginAssetEdit(id) {
+  const asset = assetById(id);
+  if (!asset) return;
+  editingAsset = id;
+  el("asset-name").value = asset.name;
+  el("asset-kind").value = asset.kind;
+  el("asset-address").value = asset.address;
+  el("asset-port").value = String(asset.port || 0);
+  el("asset-notes").value = asset.notes || "";
+  el("asset-form-title").textContent = "Edit asset";
+  el("asset-submit").textContent = "Save asset";
+  el("asset-cancel").hidden = false;
+  el("asset-delete").hidden = false;
+  syncAssetFields();
+}
+
+function resetAssetGroupForm() {
+  editingAssetGroup = null;
+  el("asset-group-form").reset();
+  el("asset-group-form-title").textContent = "Add asset group";
+  el("asset-group-submit").textContent = "Add asset group";
+  el("asset-group-cancel").hidden = true;
+  el("asset-group-delete").hidden = true;
+  renderAssetGroupMembers();
+}
+
+function beginAssetGroupEdit(id) {
+  const group = assetGroupById(id);
+  if (!group) return;
+  editingAssetGroup = id;
+  el("asset-group-name").value = group.name;
+  el("asset-group-description").value = group.description || "";
+  el("asset-group-form-title").textContent = "Edit asset group";
+  el("asset-group-submit").textContent = "Save asset group";
+  el("asset-group-cancel").hidden = false;
+  el("asset-group-delete").hidden = false;
+  renderAssetGroupMembers();
 }
 
 function renderEnrollments() {
@@ -672,7 +930,6 @@ function transferItem(kind, id, label, selected) {
   const item = document.createElement("li");
   item.className = "transfer-item";
   item.draggable = true;
-  item.innerHTML = "";
   const text = document.createElement("span");
   text.textContent = label;
   const hint = document.createElement("span");
@@ -690,6 +947,54 @@ function transferItem(kind, id, label, selected) {
     event.dataTransfer.effectAllowed = "move";
   });
   return item;
+}
+
+function transferAssetItem(kind, id, label, selected) {
+  const item = document.createElement("li");
+  item.className = "transfer-item";
+  const text = document.createElement("span");
+  text.textContent = label;
+  const hint = document.createElement("span");
+  hint.className = "transfer-hint";
+  hint.textContent = selected ? "Remove" : "Add";
+  item.append(text, hint);
+  item.addEventListener("click", () => {
+    const target = kind === "asset" ? groupDraftAssets : groupDraftAssetGroups;
+    if (target.has(id)) target.delete(id);
+    else target.add(id);
+    renderGroups();
+  });
+  return item;
+}
+
+function fillAssetTransferList(list, selected, entries, query) {
+  list.textContent = "";
+  const needle = query.trim().toLowerCase();
+  for (const entry of entries) {
+    if (selected.has(entry.id)) continue;
+    if (needle && !entry.label.toLowerCase().includes(needle)) continue;
+    list.append(transferAssetItem(entry.kind, entry.id, entry.label, false));
+  }
+  if (!list.children.length) {
+    const empty = document.createElement("li");
+    empty.className = "transfer-empty";
+    empty.textContent = needle ? "No matches." : "Nothing left to add.";
+    list.append(empty);
+  }
+}
+
+function fillAssetSelectedList(list, selected, entries) {
+  list.textContent = "";
+  for (const entry of entries) {
+    if (!selected.has(entry.id)) continue;
+    list.append(transferAssetItem(entry.kind, entry.id, entry.label, true));
+  }
+  if (!list.children.length) {
+    const empty = document.createElement("li");
+    empty.className = "transfer-empty";
+    empty.textContent = "No targets authorized.";
+    list.append(empty);
+  }
 }
 
 function fillTransferList(list, kind, selected, values, label, query) {
@@ -967,16 +1272,22 @@ function groupBadgeStates(group) {
   ];
 }
 
-function itemHasUsePolicy(itemId) {
+function itemHasAssetAlignment(itemId) {
   const item = itemById(itemId);
-  return item ? item.has_use_policy === true : false;
+  return item ? item.has_asset_alignment === true : false;
+}
+
+function itemSupportsSsh(itemId) {
+  const item = itemById(itemId);
+  return Array.isArray(item?.use_modes) && item.use_modes.includes("ssh_exec");
 }
 
 function policyNeedsUsePolicy(policy) {
   return (
     policy.mode === "grant" &&
     policy.allow_redeem === false &&
-    !itemHasUsePolicy(policy.item_id)
+    itemSupportsSsh(policy.item_id) &&
+    !itemHasAssetAlignment(policy.item_id)
   );
 }
 
@@ -990,7 +1301,8 @@ function agentHasBrokeredAccess(agentId) {
       policy.mode === "proxy" ||
       (policy.mode === "grant" &&
         policy.allow_redeem === false &&
-        itemHasUsePolicy(policy.item_id)),
+        itemSupportsSsh(policy.item_id) &&
+        itemHasAssetAlignment(policy.item_id)),
   );
 }
 
@@ -1000,7 +1312,7 @@ function agentBrokerProblem(agentId) {
   const stranded = policies.filter(policyNeedsUsePolicy);
   if (stranded.length) {
     const names = [...new Set(stranded.map((policy) => itemLabel(policy.item_id)))];
-    return `Brokered access needs a use-only policy: ${names.join(", ")}`;
+    return `Brokered access needs an asset alignment: ${names.join(", ")}`;
   }
   return agentHasBrokeredAccess(agentId) ? "" : "No brokered credential access";
 }
@@ -1021,7 +1333,7 @@ function renderBrokerWarning() {
   const stranded = strandedBrokerRules();
   warning.hidden = stranded.length === 0;
   warning.textContent = stranded.length
-    ? `No use-only path: ${stranded.join("; ")}. Add an SSH use policy to the credential or allow plaintext in the agent's access settings.`
+    ? `No target: ${stranded.join("; ")}. Align the credential to an asset or allow plaintext in the agent's access settings.`
     : "";
 }
 
@@ -1072,8 +1384,25 @@ function groupTreeRoot(group) {
       treeNode(hostForItem(item), "host"),
     ]),
   );
+  const directAssetNodes = (group.asset_ids || [])
+    .map((id) => assetById(id))
+    .filter(Boolean)
+    .map((asset) => treeNode(assetLabel(asset), "asset"));
+  const groupAssetNodes = (group.asset_group_ids || [])
+    .map((id) => assetGroupById(id))
+    .filter(Boolean)
+    .map((assetGroup) => treeNode(
+      assetGroup.name,
+      "assetgroup",
+      assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean)
+        .map((asset) => treeNode(assetLabel(asset), "asset")),
+    ));
   return treeNode(group.name, "group", [
     treeNode(`Agents (${agents.length})`, "branch", agentNodes),
+    treeNode(`Assets (${directAssetNodes.length + groupAssetNodes.length})`, "branch", [
+      ...groupAssetNodes,
+      ...directAssetNodes,
+    ]),
     treeNode(`Credentials (${items.length})`, "branch", itemNodes),
   ], "", group.can_unlock ? "unlock" : "");
 }
@@ -1551,11 +1880,11 @@ function renderEnvironmentTree() {
 function renderEnvironment() {
   const listAgents = el("env-agents");
   const listItems = el("env-credentials");
-  const listHosts = el("env-hosts");
-  if (!listAgents || !listItems || !listHosts) return;
+  const listAssets = el("env-assets");
+  if (!listAgents || !listItems || !listAssets) return;
   listAgents.textContent = "";
   listItems.textContent = "";
-  listHosts.textContent = "";
+  listAssets.textContent = "";
 
   for (const agent of state.agents) {
     const groups = groupsForAgent(agent.id);
@@ -1575,27 +1904,36 @@ function renderEnvironment() {
     listAgents.append(card);
   }
   for (const item of state.items) {
-    const host = hostForItem(item);
-    const card = envCard("credential", item.id, item.name || item.id, `${item.type} · ${host}`, "Drag to a group or agent");
+    const targets = (item.asset_ids || []).length + (item.asset_group_ids || []).length;
+    const card = envCard(
+      "credential",
+      item.id,
+      item.name || item.id,
+      `${item.type} · ${plural(targets, "target", "targets")}`,
+      "Drag to a group or agent",
+    );
     listItems.append(card);
   }
-  const hosts = new Map();
-  for (const item of state.items) {
-    const host = hostForItem(item);
-    if (!hosts.has(host)) hosts.set(host, []);
-    hosts.get(host).push(item.name || item.id);
-  }
-  for (const [host, names] of [...hosts.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    const card = envCard("host", host, host, plural(names.length, "credential", "credentials"), "");
-    listHosts.append(card);
+  for (const asset of state.assets) {
+    const address = asset.kind === "host" && asset.port !== 22
+      ? `${asset.address}:${asset.port}`
+      : asset.address;
+    const card = envCard(
+      "asset",
+      asset.id,
+      asset.name,
+      `${assetKindLabel(asset.kind)} · ${address}`,
+      "",
+    );
+    listAssets.append(card);
   }
 
   el("env-agent-total").textContent = `${state.agents.length}`;
   el("env-item-total").textContent = `${state.items.length}`;
-  el("env-host-total").textContent = `${hosts.size}`;
+  el("env-asset-total").textContent = `${state.assets.length}`;
   el("env-agent-empty").hidden = state.agents.length > 0;
   el("env-item-empty").hidden = state.items.length > 0;
-  el("env-host-empty").hidden = hosts.size > 0;
+  el("env-asset-empty").hidden = state.assets.length > 0;
 
   const current = state.selectedEnvironment;
   const stillExists = current?.kind === "root"
@@ -1603,7 +1941,8 @@ function renderEnvironment() {
     : current?.kind === "group" ? Boolean(groupById(current.id))
     : current?.kind === "agent" ? Boolean(agentById(current.id))
     : current?.kind === "credential" ? Boolean(itemById(current.id))
-    : current?.kind === "host" ? hosts.has(current.id)
+    : current?.kind === "asset" ? Boolean(assetById(current.id))
+    : current?.kind === "assetgroup" ? Boolean(assetGroupById(current.id))
     : false;
   if (!stillExists) {
     state.selectedEnvironment = state.groups.length
@@ -1681,6 +2020,9 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     credential: "C",
     credentials: "C",
     host: "H",
+    asset: "T",
+    assetgroup: "AG",
+    assets: "T",
     direct: "D",
   }[kind] || "?";
 
@@ -1794,13 +2136,62 @@ function focusAgentItem(agent, context) {
   return { li, node };
 }
 
-function focusCredentialItem(item) {
-  const host = hostForItem(item);
-  const { li, node } = focusNode("credential", item.id, item.name || item.id, `Credential · ${item.type}`, item.type);
-  const children = focusList(`focus:credential:${item.id}`);
-  children.append(focusNode("host", host, host, "Host derived from credential URL", "host", { movable: false }).li);
-  attachFocusChildren(li, node, children);
+function focusCredentialItem(item, showAssets = false) {
+  const assetCount = (item.asset_ids || []).length + (item.asset_group_ids || []).length;
+  const subtitle = showAssets && assetCount
+    ? `Credential · ${item.type} · ${plural(assetCount, "alignment", "alignments")}`
+    : `Credential · ${item.type}`;
+  const { li, node } = focusNode("credential", item.id, item.name || item.id, subtitle, item.type);
+  if (showAssets) {
+    const linked = (item.asset_ids || []).map((id) => assetById(id)).filter(Boolean);
+    if (linked.length) {
+      const branch = focusNode(
+        "assets",
+        `assets:${item.id}`,
+        "Assets",
+        plural(linked.length, "asset", "assets"),
+        "",
+        { movable: false },
+      );
+      const children = focusList(`focus:credential:${item.id}`);
+      linked.forEach((asset) => children.append(
+        focusNode("asset", asset.id, asset.name, asset.address, assetKindLabel(asset.kind), { movable: false }).li,
+      ));
+      attachFocusChildren(branch.li, branch.node, children);
+      const outer = focusList(`focus:credential:${item.id}:outer`);
+      outer.append(branch.li);
+      attachFocusChildren(li, node, outer);
+    }
+  }
   return { li, node };
+}
+
+function credentialUsesAsset(item, assetId) {
+  if ((item.asset_ids || []).includes(assetId)) return true;
+  return (item.asset_group_ids || []).some((groupId) =>
+    assetGroupById(groupId)?.asset_ids?.includes(assetId),
+  );
+}
+
+function focusAssetItem(asset, groupId) {
+  const item = focusNode(
+    "asset",
+    asset.id,
+    asset.name,
+    `${assetKindLabel(asset.kind)} · ${asset.address}`,
+    assetKindLabel(asset.kind),
+    { movable: false, selectKind: "group", selectId: groupId },
+  );
+  const credentials = groupById(groupId)?.item_ids
+    .map((id) => itemById(id))
+    .filter(Boolean)
+    .filter((entry) => credentialUsesAsset(entry, asset.id)) || [];
+  if (credentials.length) {
+    const children = focusList(`focus:asset:${groupId}:${asset.id}`);
+    credentials.forEach((entry) => children.append(focusCredentialItem(entry).li));
+    attachFocusChildren(item.li, item.node, children);
+  }
+  return item;
 }
 
 function focusGroupCredentials(group, items) {
@@ -1822,18 +2213,68 @@ function focusGroupCredentials(group, items) {
 function focusGroupItem(group) {
   const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
   const items = group.item_ids.map((id) => itemById(id)).filter(Boolean);
+  const directAssets = (group.asset_ids || []).map((id) => assetById(id)).filter(Boolean);
+  const assetGroups = (group.asset_group_ids || []).map((id) => assetGroupById(id)).filter(Boolean);
   const { li, node } = focusNode(
     "group",
     group.id,
     group.name,
-    `${plural(agents.length, "agent", "agents")} · ${plural(items.length, "credential", "credentials")}`,
+    `${plural(agents.length, "agent", "agents")} · ${plural(items.length, "credential", "credentials")} · ${plural(directAssets.length + assetGroups.length, "target", "targets")}`,
     group.can_unlock ? "can unlock" : "group",
     { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
   );
   const children = focusList(`focus:group:${group.id}`);
   focusOrdered(`focus:group:${group.id}`, agents, (agent) => agent.id)
     .forEach((agent) => children.append(focusAgentItem(agent, "group").li));
-  if (items.length) children.append(focusGroupCredentials(group, items).li);
+
+  const linkedItemIds = new Set();
+  const assetNodes = [];
+  for (const asset of directAssets) {
+    const assetNode = focusAssetItem(asset, group.id);
+    assetNodes.push(assetNode);
+    for (const itemId of group.item_ids) {
+      const item = itemById(itemId);
+      if (item && credentialUsesAsset(item, asset.id)) linkedItemIds.add(itemId);
+    }
+  }
+  for (const assetGroup of assetGroups) {
+    const branch = focusNode(
+      "assetgroup",
+      assetGroup.id,
+      assetGroup.name,
+      plural(assetGroup.asset_ids.length, "asset", "assets"),
+      "asset group",
+      { movable: false, selectKind: "group", selectId: group.id },
+    );
+    const inner = focusList(`focus:assetgroup:${group.id}:${assetGroup.id}`);
+    for (const assetId of assetGroup.asset_ids) {
+      const asset = assetById(assetId);
+      if (!asset) continue;
+      inner.append(focusAssetItem(asset, group.id).li);
+      for (const itemId of group.item_ids) {
+        const item = itemById(itemId);
+        if (item && credentialUsesAsset(item, asset.id)) linkedItemIds.add(itemId);
+      }
+    }
+    if (inner.children.length) attachFocusChildren(branch.li, branch.node, inner);
+    assetNodes.push(branch);
+  }
+  if (assetNodes.length) {
+    const assetsBranch = focusNode(
+      "assets",
+      `assets:${group.id}`,
+      "Assets",
+      plural(assetNodes.length, "target", "targets"),
+      "",
+      { movable: false, selectKind: "group", selectId: group.id },
+    );
+    const inner = focusList(`focus:group:${group.id}:assets`);
+    assetNodes.forEach((entry) => inner.append(entry.li));
+    attachFocusChildren(assetsBranch.li, assetsBranch.node, inner);
+    children.append(assetsBranch.li);
+  }
+  const unlinked = items.filter((item) => !linkedItemIds.has(item.id));
+  if (unlinked.length) children.append(focusGroupCredentials(group, unlinked).li);
   if (children.children.length) attachFocusChildren(li, node, children);
   return { li, node };
 }
@@ -1949,7 +2390,8 @@ function renderEnvironmentFocusInspector() {
   const group = kind === "group" ? groupById(selected.id) : null;
   const agent = kind === "agent" ? agentById(selected.id) : null;
   const item = kind === "credential" ? itemById(selected.id) : null;
-  const host = kind === "host" ? selected.id : null;
+  const asset = kind === "asset" ? assetById(selected.id) : null;
+  const assetGroup = kind === "assetgroup" ? assetGroupById(selected.id) : null;
 
   el("env-focus-title").textContent = title;
   el("env-focus-kind").textContent = kind === "root" ? "Root" : kind === "direct" ? "Exceptions" : kind;
@@ -1988,11 +2430,13 @@ function renderEnvironmentFocusInspector() {
     addFocusAction("Edit access", "", () => openAgentSheet(agent.id, el("env-focus-actions")));
     if (groups.length) addFocusAction("Open Agents", "quiet", () => activateTab("agents"));
   } else if (item) {
-    el("env-focus-meta").textContent = `${item.type} · ${hostForItem(item)} · version ${item.version}`;
-    el("env-focus-note").textContent = "A stored secret. The host below it is derived from the credential URL.";
+    const targets = (item.asset_ids || []).map((id) => assetById(id)).filter(Boolean);
+    el("env-focus-meta").textContent = `${item.type} · ${plural(targets.length + (item.asset_group_ids || []).length, "target", "targets")} · version ${item.version}`;
+    el("env-focus-note").textContent = "A stored secret. Its assets are aligned on the Assets tab; environment membership decides where it is authorized.";
     const groupPaths = state.groups.filter((group) => group.item_ids.includes(item.id));
     const directAgents = state.agents.filter((agent) => directItemsForAgent(agent.id).includes(item.id));
     renderFocusRelated([
+      ...targets.map((entry) => `Asset ${entry.name}`),
       ...groupPaths.map((entry) => `Group ${entry.name}`),
       ...directAgents.map((entry) => `Direct ${entry.name}`),
     ]);
@@ -2006,23 +2450,26 @@ function renderEnvironmentFocusInspector() {
         .then(() => beginCredentialEdit())
         .catch((error) => message(error.message));
     });
-  } else if (host) {
-    const items = state.items.filter((entry) => hostForItem(entry) === host);
-    el("env-focus-meta").textContent = `${plural(items.length, "credential", "credentials")} reach this host`;
-    el("env-focus-note").textContent = "A destination derived from credential URLs. It is shown here so the access path ends in something recognizable.";
-    renderFocusRelated(items.map((entry) => entry.name || entry.id));
-    if (items[0]) {
-      addFocusAction("Open credential", "", () => {
-        activateTab("credentials");
-        selectItem(items[0].id).catch((error) => message(error.message));
-      });
-    }
+  } else if (asset) {
+    const users = state.items.filter((entry) => credentialUsesAsset(entry, asset.id));
+    el("env-focus-meta").textContent = `${assetKindLabel(asset.kind)} · ${asset.address}${asset.port !== 22 && asset.kind === "host" ? `:${asset.port}` : ""}`;
+    el("env-focus-note").textContent = asset.kind === "network"
+      ? "A network is a grouping scope. It does not authorize every address in the CIDR for SSH."
+      : "A target credential. Environment membership and credential alignment decide whether an agent can reach it.";
+    renderFocusRelated(users.map((entry) => entry.name || entry.id));
+    addFocusAction("Open Assets", "", () => activateTab("assets"));
+  } else if (assetGroup) {
+    const members = assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean);
+    el("env-focus-meta").textContent = plural(members.length, "asset", "assets");
+    el("env-focus-note").textContent = "A reusable bundle of targets. Membership is a view over the assets, not a copy.";
+    renderFocusRelated(members.map((entry) => entry.name));
+    addFocusAction("Open Assets", "", () => activateTab("assets"));
   } else if (kind === "root") {
-    el("env-focus-meta").textContent = `${plural(state.agents.length, "agent", "agents")} · ${plural(state.groups.length, "group", "groups")} · ${plural(state.items.length, "credential", "credentials")}`;
-    el("env-focus-note").textContent = "The environment root. Every group, agent, credential and host is a branch below.";
+    el("env-focus-meta").textContent = `${plural(state.agents.length, "agent", "agents")} · ${plural(state.groups.length, "group", "groups")} · ${plural(state.items.length, "credential", "credentials")} · ${plural(state.assets.length, "asset", "assets")}`;
+    el("env-focus-note").textContent = "The environment root. Every group, agent, credential and asset is a branch below.";
     addFocusAction("New group", "", () => openGroupSheet(el("env-focus-actions")));
   } else {
-    el("env-focus-meta").textContent = "Select a group, agent, credential, or host.";
+    el("env-focus-meta").textContent = "Select a group, agent, credential, or asset.";
     el("env-focus-note").textContent = "The tree is the environment. Use the arrows to arrange branches; access is edited from the actions.";
   }
 }
@@ -2030,23 +2477,23 @@ function renderEnvironmentFocusInspector() {
 function renderEnvironmentFocus() {
   const container = el("env-focus-tree");
   if (!container) return;
-  const hosts = new Set(state.items.map((item) => hostForItem(item)));
   el("env-focus-agent-count").textContent = `${state.agents.length}`;
   el("env-focus-group-count").textContent = `${state.groups.length}`;
   el("env-focus-credential-count").textContent = `${state.items.length}`;
-  el("env-focus-host-count").textContent = `${hosts.size}`;
+  el("env-focus-host-count").textContent = `${state.assets.length}`;
   el("env-focus-agent-label").textContent = state.agents.length === 1 ? "agent" : "agents";
   el("env-focus-group-label").textContent = state.groups.length === 1 ? "group" : "groups";
   el("env-focus-credential-label").textContent = state.items.length === 1 ? "credential" : "credentials";
-  el("env-focus-host-label").textContent = hosts.size === 1 ? "host" : "hosts";
-  el("env-focus-empty").hidden = state.agents.length + state.groups.length + state.items.length > 0;
+  el("env-focus-host-label").textContent = state.assets.length === 1 ? "asset" : "assets";
+  el("env-focus-empty").hidden = state.agents.length + state.groups.length + state.items.length + state.assets.length > 0;
 
   const current = state.selectedEnvironment;
   const valid = current?.kind === "root"
     || (current?.kind === "group" && groupById(current.id))
     || (current?.kind === "agent" && agentById(current.id))
     || (current?.kind === "credential" && itemById(current.id))
-    || (current?.kind === "host" && hosts.has(current.id));
+    || (current?.kind === "asset" && assetById(current.id))
+    || (current?.kind === "assetgroup" && assetGroupById(current.id));
   if (!valid) {
     state.selectedEnvironment = state.groups.length
       ? { kind: "group", id: state.groups[0].id }
@@ -2061,7 +2508,7 @@ function renderEnvironmentFocus() {
     "root",
     "environment",
     "Environment",
-    `${plural(state.groups.length, "group", "groups")} · ${plural(state.agents.length, "agent", "agents")} · ${plural(state.items.length, "credential", "credentials")}`,
+    `${plural(state.groups.length, "group", "groups")} · ${plural(state.agents.length, "agent", "agents")} · ${plural(state.items.length, "credential", "credentials")} · ${plural(state.assets.length, "asset", "assets")}`,
     "root",
   );
   const children = focusList("focus:root");
@@ -2173,6 +2620,34 @@ function renderGroups() {
     `${selectableAgents.length - groupDraftAgents.size} available`;
   el("group-agent-selected-count").textContent = `${groupDraftAgents.size} selected`;
 
+  const targetEntries = [
+    ...state.assets.map((asset) => ({
+      kind: "asset",
+      id: asset.id,
+      label: assetLabel(asset),
+    })),
+    ...state.assetGroups.map((group) => ({
+      kind: "assetgroup",
+      id: group.id,
+      label: `${group.name} · asset group · ${plural(group.asset_ids.length, "asset", "assets")}`,
+    })),
+  ];
+  const selectedTargetCount = groupDraftAssets.size + groupDraftAssetGroups.size;
+  fillAssetTransferList(
+    el("group-assets-available"),
+    new Set([...groupDraftAssets, ...groupDraftAssetGroups]),
+    targetEntries,
+    el("group-asset-search").value,
+  );
+  const selectedEntries = targetEntries.filter(
+    (entry) =>
+      (entry.kind === "asset" && groupDraftAssets.has(entry.id)) ||
+      (entry.kind === "assetgroup" && groupDraftAssetGroups.has(entry.id)),
+  );
+  fillAssetSelectedList(el("group-assets-selected"), new Set(), selectedEntries);
+  el("group-asset-count").textContent = `${targetEntries.length - selectedTargetCount} available`;
+  el("group-asset-selected-count").textContent = `${selectedTargetCount} selected`;
+
   const list = el("group-list");
   list.textContent = "";
   el("group-count").textContent = `${state.groups.length} total`;
@@ -2210,7 +2685,7 @@ function renderGroups() {
     top.append(name);
     const meta = document.createElement("span");
     meta.className = "group-meta";
-    meta.textContent = `${plural(group.item_ids.length, "credential", "credentials")} · ${plural(group.agent_ids.length, "agent", "agents")}${group.can_unlock ? " · unlock group" : ""}`;
+    meta.textContent = `${plural(group.item_ids.length, "credential", "credentials")} · ${plural(group.agent_ids.length, "agent", "agents")} · ${plural((group.asset_ids || []).length + (group.asset_group_ids || []).length, "target", "targets")}${group.can_unlock ? " · unlock group" : ""}`;
 
     const chips = document.createElement("div");
     chips.className = "privilege-chips";
@@ -2537,6 +3012,8 @@ function beginGroupEdit(id, opener = null) {
   editingGroup = id;
   groupDraftItems = new Set(group.item_ids);
   groupDraftAgents = new Set(group.agent_ids);
+  groupDraftAssets = new Set(group.asset_ids || []);
+  groupDraftAssetGroups = new Set(group.asset_group_ids || []);
   state.selectedEnvironment = { kind: "group", id };
   el("group-name").value = group.name;
   el("group-unlock").checked = Boolean(group.can_unlock);
@@ -2560,6 +3037,8 @@ function resetGroupForm() {
   editingGroup = null;
   groupDraftItems = new Set();
   groupDraftAgents = new Set();
+  groupDraftAssets = new Set();
+  groupDraftAssetGroups = new Set();
   el("group-form").reset();
   el("group-access-mode").value = "brokered";
   el("group-form-title").textContent = "New access group";
@@ -2649,6 +3128,23 @@ function renderEvents() {
 function renderPolicies() {
   const list = el("policy-list");
   if (!list) return;
+  const assetSelect = el("policy-asset");
+  const currentAsset = assetSelect.value;
+  const urlAssets = state.assets.filter((asset) => asset.kind === "url");
+  assetSelect.textContent = "";
+  const legacy = document.createElement("option");
+  legacy.value = "";
+  legacy.textContent = "Legacy host/path allowlist";
+  assetSelect.append(legacy);
+  for (const asset of urlAssets) {
+    const option = document.createElement("option");
+    option.value = asset.id;
+    option.textContent = assetLabel(asset);
+    assetSelect.append(option);
+  }
+  if ([...assetSelect.options].some((option) => option.value === currentAsset)) {
+    assetSelect.value = currentAsset;
+  }
   list.textContent = "";
   const routes = state.policies.filter((policy) => policy.mode === "proxy");
   el("policy-empty").hidden = routes.length > 0;
@@ -2664,9 +3160,12 @@ function renderPolicies() {
     const meta = document.createElement("span");
     meta.className = "group-meta";
     const proxy = policy.proxy || {};
+    const asset = proxy.asset_id ? assetById(proxy.asset_id) : null;
     const hosts = proxy.allowed_hosts?.length ? proxy.allowed_hosts.join(", ") : "no hosts";
     const paths = proxy.allowed_paths?.length ? proxy.allowed_paths.join(", ") : "all paths";
-    meta.textContent = `${hosts} · ${paths}`;
+    meta.textContent = asset
+      ? `URL asset · ${assetLabel(asset)}`
+      : `${hosts} · ${paths}`;
     body.append(title, meta);
     row.append(body);
     list.append(row);
@@ -2734,41 +3233,11 @@ async function selectItem(id) {
 function syncSshFields() {
   const type = el("item-type").value;
   const ssh = type === "ssh";
-  const sshCapable = ssh || type === "password";
   show("ssh-key-panel", ssh);
-  show("ssh-policy-panel", sshCapable);
   el("item-secret-label").textContent = ssh ? "Private key" : "Secret";
   el("item-secret").placeholder = ssh
     ? "Generate a key, or paste an existing OpenSSH private key"
     : "";
-}
-
-function splitList(value) {
-  return String(value || "")
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-function sshPolicyFromForm() {
-  const allowedHosts = splitList(el("item-ssh-hosts").value);
-  const allowedUsers = splitList(el("item-ssh-users").value);
-  const allowedCommands = String(el("item-ssh-commands").value || "")
-    .split("\n")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-  if (!allowedHosts.length && !allowedUsers.length && !allowedCommands.length) return null;
-  return {
-    allowed_hosts: allowedHosts,
-    allowed_users: allowedUsers,
-    allowed_commands: allowedCommands,
-  };
-}
-
-function fillSshPolicy(policy) {
-  el("item-ssh-hosts").value = policy?.allowed_hosts?.join(", ") || "";
-  el("item-ssh-users").value = policy?.allowed_users?.join(", ") || "";
-  el("item-ssh-commands").value = policy?.allowed_commands?.join("\n") || "";
 }
 
 function resetCredentialForm() {
@@ -2779,7 +3248,6 @@ function resetCredentialForm() {
   el("credential-submit").textContent = "Add credential";
   el("cancel-edit-credential").hidden = true;
   el("item-public-key").value = "";
-  fillSshPolicy(null);
   syncSshFields();
 }
 
@@ -2795,7 +3263,6 @@ async function beginCredentialEdit() {
   el("item-notes").value = data.item.notes || "";
   el("item-secret").value = data.secret;
   el("item-public-key").value = data.item.public_key || "";
-  fillSshPolicy(data.item.ssh_policy);
   syncSshFields();
   el("credential-form-title").textContent = "Edit credential";
   el("credential-submit").textContent = "Save changes";
@@ -2836,13 +3303,6 @@ async function revealSelected() {
     const dd = document.createElement("dd");
     dd.className = "public-key";
     dd.textContent = data.item.public_key;
-    el("detail-fields").append(dt, dd);
-  }
-  if (data.item.ssh_policy) {
-    const dt = document.createElement("dt");
-    dt.textContent = "Use-only SSH";
-    const dd = document.createElement("dd");
-    dd.textContent = `${data.item.ssh_policy.allowed_hosts.join(", ")} · ${data.item.ssh_policy.allowed_users.join(", ")} · ${data.item.ssh_policy.allowed_commands.join(", ")}`;
     el("detail-fields").append(dt, dd);
   }
   if (data.secret_encoding === "base64") {
@@ -3044,7 +3504,6 @@ el("create-form").addEventListener("submit", async (event) => {
         notes: el("item-notes").value || null,
         secret: el("item-secret").value,
         public_key: el("item-public-key").value.trim() || null,
-        ssh_policy: sshPolicyFromForm(),
       }),
     });
     resetCredentialForm();
@@ -3339,6 +3798,118 @@ el("backup-run").addEventListener("click", async () => {
   }
 });
 
+el("asset-kind").addEventListener("change", syncAssetFields);
+el("asset-search").addEventListener("input", renderAssets);
+el("alignment-item").addEventListener("change", loadAlignmentSelection);
+
+el("asset-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const port = Number(el("asset-port").value) || 0;
+  const payload = {
+    name: el("asset-name").value,
+    kind: el("asset-kind").value,
+    address: el("asset-address").value,
+    port: el("asset-kind").value === "host" ? port : 0,
+    notes: el("asset-notes").value || null,
+  };
+  try {
+    const editing = Boolean(editingAsset);
+    await api(editingAsset ? `/api/assets/${editingAsset}` : "/api/assets", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    resetAssetForm();
+    await loadManagement();
+    message(editing ? "Asset updated." : "Asset added.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+
+el("asset-cancel").addEventListener("click", resetAssetForm);
+el("asset-delete").addEventListener("click", async () => {
+  if (!editingAsset) return;
+  const asset = assetById(editingAsset);
+  if (!confirm(`Delete ${asset?.name || "this asset"}? Credential and environment alignments to it are removed.`)) {
+    return;
+  }
+  try {
+    await api(`/api/assets/${editingAsset}/delete`, { method: "POST" });
+    resetAssetForm();
+    await loadManagement();
+    message("Asset deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+
+el("asset-group-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const assetIds = [...document.querySelectorAll("#asset-group-members input:checked")].map(
+    (input) => input.value,
+  );
+  const payload = {
+    name: el("asset-group-name").value,
+    description: el("asset-group-description").value || null,
+    asset_ids: assetIds,
+  };
+  try {
+    await api(editingAssetGroup ? `/api/asset-groups/${editingAssetGroup}` : "/api/asset-groups", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const editing = Boolean(editingAssetGroup);
+    resetAssetGroupForm();
+    await loadManagement();
+    message(editing ? "Asset group updated." : "Asset group added.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+
+el("asset-group-cancel").addEventListener("click", resetAssetGroupForm);
+el("asset-group-delete").addEventListener("click", async () => {
+  if (!editingAssetGroup) return;
+  const group = assetGroupById(editingAssetGroup);
+  if (!confirm(`Delete ${group?.name || "this asset group"}? Environment and credential references to it are removed.`)) {
+    return;
+  }
+  try {
+    await api(`/api/asset-groups/${editingAssetGroup}/delete`, { method: "POST" });
+    resetAssetGroupForm();
+    await loadManagement();
+    message("Asset group deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+
+el("alignment-save").addEventListener("click", async () => {
+  const itemId = el("alignment-item").value;
+  if (!itemId) {
+    message("Choose a credential first.", "error");
+    return;
+  }
+  const assetIds = [...document.querySelectorAll("#alignment-assets input:checked")].map(
+    (input) => input.value,
+  );
+  const assetGroupIds = [...document.querySelectorAll("#alignment-groups input:checked")].map(
+    (input) => input.value,
+  );
+  try {
+    await api(`/api/items/${itemId}/assets`, {
+      method: "POST",
+      body: JSON.stringify({ asset_ids: assetIds, asset_group_ids: assetGroupIds }),
+    });
+    await loadItems();
+    message("Alignments saved.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+
 el("group-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
@@ -3348,6 +3919,8 @@ el("group-form").addEventListener("submit", async (event) => {
     access_mode: el("group-access-mode").value,
     item_ids: [...groupDraftItems],
     agent_ids: [...groupDraftAgents],
+    asset_ids: [...groupDraftAssets],
+    asset_group_ids: [...groupDraftAssetGroups],
   };
   const editing = editingGroup;
   try {
@@ -3480,6 +4053,7 @@ document.addEventListener("keydown", (event) => {
 
 el("group-item-search").addEventListener("input", renderGroups);
 el("group-agent-search").addEventListener("input", renderGroups);
+el("group-asset-search").addEventListener("input", renderGroups);
 
 el("group-schedule-edit").addEventListener("click", () => {
   if (editingGroup) beginGroupSchedule(editingGroup);
@@ -3519,6 +4093,7 @@ el("policy-form").addEventListener("submit", async (event) => {
         agent_id: el("policy-agent").value,
         item_id: el("policy-item").value,
         mode: "proxy",
+        asset_id: el("policy-asset").value || null,
         allowed_hosts: split(el("policy-hosts").value),
         allowed_paths: split(el("policy-paths").value),
         proxy_header: el("policy-header").value || null,

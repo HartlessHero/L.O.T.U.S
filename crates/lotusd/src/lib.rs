@@ -33,8 +33,8 @@ use tokio::net::{TcpListener, UnixStream};
 use tower::ServiceExt;
 
 use lotus_core::{
-    ActorType, AgentAccessMode, AgentAuthProof, AgentKey, AgentStatus, AgentUnlockMode, AuditLog,
-    BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, Grant, GrantMode,
+    ActorType, AgentAccessMode, AgentAuthProof, AgentKey, AgentStatus, AgentUnlockMode, AssetKind,
+    AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, Grant, GrantMode,
     GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
     ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
     SignedRedeemRequest, Store, StoreError, Surface, UseMode, VaultKey, create_bundle,
@@ -404,6 +404,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/items/{id}", post(update_item))
         .route("/api/items/{id}/delete", post(delete_item))
         .route("/api/items/{id}/reveal", post(reveal_item))
+        .route(
+            "/api/items/{id}/assets",
+            get(get_item_assets).post(set_item_assets),
+        )
+        .route("/api/assets", get(list_assets).post(create_asset))
+        .route("/api/assets/{id}", post(update_asset))
+        .route("/api/assets/{id}/delete", post(delete_asset))
+        .route(
+            "/api/asset-groups",
+            get(list_asset_groups).post(create_asset_group),
+        )
+        .route("/api/asset-groups/{id}", post(update_asset_group))
+        .route("/api/asset-groups/{id}/delete", post(delete_asset_group))
         .route("/api/ssh/generate", post(generate_ssh_key))
         .route("/api/agents", get(list_agents).post(enroll_agent))
         .route("/api/enrollments", get(list_enrollments))
@@ -1376,14 +1389,23 @@ async fn list_items(
     let items: Vec<Value> = summaries
         .into_iter()
         .map(|item| {
-            let (name, host, has_use_policy) = inner
+            let (name, host, has_asset_alignment, asset_ids, asset_group_ids) = inner
                 .store
                 .get_item(vault, &item.id)
                 .map(|stored| {
+                    let (asset_ids, asset_group_ids) = inner
+                        .store
+                        .credential_asset_links(&item.id)
+                        .unwrap_or_default();
                     (
                         stored.payload.name,
                         item_host(stored.payload.url.as_deref()),
-                        stored.payload.ssh_policy.is_some(),
+                        inner
+                            .store
+                            .item_has_asset_alignment(&item.id)
+                            .unwrap_or(false),
+                        asset_ids,
+                        asset_group_ids,
                     )
                 })
                 .unwrap_or_default();
@@ -1392,7 +1414,9 @@ async fn list_items(
                 "name": name,
                 "type": item.item_type.as_str(),
                 "use_modes": item.item_type.use_modes(),
-                "has_use_policy": has_use_policy,
+                "has_asset_alignment": has_asset_alignment,
+                "asset_ids": asset_ids,
+                "asset_group_ids": asset_group_ids,
                 "host": host,
                 "version": item.version,
                 "created_at": item.created_at,
@@ -1416,6 +1440,19 @@ fn item_host(raw: Option<&str>) -> Option<String> {
     parsed.host_str().map(str::to_owned)
 }
 
+/// A URL asset's path is a prefix boundary, not a string prefix: `/v1` allows
+/// `/v1` and `/v1/items`, but not `/v10`.
+fn proxy_path_in_scope(prefix: &str, path: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[derive(Deserialize)]
 struct ItemRequest {
     #[serde(rename = "type")]
@@ -1431,8 +1468,6 @@ struct ItemRequest {
     #[serde(default)]
     public_key: Option<String>,
     #[serde(default)]
-    ssh_policy: Option<lotus_core::SshPolicy>,
-    #[serde(default)]
     canary: Option<bool>,
 }
 
@@ -1441,14 +1476,6 @@ impl ItemRequest {
         if self.name.trim().is_empty() {
             return Err(api_error(StatusCode::BAD_REQUEST, "name is required"));
         }
-        let ssh_policy = match self.ssh_policy.clone() {
-            Some(policy) => Some(
-                policy
-                    .normalized()
-                    .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid SSH use policy"))?,
-            ),
-            None => None,
-        };
         Ok(ItemPayload {
             name: self.name.clone(),
             username: self.username.clone(),
@@ -1456,7 +1483,6 @@ impl ItemRequest {
             notes: self.notes.clone(),
             secret: self.secret.as_bytes().to_vec(),
             public_key: self.public_key.clone(),
-            ssh_policy,
             canary: self.canary.unwrap_or(false),
         })
     }
@@ -1515,12 +1541,6 @@ async fn create_item(
 
     let item_type = request.kind()?;
     let payload = request.payload()?;
-    if payload.ssh_policy.is_some() && !item_type.supports_use_mode(UseMode::SshExec) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "SSH use policy is only valid for login or SSH key credentials",
-        ));
-    }
     let id = ItemId::random().map_err(|error| internal(&error))?;
     let target = format!("item:{}", id.to_hex());
     audit_optional(
@@ -1633,6 +1653,10 @@ async fn reveal_item(
         .store
         .get_item(vault, &id)
         .map_err(|error| internal(&error))?;
+    let (asset_ids, asset_group_ids) = inner
+        .store
+        .credential_asset_links(&id)
+        .map_err(|error| internal(&error))?;
 
     let (secret, encoding) = match String::from_utf8(stored.payload.secret.clone()) {
         Ok(text) => (text, "utf8"),
@@ -1651,7 +1675,8 @@ async fn reveal_item(
             "url": stored.payload.url,
             "notes": stored.payload.notes,
             "public_key": stored.payload.public_key,
-            "ssh_policy": stored.payload.ssh_policy,
+            "asset_ids": asset_ids,
+            "asset_group_ids": asset_group_ids,
         },
         "secret": secret,
         "secret_encoding": encoding,
@@ -1724,6 +1749,38 @@ struct GroupRequest {
     item_ids: Vec<String>,
     #[serde(default)]
     agent_ids: Vec<String>,
+    #[serde(default)]
+    asset_ids: Vec<String>,
+    #[serde(default)]
+    asset_group_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct AssetRequest {
+    name: String,
+    kind: String,
+    address: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AssetGroupRequest {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    asset_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ItemAssetsRequest {
+    #[serde(default)]
+    asset_ids: Vec<String>,
+    #[serde(default)]
+    asset_group_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1763,6 +1820,8 @@ struct PolicyRequest {
     high_risk: bool,
     #[serde(default)]
     allow_redeem: bool,
+    #[serde(default)]
+    asset_id: Option<String>,
     #[serde(default)]
     allowed_hosts: Vec<String>,
     #[serde(default)]
@@ -2470,6 +2529,265 @@ fn group_store_error(error: StoreError) -> ApiError {
     }
 }
 
+fn asset_store_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::InvalidAsset(reason) => api_error(
+            StatusCode::BAD_REQUEST,
+            format_static("invalid asset: ", reason),
+        ),
+        StoreError::AssetExists => api_error(StatusCode::CONFLICT, "asset already exists"),
+        StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "asset not found"),
+        other => internal(&other),
+    }
+}
+
+fn format_static(prefix: &'static str, value: &'static str) -> &'static str {
+    match (prefix, value) {
+        ("invalid asset: ", "name") => "invalid asset name",
+        ("invalid asset: ", "group name") => "invalid asset group name",
+        ("invalid asset: ", "host address") => "invalid host address",
+        ("invalid asset: ", "network CIDR") => "invalid network CIDR",
+        ("invalid asset: ", "URL address") => "invalid URL address",
+        _ => "invalid asset",
+    }
+}
+
+async fn list_assets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let assets = inner.store.list_assets().map_err(asset_store_error)?;
+    Ok(Json(json!({ "assets": assets })).into_response())
+}
+
+async fn create_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AssetRequest>,
+) -> Result<Response, ApiError> {
+    let kind = AssetKind::parse(&request.kind)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid asset kind"))?;
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let asset = inner
+        .store
+        .create_asset(
+            &request.name,
+            kind,
+            &request.address,
+            request.port,
+            request.notes.as_deref(),
+        )
+        .map_err(asset_store_error)?;
+    audit_optional(
+        &mut inner,
+        "asset.create",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("asset:{}", asset.id)),
+    )?;
+    Ok((StatusCode::CREATED, Json(json!({ "asset": asset }))).into_response())
+}
+
+async fn update_asset(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<AssetRequest>,
+) -> Result<Response, ApiError> {
+    let kind = AssetKind::parse(&request.kind)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid asset kind"))?;
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let asset = inner
+        .store
+        .update_asset(
+            &id,
+            &request.name,
+            kind,
+            &request.address,
+            request.port,
+            request.notes.as_deref(),
+        )
+        .map_err(asset_store_error)?;
+    audit_optional(
+        &mut inner,
+        "asset.update",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("asset:{}", asset.id)),
+    )?;
+    Ok(Json(json!({ "asset": asset })).into_response())
+}
+
+async fn delete_asset(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner.store.delete_asset(&id).map_err(asset_store_error)?;
+    audit_optional(
+        &mut inner,
+        "asset.delete",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("asset:{id}")),
+    )?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn list_asset_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let groups = inner.store.list_asset_groups().map_err(asset_store_error)?;
+    Ok(Json(json!({ "asset_groups": groups })).into_response())
+}
+
+async fn create_asset_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AssetGroupRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let group = inner
+        .store
+        .create_asset_group(
+            &request.name,
+            request.description.as_deref(),
+            &request.asset_ids,
+        )
+        .map_err(asset_store_error)?;
+    audit_optional(
+        &mut inner,
+        "asset.group.create",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("assetgroup:{}", group.id)),
+    )?;
+    Ok((StatusCode::CREATED, Json(json!({ "asset_group": group }))).into_response())
+}
+
+async fn update_asset_group(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<AssetGroupRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let group = inner
+        .store
+        .update_asset_group(
+            &id,
+            &request.name,
+            request.description.as_deref(),
+            &request.asset_ids,
+        )
+        .map_err(asset_store_error)?;
+    audit_optional(
+        &mut inner,
+        "asset.group.update",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("assetgroup:{}", group.id)),
+    )?;
+    Ok(Json(json!({ "asset_group": group })).into_response())
+}
+
+async fn delete_asset_group(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .delete_asset_group(&id)
+        .map_err(asset_store_error)?;
+    audit_optional(
+        &mut inner,
+        "asset.group.delete",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("assetgroup:{id}")),
+    )?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn get_item_assets(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let item_id =
+        ItemId::from_hex(&id).map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad item id"))?;
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let (asset_ids, asset_group_ids) = inner
+        .store
+        .credential_asset_links(&item_id)
+        .map_err(asset_store_error)?;
+    Ok(Json(json!({
+        "item_id": item_id.to_hex(),
+        "asset_ids": asset_ids,
+        "asset_group_ids": asset_group_ids,
+    }))
+    .into_response())
+}
+
+async fn set_item_assets(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<ItemAssetsRequest>,
+) -> Result<Response, ApiError> {
+    let item_id =
+        ItemId::from_hex(&id).map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad item id"))?;
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .set_credential_assets(&item_id, &request.asset_ids, &request.asset_group_ids)
+        .map_err(asset_store_error)?;
+    audit_optional(
+        &mut inner,
+        "item.assets",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("item:{}", item_id.to_hex())),
+    )?;
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
 async fn list_events(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2566,6 +2884,8 @@ async fn create_group(
             access_mode,
             &item_ids,
             &request.agent_ids,
+            &request.asset_ids,
+            &request.asset_group_ids,
         )
         .map_err(group_store_error)?;
     if request.can_unlock {
@@ -2620,6 +2940,8 @@ async fn update_group(
             access_mode,
             &item_ids,
             &request.agent_ids,
+            &request.asset_ids,
+            &request.asset_group_ids,
         )
         .map_err(group_store_error)?;
     if request.can_unlock {
@@ -2841,13 +3163,21 @@ async fn set_policy(
         } else {
             request.allowed_methods.clone()
         };
-        if request.allowed_hosts.is_empty() || request.allowed_paths.is_empty() {
+        let asset_id = request
+            .asset_id
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if asset_id.is_none()
+            && (request.allowed_hosts.is_empty() || request.allowed_paths.is_empty())
+        {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                "proxy host and path allowlists required",
+                "choose a URL asset or provide a host and path allowlist",
             ));
         }
         Some(ProxyPolicy {
+            asset_id,
             allowed_hosts: request.allowed_hosts.clone(),
             allowed_paths: request.allowed_paths.clone(),
             allowed_methods: methods,
@@ -2874,6 +3204,15 @@ async fn set_policy(
                 StatusCode::BAD_REQUEST,
                 "proxy mode is not supported for this credential type",
             ));
+        }
+        if let Some(asset_id) = proxy.as_ref().and_then(|policy| policy.asset_id.as_deref()) {
+            let asset = inner.store.get_asset(asset_id).map_err(asset_store_error)?;
+            if asset.kind != AssetKind::Url {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "proxy routes require a URL asset",
+                ));
+            }
         }
     }
     let action = {
@@ -3640,6 +3979,10 @@ async fn agent_items(
             {
                 continue;
             }
+            let assets = inner
+                .store
+                .assets_for_agent_item(&agent_id, &id)
+                .map_err(|error| internal(&error))?;
             rows.push(json!({
                 "id": item.id.to_hex(),
                 "type": item.item_type.as_str(),
@@ -3650,6 +3993,7 @@ async fn agent_items(
                 "mode": policy.mode.as_str(),
                 "high_risk": policy.high_risk,
                 "policy_version": policy.version,
+                "assets": assets,
             }));
         }
         rows
@@ -4153,7 +4497,13 @@ async fn agent_request(
         )?;
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
-    if request.mode == GrantMode::Grant && item.payload.ssh_policy.is_none() {
+    if request.mode == GrantMode::Grant
+        && !(item.item_type.supports_use_mode(UseMode::SshExec)
+            && inner
+                .store
+                .item_has_asset_alignment(&item_id)
+                .map_err(|error| internal(&error))?)
+    {
         let allowed = inner
             .store
             .effective_allow_redeem(&agent_id, &item_id, policy.allow_redeem)
@@ -4381,17 +4731,6 @@ async fn agent_redeem(
         .store
         .get_item(vault, &item_id)
         .map_err(|error| internal(&error))?;
-    if item.payload.ssh_policy.is_some() {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.redeem",
-            Decision::Deny,
-            Some("use_only"),
-            Some(format!("item:{}", item_id.to_hex())),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-    }
     let (secret, encoding) = match String::from_utf8(item.payload.secret.clone()) {
         Ok(text) => (text, "utf8"),
         Err(_) => (URL_SAFE_NO_PAD.encode(&item.payload.secret), "base64"),
@@ -4409,6 +4748,7 @@ async fn agent_redeem(
 #[derive(serde::Serialize)]
 struct ExecutorRequest<'a> {
     host: &'a str,
+    port: u16,
     user: &'a str,
     command: &'a [String],
     secret: &'a str,
@@ -4437,6 +4777,7 @@ struct ExecutorResponse {
 struct PreparedExec {
     exec_socket: PathBuf,
     host: String,
+    port: u16,
     user: String,
     command: Vec<String>,
     secret: String,
@@ -4454,6 +4795,7 @@ async fn agent_exec(
     let prepared = prepare_agent_exec(&state, &headers, signed)?;
     let executor_request = ExecutorRequest {
         host: &prepared.host,
+        port: prepared.port,
         user: &prepared.user,
         command: &prepared.command,
         secret: &prepared.secret,
@@ -4584,28 +4926,61 @@ fn prepare_agent_exec(
         Some(auth) => auth,
         None => return Err(api_error(StatusCode::FORBIDDEN, "request denied")),
     };
-    let Some(ssh_policy) = item.payload.ssh_policy.clone() else {
+    let asset_id = request.asset_id.trim().to_owned();
+    if asset_id.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "asset_id is required"));
+    }
+    if !inner
+        .store
+        .access_asset_allows(&agent_id, &item_id, &asset_id)
+        .map_err(|error| internal(&error))?
+    {
         audit_agent(
             &mut inner,
             &agent_id,
             "exec.request",
             Decision::Deny,
-            Some("no_use_policy"),
-            Some(format!("item:{}", item_id.to_hex())),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-    };
-    if !ssh_policy.allows(&request.host, &request.user, &request.command) {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "exec.request",
-            Decision::Deny,
-            Some("use_policy"),
-            Some(format!("host:{}", request.host)),
+            Some("asset"),
+            Some(format!("asset:{asset_id}")),
         )?;
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
+    let asset = inner
+        .store
+        .get_asset(&asset_id)
+        .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+    if asset.kind != AssetKind::Host {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("asset_kind"),
+            Some(format!("asset:{asset_id}")),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    let Some(user) = item
+        .payload
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty())
+    else {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some("username"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "SSH credential has no username",
+        ));
+    };
+    let user = user.to_owned();
 
     let grant = inner
         .store
@@ -4649,13 +5024,17 @@ fn prepare_agent_exec(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
+    let asset_ref: String = asset_id.chars().take(12).collect();
     audit_agent(
         &mut inner,
         &agent_id,
         "exec.request",
         Decision::Allow,
         Some("grant"),
-        Some(format!("item:{}:cmd:{command_hash}", item_id.to_hex())),
+        Some(format!(
+            "asset:{asset_ref}:item:{}:cmd:{command_hash}",
+            item_id.to_hex()
+        )),
     )?;
     let grant = inner
         .store
@@ -4665,8 +5044,9 @@ fn prepare_agent_exec(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "secret is not text"))?;
     Ok(PreparedExec {
         exec_socket: state.exec_socket.as_ref().clone(),
-        host: request.host,
-        user: request.user,
+        host: asset.address,
+        port: asset.port,
+        user,
         command: request.command,
         secret,
         auth,
@@ -4884,35 +5264,95 @@ async fn agent_proxy(
             Some(port) => format!("{host}:{port}"),
             None => host.to_owned(),
         };
-        if !proxy
-            .allowed_hosts
-            .iter()
-            .any(|allowed| allowed == host || allowed == &authority)
-        {
-            audit_agent(
-                &mut inner,
-                &agent_id,
-                "proxy.deny",
-                Decision::Deny,
-                Some("host"),
-                Some(format!("item:{}", item_id.to_hex())),
-            )?;
-            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-        }
-        if !proxy
-            .allowed_paths
-            .iter()
-            .any(|allowed| url.path().starts_with(allowed))
-        {
-            audit_agent(
-                &mut inner,
-                &agent_id,
-                "proxy.deny",
-                Decision::Deny,
-                Some("path"),
-                Some(format!("item:{}", item_id.to_hex())),
-            )?;
-            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        if let Some(asset_id) = proxy.asset_id.as_deref() {
+            if !inner
+                .store
+                .access_asset_allows(&agent_id, &item_id, asset_id)
+                .map_err(|error| internal(&error))?
+            {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.deny",
+                    Decision::Deny,
+                    Some("asset"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            let asset = inner
+                .store
+                .get_asset(asset_id)
+                .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+            if asset.kind != AssetKind::Url {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.deny",
+                    Decision::Deny,
+                    Some("asset_kind"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            let base = reqwest::Url::parse(&asset.address)
+                .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+            if url.scheme() != base.scheme()
+                || url.host_str() != base.host_str()
+                || url.port_or_known_default() != base.port_or_known_default()
+            {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.deny",
+                    Decision::Deny,
+                    Some("asset_origin"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            if !proxy_path_in_scope(base.path(), url.path()) {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.deny",
+                    Decision::Deny,
+                    Some("asset_path"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+        } else {
+            if !proxy
+                .allowed_hosts
+                .iter()
+                .any(|allowed| allowed == host || allowed == &authority)
+            {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.deny",
+                    Decision::Deny,
+                    Some("host"),
+                    Some(format!("item:{}", item_id.to_hex())),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            if !proxy
+                .allowed_paths
+                .iter()
+                .any(|allowed| url.path().starts_with(allowed))
+            {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.deny",
+                    Decision::Deny,
+                    Some("path"),
+                    Some(format!("item:{}", item_id.to_hex())),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
         }
         if signed
             .request
@@ -5591,6 +6031,16 @@ mod tests {
     }
 
     #[test]
+    fn url_asset_paths_are_boundary_matched() {
+        assert!(proxy_path_in_scope("/", "/anything"));
+        assert!(proxy_path_in_scope("/v1", "/v1"));
+        assert!(proxy_path_in_scope("/v1/", "/v1/items"));
+        assert!(proxy_path_in_scope("/v1/", "/v1"));
+        assert!(!proxy_path_in_scope("/v1", "/v10"));
+        assert!(!proxy_path_in_scope("/v1", "/v2/items"));
+    }
+
+    #[test]
     fn backup_schedule_uses_its_timezone() {
         use chrono::TimeZone;
         let after = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
@@ -5802,7 +6252,6 @@ mod tests {
             notes: None,
             secret: b"test-secret".to_vec(),
             public_key: None,
-            ssh_policy: None,
             canary: false,
         };
 
@@ -6822,12 +7271,8 @@ mod tests {
                 Some(json!({
                     "type": "password",
                     "name": "Exec item",
-                    "secret": "exec-secret",
-                    "ssh_policy": {
-                        "allowed_hosts": ["service.example"],
-                        "allowed_users": ["admin"],
-                        "allowed_commands": ["id"]
-                    }
+                    "username": "admin",
+                    "secret": "exec-secret"
                 })),
             ),
             &cookie,
@@ -6836,6 +7281,39 @@ mod tests {
         let response = gui.clone().oneshot(create).await.expect("create");
         assert_eq!(response.status(), StatusCode::CREATED);
         let item_id = body(response).await["id"].as_str().expect("id").to_owned();
+
+        let create_asset = authed(
+            request(
+                Method::POST,
+                "/api/assets",
+                Some(json!({
+                    "name": "service.example",
+                    "kind": "host",
+                    "address": "service.example",
+                    "port": 22
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(create_asset).await.expect("asset");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let asset_id = body(response).await["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+
+        let align = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{item_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(align).await.expect("align");
+        assert_eq!(response.status(), StatusCode::OK);
 
         let enroll = authed(
             request(
@@ -6852,6 +7330,23 @@ mod tests {
         let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
         let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
         let agent_key = AgentKey::from_seed(&seed).unwrap();
+
+        let create_group = authed(
+            request(
+                Method::POST,
+                "/api/groups",
+                Some(json!({
+                    "name": "Exec environment",
+                    "item_ids": [item_id],
+                    "agent_ids": [agent_id],
+                    "asset_ids": [asset_id]
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(create_group).await.expect("group");
+        assert_eq!(response.status(), StatusCode::CREATED);
 
         let policy = authed(
             request(
@@ -6903,8 +7398,7 @@ mod tests {
             agent_id: agent_id.clone(),
             item_id,
             grant_id,
-            host: "service.example".into(),
-            user: "admin".into(),
+            asset_id,
             command: vec!["id".into()],
             nonce: "exec-replay-nonce".into(),
             issued_at: now_unix().expect("clock"),
@@ -7125,44 +7619,9 @@ mod tests {
             "list body: {list_body}"
         );
         assert_eq!(
-            list_body["items"][0]["has_use_policy"], false,
-            "a password item without an ssh_policy must not claim a use-only path"
+            list_body["items"][0]["has_asset_alignment"], false,
+            "a credential without a target alignment must not claim a brokered path"
         );
-
-        let create_use_only = authed(
-            request(
-                Method::POST,
-                "/api/items",
-                Some(json!({
-                    "type": "ssh",
-                    "name": "Use only",
-                    "secret": "not-a-real-key",
-                    "ssh_policy": {
-                        "allowed_hosts": ["target.example"],
-                        "allowed_users": ["admin"],
-                        "allowed_commands": ["id"]
-                    }
-                })),
-            ),
-            &cookie,
-            &csrf,
-        );
-        let response = app
-            .clone()
-            .oneshot(create_use_only)
-            .await
-            .expect("use-only");
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let list = add_header(request(Method::GET, "/api/items", None), "cookie", &cookie);
-        let response = app.clone().oneshot(list).await.expect("use-only list");
-        let use_only_list = body(response).await;
-        let use_only = use_only_list["items"]
-            .as_array()
-            .expect("items")
-            .iter()
-            .find(|item| item["name"] == "Use only")
-            .expect("use-only item");
-        assert_eq!(use_only["has_use_policy"], true);
 
         let reveal = authed(
             request(Method::POST, &format!("/api/items/{item_id}/reveal"), None),
@@ -7694,6 +8153,195 @@ mod tests {
             .await
             .expect("proxy replay");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn agent_proxy_uses_a_url_asset_and_environment_access() {
+        use lotus_core::agent::{AgentRequest, GrantMode, ProxyRequest};
+        use lotus_core::{SignedAgentRequest, SignedProxyRequest};
+
+        async fn proxy_echo(headers: HeaderMap) -> Json<Value> {
+            let secret = headers
+                .get("x-test-secret")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            Json(json!({"seen": secret}))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let app = Router::new().route("/echo", post(proxy_echo));
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+
+        let item = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "token",
+                    "name": "Asset proxy item",
+                    "secret": "asset-proxy-secret"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(item).await.expect("item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"].as_str().expect("id").to_owned();
+
+        let asset = authed(
+            request(
+                Method::POST,
+                "/api/assets",
+                Some(json!({
+                    "name": "Echo API",
+                    "kind": "url",
+                    "address": format!("http://127.0.0.1:{}/echo", address.port())
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(asset).await.expect("asset");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let asset_id = body(response).await["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+
+        let align = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{item_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(align).await.expect("align").status(),
+            StatusCode::OK
+        );
+
+        let enroll = authed(
+            request(
+                Method::POST,
+                "/api/agents",
+                Some(json!({"name": "asset-proxy-agent"})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(enroll).await.expect("enroll");
+        let enrolled = body(response).await;
+        let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
+        let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
+        let agent_key = AgentKey::from_seed(&seed).unwrap();
+
+        let group = authed(
+            request(
+                Method::POST,
+                "/api/groups",
+                Some(json!({
+                    "name": "Asset proxy environment",
+                    "access_mode": "brokered",
+                    "item_ids": [item_id],
+                    "agent_ids": [agent_id],
+                    "asset_ids": [asset_id]
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(group).await.expect("group");
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": item_id,
+                    "mode": "proxy",
+                    "asset_id": asset_id,
+                    "allowed_methods": ["POST"],
+                    "proxy_header": "x-test-secret"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(policy).await.expect("policy").status(),
+            StatusCode::OK
+        );
+
+        let request_grant = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Proxy,
+            purpose: "asset proxy test".into(),
+            ttl_s: 60,
+            nonce: "asset-proxy-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedAgentRequest {
+            signature: agent_key.sign(&request_grant).unwrap(),
+            request: request_grant,
+        };
+        let post_agent = |path: &str, body: Value| {
+            add_header(
+                request(Method::POST, path, Some(body)),
+                "x-lotus-agent",
+                &agent_id,
+            )
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(signed)))
+            .await
+            .expect("grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned();
+
+        let proxy_request = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id,
+            method: "POST".into(),
+            url: format!("http://127.0.0.1:{}/echo", address.port()),
+            body: Some("hello".into()),
+            nonce: "asset-proxy-call".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_proxy = SignedProxyRequest {
+            signature: agent_key.sign(&proxy_request).unwrap(),
+            request: proxy_request,
+        };
+        let response = agent_api
+            .oneshot(post_agent("/agent/proxy", json!(signed_proxy)))
+            .await
+            .expect("proxy");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            body(response).await["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("asset-proxy-secret")
+        );
     }
 
     #[tokio::test]

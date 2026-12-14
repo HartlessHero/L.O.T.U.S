@@ -255,7 +255,7 @@ Three modes per item, per agent:
 - **Grant** — value released for a TTL and a use count, then revoked. Suitable for
   interactive use where the agent must hold the secret.
 - **Proxy** — the agent never receives the value; the daemon attaches it to an outbound request
-  to an allowlisted host and path. The only mode that remains safe when the agent is fully
+  to an authorized URL asset. The only mode that remains safe when the agent is fully
   compromised.
 
 Supporting controls:
@@ -287,17 +287,31 @@ Supporting controls:
 - Rate limits per agent and per item; repeated denials raise an alert.
 - Canary items: fake credentials that no legitimate workflow needs. Any read is an incident.
 
-### Use-only SSH
+### Brokered SSH and assets
 
-An `ssh` or `password` item may carry an `ssh_policy`. While that policy is present, the agent
-cannot redeem the credential; it must call `ssh_exec` with a host, user and command. The daemon
-checks the signed `ExecRequest`, including its `issued_at` and nonce, before spending a one-use
-grant, and matches the host, user and **exact argv** against the policy. An allow entry for
-`cat /var/log/app` does not permit `cat /var/log/app /etc/shadow`. The daemon passes the item's
-explicit authentication kind (`ssh_key` or `password`) to `lotus-exec`; the executor does not sniff
-the secret for a PEM header. `lotus-exec` runs the command with pinned `known_hosts`, no local
-shell, a capped output and a timeout that kills the local process group. A timed-out remote
-command may continue on the target; the executor cannot reliably terminate it.
+Authorization is **agent + credential + asset inside an environment**, never a command allowlist.
+An asset is a `host` (exact address and port), a `network` (CIDR selector), or a `url` (HTTP/HTTPS
+origin plus an optional path prefix). A credential may align to many assets and asset groups;
+alignment says what the credential can open. An environment authorizes agents, credentials and
+assets; the target is reachable only when all four edges exist, and removing any edge closes the
+path immediately. A network asset is a grouping scope, not automatic SSH access to every address
+in the CIDR.
+
+For an SSH or password credential, the agent cannot redeem the secret; it calls `ssh_exec` with
+an `asset_id` and a command. The daemon checks the signed `ExecRequest`, including its `issued_at`
+and nonce, before spending a one-use grant, then verifies `access_asset_allows(agent, item, asset)`.
+The asset must be a host; its address and port become the destination, and the credential supplies
+the username and authentication kind. Command arguments are data after the destination: the daemon
+does not match them against an allowlist and does not reject shell metacharacters, because the
+broker is not a command-control system. `lotus-exec` runs the command with pinned `known_hosts`,
+no local shell, a capped output and a timeout that kills the local process group. A timed-out
+remote command may continue on the target; the executor cannot reliably terminate it.
+
+For HTTP, a proxy policy names a URL asset instead of a host/path allowlist. The daemon compares
+the request's scheme, host, port and path boundary to the asset (`/v1` permits `/v1` and `/v1/x`,
+not `/v10`), and also requires environment access to the asset. Legacy host/path policies remain
+readable. The daemon attaches the secret and returns only the upstream response; the agent never
+sees the credential.
 
 Item types declare their supported use modes. `password` supports redeem, proxy and SSH exec;
 `token` supports redeem and proxy; `ssh` supports redeem and SSH exec; notes and recovery codes

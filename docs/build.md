@@ -1,6 +1,6 @@
 # Lotus Bearer build plan
 
-Status: plan, 2026-12-12. M0–M8 are implemented. The contract is
+Status: plan, 2026-12-14. M0–M9 are implemented. The contract is
 [`security-architecture.md`](security-architecture.md). Code that cannot satisfy an invariant
 there does not ship. This document is the order of work, the crate boundaries, the schema, and
 the gates that prove each step.
@@ -23,6 +23,7 @@ scoped, time-bound grants that are written to a tamper-evident audit log before 
 | M6 | Agent API and MCP surface | Parity tests; no admin verbs on the agent listener |
 | M7 | Backup, restore, recovery key | Counter and audit-head rollback refused |
 | M8 | Hardening and signed release | Sandbox, mlock, static binary, reproducible build, SBOM |
+| M9 | Assets and target-based authorization | Host, network and URL assets; many-to-many alignment; environment asset intersection; Brokered SSH and HTTP by `asset_id` |
 
 Each step lands on `main` with its tests and a CHANGELOG entry. No step starts before the
 previous gate is green.
@@ -113,16 +114,16 @@ in CI. A dependency with a `build.rs` needs an explicit review note.
 - `lotus-verify` — reads and decrypts segments with the audit key (or a bundle vault
   passphrase), recomputes the chain, and checks ML-DSA signatures. It never repairs. Without a
   key, encrypted bundles fail instead of being treated as valid plaintext.
-- `lotus-exec` — separate use-only SSH service. It receives an explicit authentication kind,
-  host, user and exact command from `lotusd`, pins `known_hosts`, never reads the vault, and
+- `lotus-exec` — separate Brokered SSH service. It receives an explicit authentication kind,
+  host, port, user and command from `lotusd`, pins `known_hosts`, never reads the vault, and
   returns only status and capped output. A timeout kills the local process group; the remote
   command may survive.
 
 ### Pinned SSH targets
 
 `lotus-exec` uses `StrictHostKeyChecking=yes` with `GlobalKnownHostsFile=/dev/null`; it never
-trusts a host on first use. Add every outbound target to `/etc/lotus-bearer/known_hosts` before
-allowing it in an `ssh_policy`:
+trusts a host on first use. Add every outbound host asset to
+`/etc/lotus-bearer/known_hosts` before authorizing it in an environment:
 
 ```sh
 ssh-keyscan -t ed25519 service.example > /tmp/service.example.keys
@@ -240,11 +241,13 @@ The clear index holds ids, coarse type, versions and timestamps only. Names, use
 notes and secrets live inside the encrypted `blob`. Policies are encrypted at rest and loaded
 only while unlocked; a locked vault evaluates nothing.
 
-M2 creates `meta` and `items`. The agent, policy and grant tables arrive with M5. Schema version 9
-adds direct per-agent unlock wraps and group access schedules; the earlier v6/v7 migration also
-adds the KEM, enrollment, unlock and access-mode columns and tables. Opening an older database adds
-the missing columns and tables and rewrites the version. Existing agents and groups migrate to
-`inherit` so their policy behavior is preserved.
+M2 creates `meta` and `items`. The agent, policy and grant tables arrive with M5. Schema version 10
+adds `assets`, `asset_groups`, `asset_group_assets`, `credential_assets`,
+`credential_asset_groups`, `group_assets` and `group_asset_groups`; v9 added direct per-agent
+unlock wraps and group access schedules; the earlier v6/v7 migration adds the KEM, enrollment,
+unlock and access-mode columns and tables. Opening an older database adds the missing columns and
+tables and rewrites the version. Existing agents and groups migrate to `inherit` so their policy
+behavior is preserved.
 
 Audit lives in files, not SQLite:
 
@@ -308,7 +311,7 @@ default; optional TCP `127.0.0.1:8711` or LAN with mutual TLS and `X25519MLKEM76
 | GET | `/agent/events` | own events only |
 | POST | `/agent/request` | ask for a grant (item, mode, purpose, ttl) |
 | POST | `/agent/redeem` | spend a grant; signed request |
-| POST | `/agent/proxy` | daemon attaches the secret and calls an allowlisted host/path |
+| POST | `/agent/proxy` | daemon attaches the secret and calls an authorized URL asset |
 | POST | `/agent/mcp` | MCP JSON-RPC 2.0 over the agent listener |
 
 MCP tools are `whoami`, `list_items`, `request_grant`, `redeem_grant`, `proxy_request`,
@@ -357,10 +360,11 @@ A denial with no event is a bug. Every action in the catalogue in
 5. Redeem requires a fresh signature over `{grant_id, nonce}`. The daemon checks status,
    expiry, uses, and signature; decrements uses; audits `grant.redeem`; then returns the secret
    encrypted to the agent's hybrid key.
-6. Proxy requests never return the secret. The daemon validates the grant, checks the
-   destination against the policy's host/path allowlist, attaches the secret, applies method and
-   header allowlists, a body cap and a timeout, and audits `proxy.request`, `proxy.allow` or
-   `proxy.deny`, and `proxy.upstream_error`.
+6. Proxy requests never return the secret. The daemon validates the grant and the agent's
+   environment access to the policy's URL asset, checks the request against the asset's origin and
+   path prefix, attaches the secret, applies method and header allowlists, a body cap and a
+   timeout, and audits `proxy.request`, `proxy.allow` or `proxy.deny`, and
+   `proxy.upstream_error`. Legacy host/path policies remain readable but new routes use assets.
 
 Canary items are checked before policy. Any read is an incident event and an alert. Repeated
 denials raise an alert. Authentication failures return one uniform body and are rate-limited.

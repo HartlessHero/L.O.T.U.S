@@ -1,4 +1,4 @@
-//! Use-only SSH executor for Lotus Bearer.
+//! Brokered SSH executor for Lotus Bearer.
 //!
 //! `lotusd` verifies the agent, grant and credential policy. This process only
 //! accepts a narrow request from the daemon over a Unix socket, performs the
@@ -34,12 +34,18 @@ enum AuthKind {
 #[derive(Debug, Deserialize)]
 struct Request {
     host: String,
+    #[serde(default = "default_port")]
+    port: u16,
     user: String,
     command: Vec<String>,
     secret: String,
     auth: AuthKind,
     #[serde(default = "default_timeout")]
     timeout_s: u64,
+}
+
+fn default_port() -> u16 {
+    22
 }
 
 fn default_timeout() -> u64 {
@@ -205,6 +211,7 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
         exec_ssh(
             config,
             &request.host,
+            request.port,
             &request.user,
             &request.command,
             &secret,
@@ -266,18 +273,12 @@ fn valid_request(request: &Request) -> Result<(), String> {
         return Err("invalid command".into());
     }
     for arg in &request.command {
-        if arg.is_empty()
-            || arg.len() > 1024
-            || !arg.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric()
-                    || matches!(
-                        byte,
-                        b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%' | b'='
-                    )
-            })
-        {
+        if arg.is_empty() || arg.len() > 1024 || arg.contains('\0') {
             return Err("invalid command argument".into());
         }
+    }
+    if request.port == 0 {
+        return Err("invalid port".into());
     }
     if request.timeout_s == 0 || request.timeout_s > 300 {
         return Err("invalid timeout".into());
@@ -285,9 +286,11 @@ fn valid_request(request: &Request) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_ssh(
     config: &Config,
     host: &str,
+    port: u16,
     user: &str,
     command: &[String],
     secret: &str,
@@ -340,6 +343,8 @@ fn exec_ssh(
         .arg("LogLevel=ERROR")
         .arg("-l")
         .arg(user)
+        .arg("-p")
+        .arg(port.to_string())
         .arg(host);
     command_builder.env_clear();
     command_builder
@@ -515,6 +520,7 @@ mod tests {
     fn base_request() -> Request {
         Request {
             host: "service.example".into(),
+            port: 22,
             user: "admin".into(),
             command: vec!["id".into()],
             secret: "secret".into(),
@@ -524,16 +530,19 @@ mod tests {
     }
 
     #[test]
-    fn request_validation_rejects_shell_injection_but_allows_remote_flags() {
+    fn request_validation_rejects_bad_destination_not_remote_command_syntax() {
         assert!(valid_request(&base_request()).is_ok());
 
         let mut bad = base_request();
         bad.host = "-oProxyCommand=evil".into();
         assert!(valid_request(&bad).is_err());
 
-        let mut bad = base_request();
-        bad.command = vec!["id;whoami".into()];
-        assert!(valid_request(&bad).is_err());
+        let mut remote_shell = base_request();
+        remote_shell.command = vec!["id;whoami".into()];
+        assert!(
+            valid_request(&remote_shell).is_ok(),
+            "command syntax belongs to the remote shell, not the broker"
+        );
 
         let mut flags = base_request();
         flags.command = vec!["hostname".into(), "-f".into()];
@@ -541,6 +550,10 @@ mod tests {
             valid_request(&flags).is_ok(),
             "flags are remote command arguments, not ssh options"
         );
+
+        let mut bad = base_request();
+        bad.port = 0;
+        assert!(valid_request(&bad).is_err());
 
         let mut bad = base_request();
         bad.timeout_s = 301;
@@ -565,6 +578,7 @@ mod tests {
         let response = exec_ssh(
             &config,
             &request.host,
+            request.port,
             &request.user,
             &request.command,
             &request.secret,
@@ -628,6 +642,7 @@ mod tests {
         let response = exec_ssh(
             &config,
             "service.example",
+            22,
             "admin",
             &["id".into()],
             key_like_password,
@@ -642,6 +657,7 @@ mod tests {
         let response = exec_ssh(
             &config,
             "service.example",
+            22,
             "admin",
             &["id".into()],
             "not-a-pem-key",
@@ -681,6 +697,7 @@ mod tests {
         let response = exec_ssh(
             &config,
             "service.example",
+            22,
             "admin",
             &["id".into()],
             "secret",

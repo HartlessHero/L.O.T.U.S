@@ -190,7 +190,11 @@ fn default_allow_redeem() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    #[serde(default)]
     pub allowed_paths: Vec<String>,
     #[serde(default)]
     pub allowed_methods: Vec<String>,
@@ -246,8 +250,7 @@ pub struct ExecRequest {
     pub agent_id: String,
     pub item_id: String,
     pub grant_id: String,
-    pub host: String,
-    pub user: String,
+    pub asset_id: String,
     pub command: Vec<String>,
     pub nonce: String,
     pub issued_at: i64,

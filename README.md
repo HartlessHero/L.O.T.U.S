@@ -21,14 +21,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
----
-
-Lotus Bearer keeps credentials encrypted on a host you control. Agents
-authenticate with their own post-quantum keys and receive scoped, one-use
-grants; the vault key never leaves the daemon. A loopback GUI handles unlock and
-administration.
-
-**Status: v0.14.0, pre-release.** The suite contains 141 tests; formatting and
+**Status: v0.15.0, pre-release.** The suite contains 140 tests; formatting and
 clippy are clean. This is a source build; the last signed release was 0.10.7.
 There has been no external security audit, and the off-host audit anchor is
 still an open design decision.
@@ -41,6 +34,11 @@ still an open design decision.
 - **A local unlock gate.** The GUI binds to `127.0.0.1`; the vault serves nothing
   until it is unlocked. Locking is one click, and the daemon auto-locks after
   15 minutes idle.
+- **Assets, not command policy.** Hosts, networks and URLs are first-class
+  targets. A credential can be aligned to many assets and asset groups; an
+  environment authorizes which of those targets its agents may reach. There is
+  no command allowlist, because the broker does not police what the remote
+  account can do once it is authorized.
 - **Group-scoped access, not a policy editor.** An environment bundles
   credentials, agents and target assets. Membership is the access boundary;
   there is no approval queue and no per-agent policy form.
@@ -48,17 +46,19 @@ still an open design decision.
   sheet, where direct credentials can be granted or removed in place.
 - **One-use grants.** An authorized agent asks for a credential, receives a
   short-lived grant, redeems it once, and gets only that secret.
-- **Brokered SSH.** An SSH or password credential is aligned to target assets.
+- **Brokered SSH.** An SSH or password credential is aligned to a host asset.
   The agent receives command output only; `lotus-exec` holds the key or password
-  and opens the connection. It is opt-in per credential and requires the separate
-  executor service.
+  and opens the connection. It requires the separate executor service.
+- **Brokered HTTP.** A token or password credential is aligned to a URL asset.
+  The daemon pins the origin and path prefix, attaches the secret, and returns
+  only the upstream response.
 - **Agent-owned identity.** ML-DSA-65 signs requests. ML-KEM-768 wraps the
   unlock key for agents in an **unlock group**, so an agent can wake the vault
   without ever receiving the passphrase.
 - **MCP-native brokering.** `lotus-mcp` is a local stdio MCP server that owns the
   agent's private keys. An MCP client calls `enroll`, `unlock`,
-  `list_credentials`, `request_credential`, and `redeem_credential`; key
-  material stays inside the broker process.
+  `list_credentials`, `request_credential`, `redeem_credential`, `ssh_exec` and
+  `proxy_request`; key material stays inside the broker process.
 - **A tamper-evident local audit trail.** Every request, denial, issue, redeem,
   enrollment, and revocation is appended to a hash-chained, signed, encrypted
   audit log before the action takes effect. The local chain is not a substitute

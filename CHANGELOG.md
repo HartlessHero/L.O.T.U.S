@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.15.0 — 2026-12-14
+
+Target-based authorization: assets, asset groups and brokered HTTP targets.
+
+- **Assets replace execution policy.** Schema 10 adds `assets`, `asset_groups`,
+  `asset_group_assets`, `credential_assets`, `credential_asset_groups`,
+  `group_assets` and `group_asset_groups`. A target is a `host` (address and
+  port), a `network` (CIDR selector), or a `url` (HTTP/HTTPS origin plus an
+  optional path prefix).
+- **Many-to-many alignment.** A credential can be aligned to many assets and
+  asset groups; one asset can accept many credentials. Alignment says what the
+  credential can open. It does not copy the credential.
+- **Environment authorization is an intersection.** An agent reaches a
+  credential only when the agent, the credential and the target are all in the
+  same environment and the credential is aligned to that target. Removing any
+  edge closes the path immediately.
+- **Brokered SSH takes an `asset_id`.** The daemon resolves the host and port
+  from the asset, takes the username from the credential, rejects non-host
+  assets, and still pins `known_hosts` in `lotus-exec`. Ports other than 22 are
+  supported. Command arguments are no longer matched against an allowlist or
+  rejected for shell syntax: the broker is not a command-control system.
+- **Brokered HTTP resolves URL assets.** A proxy policy may name a URL asset
+  instead of a host/path allowlist. The daemon enforces the asset's scheme,
+  host, port and path boundary (`/v1` permits `/v1` and `/v1/x`, not `/v10`),
+  and requires environment access to that asset. Legacy host/path policies
+  remain readable.
+- **Assets tab and environment target selectors.** The GUI adds asset and
+  asset-group CRUD, per-credential alignment, and Available/Authorized target
+  lists in the environment sheet. The environment tree is asset-first: it shows
+  an asset or asset group, then the credentials aligned to it. The old
+  credential-URL-derived host view is gone.
+- **`ssh_policy` removed.** The item payload no longer carries an SSH execution
+  policy; `has_use_policy` becomes `has_asset_alignment`, and existing
+  credentials must be aligned to assets before Brokered SSH can use them.
+- 140 tests pass; formatting and clippy are clean.
+
 ## 0.14.0 — 2026-12-14
 
 Per-agent vault unlock, group access schedules and the four-state badge strip.

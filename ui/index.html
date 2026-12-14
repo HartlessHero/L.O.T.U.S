@@ -87,6 +87,10 @@
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="4"></circle><path d="M12 12h9"></path><path d="M18 12v3"></path><path d="M21 12v2"></path></svg>
             <span class="nav-label">Credentials</span>
           </button>
+          <button type="button" class="tab" role="tab" data-tab="assets" aria-selected="false" title="Assets">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"></rect><rect x="3" y="14" width="18" height="6" rx="2"></rect><path d="M7 7h.01M7 17h.01"></path></svg>
+            <span class="nav-label">Assets</span>
+          </button>
           <button type="button" class="tab" role="tab" data-tab="agents" aria-selected="false" title="Agents">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7" width="14" height="12" rx="3"></rect><path d="M9 11h.01M15 11h.01"></path><path d="M9 15h6"></path><path d="M12 3v4"></path></svg>
             <span class="nav-label">Agents</span>
@@ -149,7 +153,7 @@
                     <span><b id="env-focus-agent-count">0</b> <span id="env-focus-agent-label">agents</span></span>
                     <span><b id="env-focus-group-count">0</b> <span id="env-focus-group-label">groups</span></span>
                     <span><b id="env-focus-credential-count">0</b> <span id="env-focus-credential-label">credentials</span></span>
-                    <span><b id="env-focus-host-count">0</b> <span id="env-focus-host-label">hosts</span></span>
+                    <span><b id="env-focus-host-count">0</b> <span id="env-focus-host-label">assets</span></span>
                   </div>
                   <div class="button-row">
                     <button id="env-focus-new-group" type="button">+ New group</button>
@@ -158,12 +162,13 @@
                 </div>
               </div>
               <div id="env-focus-tree" class="env-focus-tree"></div>
-              <p id="env-focus-empty" class="empty-state" hidden>No groups, agents, credentials, or hosts yet. Create a group or add a credential to begin.</p>
+              <p id="env-focus-empty" class="empty-state" hidden>No groups, agents, credentials, or assets yet. Create a group or add a credential to begin.</p>
               <div class="env-focus-foot">
                 <span class="env-focus-legend group"><i></i>Group</span>
                 <span class="env-focus-legend agent"><i></i>Agent</span>
                 <span class="env-focus-legend credential"><i></i>Credential</span>
-                <span class="env-focus-legend host"><i></i>Host</span>
+                <span class="env-focus-legend asset"><i></i>Asset</span>
+                <span class="env-focus-legend host"><i></i>Asset group</span>
                 <span class="env-focus-hint">Ordering is a view preference; it never changes access.</span>
               </div>
             </section>
@@ -235,7 +240,7 @@
 
               <section class="card env-board-section">
                 <div class="section-head">
-                  <div><h3>Credentials</h3><p class="muted">Secrets and the hosts they open.</p></div>
+                  <div><h3>Credentials</h3><p class="muted">Secrets and the targets they can open.</p></div>
                   <span id="env-item-total" class="count"></span>
                 </div>
                 <div id="env-credentials" class="env-list"></div>
@@ -244,11 +249,11 @@
 
               <section class="card env-board-section">
                 <div class="section-head">
-                  <div><h3>Hosts</h3><p class="muted">Destinations derived from credential URLs.</p></div>
-                  <span id="env-host-total" class="count"></span>
+                  <div><h3>Assets</h3><p class="muted">Hosts, networks and URLs credentials can open.</p></div>
+                  <span id="env-asset-total" class="count"></span>
                 </div>
-                <div id="env-hosts" class="env-list"></div>
-                <p id="env-host-empty" class="empty-state" hidden>No hosts yet.</p>
+                <div id="env-assets" class="env-list"></div>
+                <p id="env-asset-empty" class="empty-state" hidden>No assets yet.</p>
               </section>
             </div>
 
@@ -256,7 +261,7 @@
               <div class="section-head">
                 <div>
                   <h3 id="env-tree-title">Access tree</h3>
-                  <p id="env-tree-summary" class="muted">Select a group, agent, credential, or host.</p>
+                  <p id="env-tree-summary" class="muted">Select a group, agent, credential, or asset.</p>
                 </div>
                 <div id="env-tree-actions" class="workspace-actions" hidden>
                   <button id="env-tree-edit" type="button" class="quiet">Edit group</button>
@@ -264,7 +269,7 @@
                 </div>
               </div>
               <div id="env-tree" class="env-tree"></div>
-              <p id="env-tree-empty" class="empty-state">Select a group, agent, credential, or host to see its tree.</p>
+              <p id="env-tree-empty" class="empty-state">Select a group, agent, credential, or asset to see its tree.</p>
             </section>
           </div>
         </section>
@@ -352,25 +357,130 @@
                 <textarea id="item-public-key" rows="3" readonly placeholder="Generate a key to fill this field"></textarea>
                 <button id="copy-public-key" type="button" class="quiet">Copy public key</button>
               </div>
-              <div id="ssh-policy-panel" class="span-2" hidden>
-                <div class="section-head">
-                  <div>
-                    <h3>Use-only SSH</h3>
-                    <p class="field-hint">Optional. When set, agents can run only these commands through Lotus and cannot retrieve the password or key.</p>
-                  </div>
-                </div>
-                <label for="item-ssh-hosts">Allowed hosts <span class="optional">comma separated</span></label>
-                <input id="item-ssh-hosts" type="text" maxlength="1024" placeholder="service.example, github.com">
-                <label for="item-ssh-users">Allowed users <span class="optional">comma separated</span></label>
-                <input id="item-ssh-users" type="text" maxlength="1024" placeholder="admin, git">
-                <label for="item-ssh-commands">Allowed commands <span class="optional">one per line, exact arguments</span></label>
-                <textarea id="item-ssh-commands" rows="3" maxlength="4096" placeholder="systemctl status radarr"></textarea>
-                <p class="field-hint">Each line must match the full command exactly. Arguments are split on whitespace, so an argument containing spaces cannot be expressed. An entry for <code>cat /var/log/app</code> does not allow extra arguments.</p>
-              </div>
               <div class="span-2 form-actions">
                 <button id="credential-submit" type="submit">Add credential</button>
               </div>
             </form>
+          </section>
+        </section>
+
+        <section id="tab-assets" class="tab-panel" role="tabpanel" aria-label="Assets" hidden>
+          <div class="split">
+            <section class="card">
+              <div class="section-head">
+                <div>
+                  <h3>Targets</h3>
+                  <p class="muted">Hosts, networks and URLs that credentials can open.</p>
+                </div>
+                <span id="asset-count" class="count"></span>
+              </div>
+              <input id="asset-search" class="filter" type="search" placeholder="Filter assets" aria-label="Filter assets">
+              <ul id="asset-list" class="item-list"></ul>
+              <p id="asset-empty" class="empty-state" hidden>No assets yet. Add a host, network or URL.</p>
+            </section>
+
+            <section class="card form-card">
+              <div class="section-head">
+                <h3 id="asset-form-title">Add asset</h3>
+                <button id="asset-cancel" type="button" class="quiet" hidden>Cancel edit</button>
+              </div>
+              <form id="asset-form" class="form-grid">
+                <div>
+                  <label for="asset-name">Name</label>
+                  <input id="asset-name" type="text" maxlength="128" required>
+                </div>
+                <div>
+                  <label for="asset-kind">Type</label>
+                  <select id="asset-kind">
+                    <option value="host">Host</option>
+                    <option value="network">Network</option>
+                    <option value="url">URL</option>
+                  </select>
+                </div>
+                <div class="span-2">
+                  <label for="asset-address">Address</label>
+                  <input id="asset-address" type="text" maxlength="512" required placeholder="service.example">
+                </div>
+                <div>
+                  <label for="asset-port">Port <span class="optional">hosts only</span></label>
+                  <input id="asset-port" type="number" min="0" max="65535" value="22">
+                </div>
+                <div class="span-2">
+                  <label for="asset-notes">Notes <span class="optional">optional</span></label>
+                  <textarea id="asset-notes" rows="2" maxlength="1024"></textarea>
+                </div>
+                <p id="asset-hint" class="field-hint span-2">A host is one exact destination. A network uses CIDR notation and is a grouping scope, not an SSH target. A URL is an HTTP origin with an optional path prefix.</p>
+                <div class="span-2 form-actions">
+                  <button id="asset-submit" type="submit">Add asset</button>
+                  <button id="asset-delete" type="button" class="danger" hidden>Delete asset</button>
+                </div>
+              </form>
+            </section>
+          </div>
+
+          <div class="split">
+            <section class="card">
+              <div class="section-head">
+                <div>
+                  <h3>Asset groups</h3>
+                  <p class="muted">Reusable bundles of targets.</p>
+                </div>
+                <span id="asset-group-count" class="count"></span>
+              </div>
+              <ul id="asset-group-list" class="item-list"></ul>
+              <p id="asset-group-empty" class="empty-state" hidden>No asset groups yet.</p>
+            </section>
+
+            <section class="card form-card">
+              <div class="section-head">
+                <h3 id="asset-group-form-title">Add asset group</h3>
+                <button id="asset-group-cancel" type="button" class="quiet" hidden>Cancel edit</button>
+              </div>
+              <form id="asset-group-form" class="form-grid">
+                <div class="span-2">
+                  <label for="asset-group-name">Name</label>
+                  <input id="asset-group-name" type="text" maxlength="128" required>
+                </div>
+                <div class="span-2">
+                  <label for="asset-group-description">Description <span class="optional">optional</span></label>
+                  <textarea id="asset-group-description" rows="2" maxlength="512"></textarea>
+                </div>
+                <div class="span-2">
+                  <label>Assets in this group</label>
+                  <div id="asset-group-members" class="check-list"></div>
+                </div>
+                <div class="span-2 form-actions">
+                  <button id="asset-group-submit" type="submit">Add asset group</button>
+                  <button id="asset-group-delete" type="button" class="danger" hidden>Delete asset group</button>
+                </div>
+              </form>
+            </section>
+          </div>
+
+          <section class="card">
+            <div class="section-head">
+              <div>
+                <h3>Credential alignments</h3>
+                <p class="muted">A credential can open many assets and asset groups. Alignment says what it can open; Environment says which targets are authorized.</p>
+              </div>
+            </div>
+            <div class="form-grid">
+              <div class="span-2">
+                <label for="alignment-item">Credential</label>
+                <select id="alignment-item"></select>
+              </div>
+              <div>
+                <label>Assets</label>
+                <div id="alignment-assets" class="check-list"></div>
+              </div>
+              <div>
+                <label>Asset groups</label>
+                <div id="alignment-groups" class="check-list"></div>
+              </div>
+              <div class="span-2 form-actions">
+                <button id="alignment-save" type="button">Save alignments</button>
+              </div>
+            </div>
           </section>
         </section>
 
@@ -532,11 +642,16 @@
                   <select id="policy-item" required></select>
                 </div>
                 <div class="span-2">
-                  <label for="policy-hosts">Allowed hosts <span class="optional">host:port, comma separated</span></label>
+                  <label for="policy-asset">URL asset <span class="optional">preferred</span></label>
+                  <select id="policy-asset"></select>
+                  <p class="field-hint">Choose a URL asset from Assets. The asset's origin and path prefix are the target boundary.</p>
+                </div>
+                <div class="span-2">
+                  <label for="policy-hosts">Legacy host allowlist <span class="optional">only when no URL asset is chosen</span></label>
                   <input id="policy-hosts" type="text" placeholder="api.example.com:443">
                 </div>
                 <div class="span-2">
-                  <label for="policy-paths">Allowed paths <span class="optional">comma separated</span></label>
+                  <label for="policy-paths">Legacy path allowlist <span class="optional">comma separated</span></label>
                   <input id="policy-paths" type="text" placeholder="/v1/">
                 </div>
                 <div class="span-2">
@@ -735,6 +850,21 @@
           <div class="filter-spacer" aria-hidden="true"></div>
           <ul id="group-agents-selected" class="transfer-list selected-list" data-drop="agents-add"></ul>
           <p class="field-hint">Click an agent here to remove it.</p>
+        </section>
+      </div>
+
+      <div class="transfer-grid">
+        <section class="transfer-column">
+          <div class="transfer-head"><span>Available targets</span><span id="group-asset-count" class="count"></span></div>
+          <input id="group-asset-search" class="filter" type="search" placeholder="Filter assets and asset groups" aria-label="Filter available targets">
+          <ul id="group-assets-available" class="transfer-list" data-drop="assets-remove"></ul>
+          <p class="field-hint">Click a host, network, URL or asset group to authorize it in this environment.</p>
+        </section>
+        <section class="transfer-column">
+          <div class="transfer-head"><span>Authorized targets</span><span id="group-asset-selected-count" class="count"></span></div>
+          <div class="filter-spacer" aria-hidden="true"></div>
+          <ul id="group-assets-selected" class="transfer-list selected-list" data-drop="assets-add"></ul>
+          <p class="field-hint">Click a target here to remove it.</p>
         </section>
       </div>
 

@@ -3,10 +3,13 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use ipnet::IpNet;
+use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use url::Url;
 
 use crate::aead;
 use crate::agent::{
@@ -15,14 +18,14 @@ use crate::agent::{
 use crate::audit::AuditKey;
 use crate::envelope::Envelope;
 use crate::error::Error;
-use crate::item::{SshPolicy, open_item, seal_item};
+use crate::item::{open_item, seal_item};
 use crate::kdf::KdfParams;
 use crate::kem;
 use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "9";
+const SCHEMA_VERSION: &str = "10";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -94,6 +97,60 @@ pub struct Group {
     pub access_mode: GroupAccessMode,
     pub item_ids: Vec<String>,
     pub agent_ids: Vec<String>,
+    pub asset_ids: Vec<String>,
+    pub asset_group_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A target an agent can reach with a credential. Hosts are exact
+/// destinations; networks are CIDR scopes; URLs are HTTP origins with an
+/// optional path prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Host,
+    Network,
+    Url,
+}
+
+impl AssetKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Network => "network",
+            Self::Url => "url",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "host" => Ok(Self::Host),
+            "network" => Ok(Self::Network),
+            "url" => Ok(Self::Url),
+            _ => Err(StoreError::Corrupt("asset kind")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Asset {
+    pub id: String,
+    pub name: String,
+    pub kind: AssetKind,
+    pub address: String,
+    pub port: u16,
+    pub notes: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetGroup {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub asset_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -368,6 +425,56 @@ CREATE TABLE IF NOT EXISTS group_agents (
     PRIMARY KEY(group_id, agent_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS assets (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    address    TEXT NOT NULL,
+    port       INTEGER NOT NULL DEFAULT 0,
+    notes      TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(kind, address, port)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS asset_groups (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    description TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS asset_group_assets (
+    asset_group_id TEXT NOT NULL REFERENCES asset_groups(id) ON DELETE CASCADE,
+    asset_id       TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    PRIMARY KEY(asset_group_id, asset_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS credential_assets (
+    item_id  BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    PRIMARY KEY(item_id, asset_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS credential_asset_groups (
+    item_id        BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    asset_group_id TEXT NOT NULL REFERENCES asset_groups(id) ON DELETE CASCADE,
+    PRIMARY KEY(item_id, asset_group_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_assets (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    PRIMARY KEY(group_id, asset_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_asset_groups (
+    group_id       TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    asset_group_id TEXT NOT NULL REFERENCES asset_groups(id) ON DELETE CASCADE,
+    PRIMARY KEY(group_id, asset_group_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS group_unlock_keys (
     group_id     TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
     key_nonce    BLOB NOT NULL,
@@ -510,6 +617,12 @@ pub enum StoreError {
     #[error("group name already exists")]
     GroupExists,
 
+    #[error("invalid asset: {0}")]
+    InvalidAsset(&'static str),
+
+    #[error("asset already exists")]
+    AssetExists,
+
     #[error("grant is not redeemable")]
     GrantUnavailable,
 
@@ -641,8 +754,6 @@ pub struct ItemPayload {
     pub secret: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_policy: Option<SshPolicy>,
     #[serde(default)]
     pub canary: bool,
 }
@@ -694,7 +805,10 @@ impl Store {
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "9" => {}
+                "10" => {}
+                "9" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "8" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -1836,8 +1950,470 @@ impl Store {
         }
     }
 
+    /// Create a target asset. Hosts are exact destinations, networks are CIDR
+    /// scopes and URLs are HTTP origins with an optional path prefix.
+    pub fn create_asset(
+        &self,
+        name: &str,
+        kind: AssetKind,
+        address: &str,
+        port: u16,
+        notes: Option<&str>,
+    ) -> Result<Asset, StoreError> {
+        let (address, port) = normalize_asset(&kind, address, port)?;
+        let name = valid_asset_name(name)?;
+        let notes = notes.map(str::trim).filter(|notes| !notes.is_empty());
+        let id = random_id_hex()?;
+        let now = now_rfc3339()?;
+        self.conn
+            .execute(
+                "INSERT INTO assets (id, name, kind, address, port, notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    id,
+                    name,
+                    kind.as_str(),
+                    address,
+                    i64::from(port),
+                    notes,
+                    now
+                ],
+            )
+            .map_err(asset_error)?;
+        self.get_asset(&id)
+    }
+
+    pub fn update_asset(
+        &self,
+        id: &str,
+        name: &str,
+        kind: AssetKind,
+        address: &str,
+        port: u16,
+        notes: Option<&str>,
+    ) -> Result<Asset, StoreError> {
+        let (address, port) = normalize_asset(&kind, address, port)?;
+        let name = valid_asset_name(name)?;
+        let notes = notes.map(str::trim).filter(|notes| !notes.is_empty());
+        let now = now_rfc3339()?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE assets SET name = ?1, kind = ?2, address = ?3, port = ?4,
+                 notes = ?5, updated_at = ?6 WHERE id = ?7",
+                params![
+                    name,
+                    kind.as_str(),
+                    address,
+                    i64::from(port),
+                    notes,
+                    now,
+                    id
+                ],
+            )
+            .map_err(asset_error)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.get_asset(id)
+    }
+
+    pub fn list_assets(&self) -> Result<Vec<Asset>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, kind, address, port, notes, created_at, updated_at
+             FROM assets ORDER BY kind, name COLLATE NOCASE, id",
+        )?;
+        let rows = statement.query_map([], asset_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn get_asset(&self, id: &str) -> Result<Asset, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, kind, address, port, notes, created_at, updated_at
+                 FROM assets WHERE id = ?1",
+                params![id],
+                asset_from_row,
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub fn delete_asset(&self, id: &str) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM assets WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn create_asset_group(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        asset_ids: &[String],
+    ) -> Result<AssetGroup, StoreError> {
+        let name = valid_asset_group_name(name)?;
+        let description = description.map(str::trim).filter(|text| !text.is_empty());
+        for asset_id in asset_ids {
+            self.get_asset(asset_id)?;
+        }
+        let id = random_id_hex()?;
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO asset_groups (id, name, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, name, description, now],
+        )
+        .map_err(asset_error)?;
+        for asset_id in asset_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_group_assets (asset_group_id, asset_id)
+                 VALUES (?1, ?2)",
+                params![id, asset_id],
+            )?;
+        }
+        tx.commit()?;
+        self.get_asset_group(&id)
+    }
+
+    pub fn update_asset_group(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        asset_ids: &[String],
+    ) -> Result<AssetGroup, StoreError> {
+        let name = valid_asset_group_name(name)?;
+        let description = description.map(str::trim).filter(|text| !text.is_empty());
+        for asset_id in asset_ids {
+            self.get_asset(asset_id)?;
+        }
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx
+            .execute(
+                "UPDATE asset_groups SET name = ?1, description = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![name, description, now, id],
+            )
+            .map_err(asset_error)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM asset_group_assets WHERE asset_group_id = ?1",
+            params![id],
+        )?;
+        for asset_id in asset_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_group_assets (asset_group_id, asset_id)
+                 VALUES (?1, ?2)",
+                params![id, asset_id],
+            )?;
+        }
+        tx.commit()?;
+        self.get_asset_group(id)
+    }
+
+    pub fn list_asset_groups(&self) -> Result<Vec<AssetGroup>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, description, created_at, updated_at
+             FROM asset_groups ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let (id, name, description, created_at, updated_at) = row?;
+            groups.push(AssetGroup {
+                asset_ids: self.asset_group_asset_ids(&id)?,
+                id,
+                name,
+                description,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(groups)
+    }
+
+    pub fn get_asset_group(&self, id: &str) -> Result<AssetGroup, StoreError> {
+        let row: Option<(String, String, Option<String>, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name, description, created_at, updated_at
+                 FROM asset_groups WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (id, name, description, created_at, updated_at) = row.ok_or(StoreError::NotFound)?;
+        Ok(AssetGroup {
+            asset_ids: self.asset_group_asset_ids(&id)?,
+            id,
+            name,
+            description,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn delete_asset_group(&self, id: &str) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM asset_groups WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn asset_group_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT asset_id FROM asset_group_assets WHERE asset_group_id = ?1 ORDER BY asset_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Replace the assets and asset groups a credential can authenticate to.
+    pub fn set_credential_assets(
+        &self,
+        item_id: &ItemId,
+        asset_ids: &[String],
+        asset_group_ids: &[String],
+    ) -> Result<(), StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM items WHERE id = ?1",
+                params![&item_id.0[..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        for asset_id in asset_ids {
+            self.get_asset(asset_id)?;
+        }
+        for group_id in asset_group_ids {
+            self.get_asset_group(group_id)?;
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM credential_assets WHERE item_id = ?1",
+            params![&item_id.0[..]],
+        )?;
+        tx.execute(
+            "DELETE FROM credential_asset_groups WHERE item_id = ?1",
+            params![&item_id.0[..]],
+        )?;
+        for asset_id in asset_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO credential_assets (item_id, asset_id)
+                 VALUES (?1, ?2)",
+                params![&item_id.0[..], asset_id],
+            )?;
+        }
+        for group_id in asset_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
+                 VALUES (?1, ?2)",
+                params![&item_id.0[..], group_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn credential_asset_links(
+        &self,
+        item_id: &ItemId,
+    ) -> Result<(Vec<String>, Vec<String>), StoreError> {
+        let mut assets = self.conn.prepare(
+            "SELECT asset_id FROM credential_assets WHERE item_id = ?1 ORDER BY asset_id",
+        )?;
+        let asset_rows = assets.query_map(params![&item_id.0[..]], |row| row.get(0))?;
+        let asset_ids = asset_rows.collect::<Result<Vec<_>, _>>()?;
+        let mut groups = self.conn.prepare(
+            "SELECT asset_group_id FROM credential_asset_groups
+             WHERE item_id = ?1 ORDER BY asset_group_id",
+        )?;
+        let group_rows = groups.query_map(params![&item_id.0[..]], |row| row.get(0))?;
+        let group_ids = group_rows.collect::<Result<Vec<_>, _>>()?;
+        Ok((asset_ids, group_ids))
+    }
+
+    pub fn item_has_asset_alignment(&self, item_id: &ItemId) -> Result<bool, StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM credential_assets WHERE item_id = ?1
+                 UNION ALL
+                 SELECT 1 FROM credential_asset_groups WHERE item_id = ?1 LIMIT 1",
+                params![&item_id.0[..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Whether a credential is aligned to an asset, directly or through an
+    /// asset group.
+    pub fn credential_can_use_asset(
+        &self,
+        item_id: &ItemId,
+        asset_id: &str,
+    ) -> Result<bool, StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM credential_assets WHERE item_id = ?1 AND asset_id = ?2
+                 UNION ALL
+                 SELECT 1 FROM credential_asset_groups cag
+                 JOIN asset_group_assets aga ON aga.asset_group_id = cag.asset_group_id
+                 WHERE cag.item_id = ?1 AND aga.asset_id = ?2
+                 LIMIT 1",
+                params![&item_id.0[..], asset_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// The effective target permission: the credential is aligned to the asset,
+    /// and one environment contains the agent, the credential and the asset
+    /// (directly or through an asset group).
+    pub fn access_asset_allows(
+        &self,
+        agent_id: &str,
+        item_id: &ItemId,
+        asset_id: &str,
+    ) -> Result<bool, StoreError> {
+        if !self.credential_can_use_asset(item_id, asset_id)? {
+            return Ok(false);
+        }
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM groups g
+                 JOIN group_agents ga ON ga.group_id = g.id AND ga.agent_id = ?1
+                 JOIN group_items gi ON gi.group_id = g.id AND gi.item_id = ?2
+                 WHERE EXISTS (
+                     SELECT 1 FROM group_assets ga2
+                     WHERE ga2.group_id = g.id AND ga2.asset_id = ?3
+                     UNION ALL
+                     SELECT 1 FROM group_asset_groups gag
+                     JOIN asset_group_assets aga ON aga.asset_group_id = gag.asset_group_id
+                     WHERE gag.group_id = g.id AND aga.asset_id = ?3
+                 ) LIMIT 1",
+                params![agent_id, &item_id.0[..], asset_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    pub fn assets_for_agent_item(
+        &self,
+        agent_id: &str,
+        item_id: &ItemId,
+    ) -> Result<Vec<Asset>, StoreError> {
+        let assets = self.list_assets()?;
+        let mut visible = Vec::new();
+        for asset in assets {
+            if self.access_asset_allows(agent_id, item_id, &asset.id)? {
+                visible.push(asset);
+            }
+        }
+        Ok(visible)
+    }
+
+    pub fn set_group_assets(
+        &self,
+        group_id: &str,
+        asset_ids: &[String],
+        asset_group_ids: &[String],
+    ) -> Result<(), StoreError> {
+        self.get_group(group_id)?;
+        for asset_id in asset_ids {
+            self.get_asset(asset_id)?;
+        }
+        for group_id in asset_group_ids {
+            self.get_asset_group(group_id)?;
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM group_assets WHERE group_id = ?1",
+            params![group_id],
+        )?;
+        tx.execute(
+            "DELETE FROM group_asset_groups WHERE group_id = ?1",
+            params![group_id],
+        )?;
+        for asset_id in asset_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_assets (group_id, asset_id) VALUES (?1, ?2)",
+                params![group_id, asset_id],
+            )?;
+        }
+        for asset_group_id in asset_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_asset_groups (group_id, asset_group_id)
+                 VALUES (?1, ?2)",
+                params![group_id, asset_group_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn group_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT asset_id FROM group_assets WHERE group_id = ?1 ORDER BY asset_id")?;
+        let rows = statement.query_map(params![id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn group_asset_group_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT asset_group_id FROM group_asset_groups WHERE group_id = ?1
+             ORDER BY asset_group_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Create a named credential/agent group. Membership is a bundle, not a
     /// grant; callers must apply it separately to create policies.
+    // The argument list mirrors the stored group columns; splitting it into a
+    // builder would make the transactional call sites harder to audit.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_group(
         &self,
         name: &str,
@@ -1846,6 +2422,8 @@ impl Store {
         access_mode: GroupAccessMode,
         item_ids: &[ItemId],
         agent_ids: &[String],
+        asset_ids: &[String],
+        asset_group_ids: &[String],
     ) -> Result<Group, StoreError> {
         let name = valid_group_name(name)?;
         for item_id in item_ids {
@@ -1863,6 +2441,12 @@ impl Store {
         }
         for agent_id in agent_ids {
             self.get_agent(agent_id)?;
+        }
+        for asset_id in asset_ids {
+            self.get_asset(asset_id)?;
+        }
+        for asset_group_id in asset_group_ids {
+            self.get_asset_group(asset_group_id)?;
         }
 
         let id = random_id_hex()?;
@@ -1893,6 +2477,19 @@ impl Store {
                 params![id, agent_id],
             )?;
         }
+        for asset_id in asset_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_assets (group_id, asset_id) VALUES (?1, ?2)",
+                params![id, asset_id],
+            )?;
+        }
+        for asset_group_id in asset_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_asset_groups (group_id, asset_group_id)
+                 VALUES (?1, ?2)",
+                params![id, asset_group_id],
+            )?;
+        }
         tx.commit()?;
 
         self.get_group(&id)
@@ -1900,6 +2497,7 @@ impl Store {
 
     /// Replace a group's name, risk flag and membership. Applying the group is
     /// still a separate action; editing never grants access by itself.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_group(
         &self,
         id: &str,
@@ -1908,6 +2506,8 @@ impl Store {
         access_mode: GroupAccessMode,
         item_ids: &[ItemId],
         agent_ids: &[String],
+        asset_ids: &[String],
+        asset_group_ids: &[String],
     ) -> Result<Group, StoreError> {
         let name = valid_group_name(name)?;
         for item_id in item_ids {
@@ -1925,6 +2525,12 @@ impl Store {
         }
         for agent_id in agent_ids {
             self.get_agent(agent_id)?;
+        }
+        for asset_id in asset_ids {
+            self.get_asset(asset_id)?;
+        }
+        for asset_group_id in asset_group_ids {
+            self.get_asset_group(asset_group_id)?;
         }
 
         let now = now_rfc3339()?;
@@ -1946,6 +2552,11 @@ impl Store {
         }
         tx.execute("DELETE FROM group_items WHERE group_id = ?1", params![id])?;
         tx.execute("DELETE FROM group_agents WHERE group_id = ?1", params![id])?;
+        tx.execute("DELETE FROM group_assets WHERE group_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM group_asset_groups WHERE group_id = ?1",
+            params![id],
+        )?;
         for item_id in item_ids {
             tx.execute(
                 "INSERT OR IGNORE INTO group_items (group_id, item_id) VALUES (?1, ?2)",
@@ -1956,6 +2567,19 @@ impl Store {
             tx.execute(
                 "INSERT OR IGNORE INTO group_agents (group_id, agent_id) VALUES (?1, ?2)",
                 params![id, agent_id],
+            )?;
+        }
+        for asset_id in asset_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_assets (group_id, asset_id) VALUES (?1, ?2)",
+                params![id, asset_id],
+            )?;
+        }
+        for asset_group_id in asset_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_asset_groups (group_id, asset_group_id)
+                 VALUES (?1, ?2)",
+                params![id, asset_group_id],
             )?;
         }
         tx.commit()?;
@@ -1985,6 +2609,8 @@ impl Store {
             groups.push(Group {
                 item_ids: self.group_item_ids(&id)?,
                 agent_ids: self.group_agent_ids(&id)?,
+                asset_ids: self.group_asset_ids(&id)?,
+                asset_group_ids: self.group_asset_group_ids(&id)?,
                 id,
                 name,
                 high_risk: high_risk != 0,
@@ -2022,6 +2648,8 @@ impl Store {
         Ok(Group {
             item_ids: self.group_item_ids(&id)?,
             agent_ids: self.group_agent_ids(&id)?,
+            asset_ids: self.group_asset_ids(&id)?,
+            asset_group_ids: self.group_asset_group_ids(&id)?,
             id,
             name,
             high_risk: high_risk != 0,
@@ -2974,6 +3602,109 @@ fn random_id_hex() -> Result<String, StoreError> {
     Ok(hex::encode(bytes))
 }
 
+fn valid_asset_name(value: &str) -> Result<String, StoreError> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(StoreError::InvalidAsset("name"));
+    }
+    Ok(value.to_owned())
+}
+
+fn valid_asset_group_name(value: &str) -> Result<String, StoreError> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(StoreError::InvalidAsset("group name"));
+    }
+    Ok(value.to_owned())
+}
+
+fn normalize_asset(
+    kind: &AssetKind,
+    address: &str,
+    port: u16,
+) -> Result<(String, u16), StoreError> {
+    let address = address.trim();
+    match kind {
+        AssetKind::Host => {
+            let address = address.to_ascii_lowercase();
+            if address.is_empty() || address.len() > 253 || !valid_asset_host(&address) {
+                return Err(StoreError::InvalidAsset("host address"));
+            }
+            let port = if port == 0 { 22 } else { port };
+            Ok((address, port))
+        }
+        AssetKind::Network => {
+            if !address.contains('/') {
+                return Err(StoreError::InvalidAsset("network CIDR"));
+            }
+            let network: IpNet = address
+                .parse()
+                .map_err(|_| StoreError::InvalidAsset("network CIDR"))?;
+            Ok((network.to_string(), 0))
+        }
+        AssetKind::Url => {
+            let url = Url::parse(address).map_err(|_| StoreError::InvalidAsset("URL address"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(StoreError::InvalidAsset("URL address"));
+            }
+            Ok((url.to_string(), 0))
+        }
+    }
+}
+
+fn valid_asset_host(value: &str) -> bool {
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if value.starts_with('-') || value.ends_with('-') || value.contains("..") {
+        return false;
+    }
+    value.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
+    let kind_raw: String = row.get(2)?;
+    let kind = match kind_raw.as_str() {
+        "host" => AssetKind::Host,
+        "network" => AssetKind::Network,
+        "url" => AssetKind::Url,
+        _ => return Err(rusqlite::Error::InvalidColumnType(2, kind_raw, Type::Text)),
+    };
+    let port: i64 = row.get(4)?;
+    let port = u16::try_from(port)
+        .map_err(|_| rusqlite::Error::InvalidColumnType(4, "port".into(), Type::Integer))?;
+    Ok(Asset {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind,
+        address: row.get(3)?,
+        port,
+        notes: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn asset_error(error: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(code, _) = &error
+        && code.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return StoreError::AssetExists;
+    }
+    StoreError::Sqlite(error)
+}
+
 fn ensure_v7_columns(conn: &Connection) -> Result<(), StoreError> {
     if !column_exists(conn, "agents", "access_mode")? {
         conn.execute(
@@ -3044,7 +3775,6 @@ mod tests {
             notes: Some("a note".into()),
             secret: b"correct horse battery staple".to_vec(),
             public_key: None,
-            ssh_policy: None,
             canary: false,
         }
     }
@@ -3078,6 +3808,8 @@ mod tests {
                 GroupAccessMode::Inherit,
                 &[group_item],
                 std::slice::from_ref(&agent.id),
+                &[],
+                &[],
             )
             .expect("group");
         assert!(
@@ -3135,6 +3867,8 @@ mod tests {
                 GroupAccessMode::Brokered,
                 std::slice::from_ref(&item),
                 std::slice::from_ref(&agent.id),
+                &[],
+                &[],
             )
             .expect("brokered group");
         store
@@ -3192,6 +3926,8 @@ mod tests {
                 GroupAccessMode::Plaintext,
                 std::slice::from_ref(&plain_item),
                 std::slice::from_ref(&plain_agent.id),
+                &[],
+                &[],
             )
             .expect("plaintext group");
         assert!(
@@ -3207,6 +3943,8 @@ mod tests {
                 GroupAccessMode::Brokered,
                 std::slice::from_ref(&plain_item),
                 std::slice::from_ref(&plain_agent.id),
+                &[],
+                &[],
             )
             .expect("second group");
         assert!(
@@ -3242,6 +3980,8 @@ mod tests {
                 GroupAccessMode::Inherit,
                 &[item_id],
                 std::slice::from_ref(&agent.id),
+                &[],
+                &[],
             )
             .expect("group");
         let wrapped = store
@@ -3317,6 +4057,113 @@ mod tests {
     }
 
     #[test]
+    fn assets_are_many_to_many_and_gated_by_environment() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::SshKey, &payload())
+            .expect("item");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("asset-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let web = store
+            .create_asset("web-01", AssetKind::Host, "Web-01.Example", 0, None)
+            .expect("web");
+        let bastion = store
+            .create_asset("bastion", AssetKind::Host, "bastion.example", 2222, None)
+            .expect("bastion");
+        let other = store
+            .create_asset("other", AssetKind::Host, "other.example", 22, None)
+            .expect("other");
+        let network = store
+            .create_asset("LAN", AssetKind::Network, "192.168.2.0/24", 0, None)
+            .expect("network");
+        let url = store
+            .create_asset("API", AssetKind::Url, "https://api.example.com/v1", 0, None)
+            .expect("url");
+        assert_eq!(web.port, 22);
+        assert_eq!(bastion.port, 2222);
+        assert_eq!(network.kind, AssetKind::Network);
+        assert_eq!(url.kind, AssetKind::Url);
+
+        let web_group = store
+            .create_asset_group("Web tier", None, std::slice::from_ref(&web.id))
+            .expect("asset group");
+        store
+            .set_credential_assets(
+                &item,
+                std::slice::from_ref(&bastion.id),
+                std::slice::from_ref(&web_group.id),
+            )
+            .expect("alignments");
+        let (direct, groups) = store.credential_asset_links(&item).expect("links");
+        assert_eq!(direct, vec![bastion.id.clone()]);
+        assert_eq!(groups, vec![web_group.id.clone()]);
+        assert!(store.credential_can_use_asset(&item, &web.id).expect("web"));
+        assert!(
+            store
+                .credential_can_use_asset(&item, &bastion.id)
+                .expect("bastion")
+        );
+        assert!(
+            !store
+                .credential_can_use_asset(&item, &other.id)
+                .expect("other")
+        );
+
+        let environment = store
+            .create_group(
+                "Production",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                std::slice::from_ref(&agent.id),
+                std::slice::from_ref(&bastion.id),
+                std::slice::from_ref(&web_group.id),
+            )
+            .expect("environment");
+        assert!(
+            store
+                .access_asset_allows(&agent.id, &item, &web.id)
+                .expect("web allowed")
+        );
+        assert!(
+            store
+                .access_asset_allows(&agent.id, &item, &bastion.id)
+                .expect("bastion allowed")
+        );
+        assert!(
+            !store
+                .access_asset_allows(&agent.id, &item, &other.id)
+                .expect("other denied")
+        );
+
+        store
+            .update_group(
+                &environment.id,
+                "Production",
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                std::slice::from_ref(&agent.id),
+                &[],
+                &[],
+            )
+            .expect("remove assets");
+        assert!(
+            !store
+                .access_asset_allows(&agent.id, &item, &web.id)
+                .expect("web denied")
+        );
+        assert!(
+            !store
+                .access_asset_allows(&agent.id, &item, &bastion.id)
+                .expect("bastion denied")
+        );
+    }
+
+    #[test]
     fn group_schedule_gates_group_credentials_not_direct() {
         let (store, vault) = initialized();
         let group_item = store
@@ -3337,6 +4184,8 @@ mod tests {
                 GroupAccessMode::Inherit,
                 std::slice::from_ref(&group_item),
                 std::slice::from_ref(&agent.id),
+                &[],
+                &[],
             )
             .expect("group");
         let now = now_rfc3339().expect("now");
@@ -3418,7 +4267,7 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"9");
+        assert_eq!(version, b"10");
         assert!(store.list_agents().expect("agents").is_empty());
     }
 

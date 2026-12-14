@@ -3,7 +3,7 @@ name = "lotus-exec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Use-only SSH executor for Lotus Bearer"
+description = "Brokered SSH executor for Lotus Bearer"
 
 [dependencies]
 getrandom = "0.4.4"

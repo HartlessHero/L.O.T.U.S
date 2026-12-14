@@ -522,7 +522,10 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .transfer-item:hover { border-color: var(--teal); }
 .transfer-hint { color: var(--muted); font-size: 0.7rem; }
 .transfer-empty { padding: 0.4rem; color: var(--muted); font-size: 0.76rem; list-style: none; }
-.filter-spacer { height: 2.05rem; }
+.filter-spacer { height: 2.4rem; }
+.check-list { display: grid; gap: 0.35rem; max-height: 14rem; overflow: auto; padding: 0.5rem; border: 1px solid var(--line); border-radius: 0.5rem; background: var(--panel-2); }
+.check-row { display: flex; align-items: flex-start; gap: 0.45rem; font-size: 0.82rem; color: var(--text); }
+.check-row input { width: auto; flex: none; margin: 0.15rem 0 0; }
 .selected-list { border: 1px dashed var(--line); border-radius: 6px; padding: 0.2rem; }
 
 /* Sheets */
@@ -850,6 +853,7 @@ body.sheet-open { overflow: hidden; }
 .env-focus-legend.group i { background: var(--teal); }
 .env-focus-legend.agent i { background: #76b9e8; }
 .env-focus-legend.credential i { background: var(--gold); }
+.env-focus-legend.asset i { background: #8bc7a4; }
 .env-focus-legend.host i { background: #526b7a; }
 .env-focus-hint { margin-left: auto; }
 .env-focus-inspector { display: flex; flex-direction: column; overflow: hidden; }
