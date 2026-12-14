@@ -19,7 +19,13 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-PrivateDevices=true
+# In this LXC a private /dev is mounted nodev, so /dev/null opens get EACCES.
+# Keep the device cgroup closed and allow only the pseudo devices SSH needs.
+PrivateDevices=false
+DevicePolicy=closed
+DeviceAllow=/dev/null rwm
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/random r
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
