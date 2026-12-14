@@ -36,8 +36,8 @@ use lotus_core::{
     ActorType, AgentAuthProof, AgentKey, AgentStatus, AuditLog, BackupConfig, BackupFrequency,
     BackupStatus, Decision, EventInput, Grant, GrantMode, GrantStatus, ItemId, ItemPayload,
     ItemType, KdfParams, ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest,
-    SignedProxyRequest, SignedRedeemRequest, Store, StoreError, Surface, VaultKey, create_bundle,
-    verify_agent_signature,
+    SignedProxyRequest, SignedRedeemRequest, Store, StoreError, Surface, UseMode, VaultKey,
+    create_bundle, verify_agent_signature,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -1383,6 +1383,7 @@ async fn list_items(
                 "id": item.id.to_hex(),
                 "name": name,
                 "type": item.item_type.as_str(),
+                "use_modes": item.item_type.use_modes(),
                 "host": host,
                 "version": item.version,
                 "created_at": item.created_at,
@@ -1505,7 +1506,7 @@ async fn create_item(
 
     let item_type = request.kind()?;
     let payload = request.payload()?;
-    if payload.ssh_policy.is_some() && !matches!(item_type, ItemType::SshKey | ItemType::Password) {
+    if payload.ssh_policy.is_some() && !item_type.supports_use_mode(UseMode::SshExec) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "SSH use policy is only valid for login or SSH key credentials",
@@ -1632,6 +1633,7 @@ async fn reveal_item(
         "item": {
             "id": stored.id.to_hex(),
             "type": stored.item_type.as_str(),
+            "use_modes": stored.item_type.use_modes(),
             "version": stored.version,
             "created_at": stored.created_at,
             "updated_at": stored.updated_at,
@@ -2541,6 +2543,22 @@ async fn set_policy(
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, true)?;
     inner.last_activity = Instant::now();
+    if mode == GrantMode::Proxy {
+        let vault = inner
+            .vault
+            .as_ref()
+            .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+        let item = inner
+            .store
+            .get_item(vault, &item_id)
+            .map_err(|error| internal(&error))?;
+        if !item.item_type.supports_use_mode(UseMode::Proxy) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "proxy mode is not supported for this credential type",
+            ));
+        }
+    }
     let action = {
         let vault = inner
             .vault

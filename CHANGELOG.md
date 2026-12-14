@@ -17,6 +17,9 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   authentication kind to `lotus-exec`, rejects replayed or stale exec requests,
   and has executor tests for argument validation, authentication selection,
   output caps and timeout cleanup.
+- Credential types now declare explicit use modes (`redeem`, `proxy`, `ssh_exec`);
+  `GET /api/items` and detail responses expose them, and proxy policy creation
+  rejects unsupported item types.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.

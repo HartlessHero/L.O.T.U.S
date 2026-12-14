@@ -280,6 +280,11 @@ the secret for a PEM header. `lotus-exec` runs the command with pinned `known_ho
 shell, a capped output and a timeout that kills the local process group. A timed-out remote
 command may continue on the target; the executor cannot reliably terminate it.
 
+Item types declare their supported use modes. `password` supports redeem, proxy and SSH exec;
+`token` supports redeem and proxy; `ssh` supports redeem and SSH exec; notes and recovery codes
+support redeem only. `GET /api/items` and the detail response expose `use_modes`, and proxy policy
+creation rejects a type that cannot be proxied.
+
 ## 9. Memory and process hygiene
 
 - `mlockall(MCL_CURRENT | MCL_FUTURE)` at startup; refuse to start if it fails.

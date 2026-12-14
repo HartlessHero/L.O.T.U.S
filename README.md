@@ -28,7 +28,7 @@ It is built for the case where one person runs several agents and needs to give
 them access to real systems without putting passwords in prompts, environment
 files, or an agent framework's memory.
 
-**Status: v0.12.0.** The suite contains 126 tests; formatting and clippy are
+**Status: v0.12.0.** The suite contains 127 tests; formatting and clippy are
 clean. The daemon is a source build; the last
 signed release was 0.10.7. This code has not had an external security audit, and
 the off-host audit anchor is still an open design decision.

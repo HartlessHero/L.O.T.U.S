@@ -406,6 +406,26 @@ impl fmt::Display for ItemId {
     }
 }
 
+/// The ways a credential can be exercised. Redeem is the universal fallback;
+/// proxy and SSH exec are protocol-specific capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UseMode {
+    Redeem,
+    Proxy,
+    SshExec,
+}
+
+impl UseMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Redeem => "redeem",
+            Self::Proxy => "proxy",
+            Self::SshExec => "ssh_exec",
+        }
+    }
+}
+
 /// The clear, indexed item type. Names and secrets remain inside the blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemType {
@@ -425,6 +445,21 @@ impl ItemType {
             Self::RecoveryCode => "recovery",
             Self::Note => "note",
         }
+    }
+
+    /// Capabilities are explicit so the API, GUI and agent broker cannot
+    /// advertise a mode the item type cannot support.
+    pub fn use_modes(self) -> &'static [UseMode] {
+        match self {
+            Self::Password => &[UseMode::Redeem, UseMode::Proxy, UseMode::SshExec],
+            Self::Token => &[UseMode::Redeem, UseMode::Proxy],
+            Self::SshKey => &[UseMode::Redeem, UseMode::SshExec],
+            Self::RecoveryCode | Self::Note => &[UseMode::Redeem],
+        }
+    }
+
+    pub fn supports_use_mode(self, mode: UseMode) -> bool {
+        self.use_modes().contains(&mode)
     }
 
     pub fn parse(value: &str) -> Result<Self, StoreError> {
@@ -2651,6 +2686,18 @@ mod tests {
         assert!(!season.allows(monday_18));
         assert!(!season.allows(sunday_10));
         assert!(!season.allows(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap()));
+    }
+
+    #[test]
+    fn item_type_use_modes_are_explicit() {
+        assert!(ItemType::Password.supports_use_mode(UseMode::Proxy));
+        assert!(ItemType::Password.supports_use_mode(UseMode::SshExec));
+        assert!(ItemType::Token.supports_use_mode(UseMode::Proxy));
+        assert!(!ItemType::Token.supports_use_mode(UseMode::SshExec));
+        assert!(ItemType::SshKey.supports_use_mode(UseMode::SshExec));
+        assert!(!ItemType::SshKey.supports_use_mode(UseMode::Proxy));
+        assert_eq!(ItemType::Note.use_modes(), &[UseMode::Redeem]);
+        assert_eq!(UseMode::SshExec.as_str(), "ssh_exec");
     }
 
     #[test]
