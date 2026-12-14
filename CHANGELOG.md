@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.13.0 — 2026-12-14
+
+Agent access inheritance, time-locked badges and an in-sheet schedule link.
+
+- Groups and agents now carry an access mode. A group selects **Brokered Use**,
+  **Plaintext Reveal**, or **Inherit existing rules**; an agent can inherit the
+  group decision or override it. An explicit agent override wins; otherwise any
+  brokered group wins over a plaintext one. The credential rule must still
+  permit redemption, so a mode can restrict access but never grant a policy.
+- Agent settings gain **Credential disclosure** and **Vault unlock** controls.
+  Vault unlock can inherit from groups or deny; individual grants remain a
+  group capability because the ML-KEM wrap is issued per unlock group.
+- Agent access changes are audited as `agent.access`.
+- Agents with an access schedule, expiry or auto-delete show a small clock/lock
+  badge in the Agents and Environment views; always-open agents show no badge.
+- The agent sheet shows the current access schedule and an **Edit schedule**
+  action that opens the Schedules tab with that agent selected. The Schedules
+  tab remains the fleet view.
+- Schema v7 adds `groups.access_mode`, `agents.access_mode` and
+  `agents.unlock_mode`; existing rows migrate to `inherit` so their policy
+  behavior is preserved.
+- 138 tests pass; formatting and clippy are clean.
+
 ## 0.12.0 — 2026-12-13
 
 MCP agent enrollment and ML-KEM-768 unlock groups.

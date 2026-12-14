@@ -272,6 +272,12 @@ Supporting controls:
 - Group membership grants access. The legacy `high_risk` field is metadata only; there is no
   approval queue in v0.12.0. A membership-only apply preserves each existing grant's plaintext
   setting; only an explicit `allow_redeem` query changes it. New policies default to brokered.
+- **Group and agent access modes add inheritance without weakening the policy check.** A group
+  selects `brokered`, `plaintext` or `inherit`; an agent selects `inherit`, `brokered` or
+  `plaintext`. An explicit agent override wins; otherwise any brokered group wins over a
+  plaintext one. The policy's `allow_redeem` must still permit redemption, so these modes can
+  restrict plaintext but never grant it. An agent may also set `unlock_mode = denied`; group
+  membership remains the only way to grant the ML-KEM unlock wrap.
 - Rate limits per agent and per item; repeated denials raise an alert.
 - Canary items: fake credentials that no legitimate workflow needs. Any read is an incident.
 

@@ -23,9 +23,10 @@ pub mod store;
 pub mod vault;
 
 pub use agent::{
-    Agent, AgentAuthProof, AgentKey, AgentRequest, AgentStatus, ExecRequest, Grant, GrantMode,
-    GrantStatus, Policy, ProxyPolicy, ProxyRequest, RedeemRequest, SignedAgentRequest,
-    SignedExecRequest, SignedProxyRequest, SignedRedeemRequest, verify as verify_agent_signature,
+    Agent, AgentAccessMode, AgentAuthProof, AgentKey, AgentRequest, AgentStatus, AgentUnlockMode,
+    ExecRequest, Grant, GrantMode, GrantStatus, Policy, ProxyPolicy, ProxyRequest, RedeemRequest,
+    SignedAgentRequest, SignedExecRequest, SignedProxyRequest, SignedRedeemRequest,
+    verify as verify_agent_signature,
 };
 pub use audit::{
     ActorType, AuditEvent, AuditKey, AuditLog, Decision, DetailValue, EventInput, Source, Surface,
@@ -43,8 +44,8 @@ pub use kdf::KdfParams;
 pub use recovery::{RecoveryEnvelope, RecoveryKey};
 pub use secret::{ItemKey, RootKey, VaultKey};
 pub use store::{
-    AgentEnrollment, AgentUnlockWrap, Group, ItemId, ItemPayload, ItemSummary, ItemType, Season,
-    SeasonMode, Store, StoreError, StoredItem, UseMode,
+    AgentEnrollment, AgentUnlockWrap, Group, GroupAccessMode, ItemId, ItemPayload, ItemSummary,
+    ItemType, Season, SeasonMode, Store, StoreError, StoredItem, UseMode,
 };
 pub use vault::{create_vault, unlock_vault, wrap_vault_key};
 

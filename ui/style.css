@@ -297,6 +297,10 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .agent-access-editor .section-head { align-items: flex-start; margin-bottom: 0.45rem; }
 .agent-access-editor .section-head h3 { margin: 0; }
 .agent-access-editor .section-head .muted { margin-top: 0.18rem; font-size: 0.76rem; }
+.agent-schedule-editor { margin-top: 1rem; padding-top: 0.8rem; border-top: 1px solid var(--line-soft); }
+.agent-schedule-editor .section-head { align-items: flex-start; margin-bottom: 0.45rem; }
+.agent-schedule-editor .section-head h3 { margin: 0; }
+.agent-schedule-editor .section-head .muted { margin-top: 0.18rem; font-size: 0.76rem; }
 .agent-direct-add { margin-top: 0.7rem; }
 .agent-direct-add label { display: block; }
 .agent-direct-add .button-row { display: flex; gap: 0.45rem; align-items: center; }
@@ -479,6 +483,7 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .tree-icon { width: 0.85rem; height: 0.85rem; flex: none; fill: none; stroke: var(--gold); stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 .agent-name .tree-icon { margin-left: 0.25rem; vertical-align: -0.1em; }
 .env-card-title .tree-icon { margin-left: auto; }
+.env-card-title .time-icon { margin-left: 0.25rem; }
 .tree-empty { color: var(--muted); font-size: 0.8rem; }
 
 /* Transfer lists */

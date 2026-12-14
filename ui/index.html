@@ -740,8 +740,13 @@
 
       <label class="inline"><input id="group-unlock" type="checkbox"> Allow members to unlock the vault</label>
       <p class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
-      <label class="inline"><input id="group-allow-plaintext" type="checkbox"> Allow plaintext redemption for this group</label>
-      <p class="field-hint">Off by default: new access rules are brokered, so agents use credentials without receiving the secret. This checkbox is explicit: saving the form applies it to existing rules. Changing membership alone preserves each rule's current plaintext or brokered setting.</p>
+      <label for="group-access-mode">Credential disclosure</label>
+      <select id="group-access-mode">
+        <option value="brokered">Brokered Use — agents use credentials without receiving them</option>
+        <option value="plaintext">Plaintext Reveal — agents may receive the raw secret</option>
+        <option value="inherit">Inherit existing rule settings</option>
+      </select>
+      <p class="field-hint">Brokered is the default. Plaintext is an explicit exception and is still limited to credentials whose rule permits redemption. Inherit preserves each existing rule and is used by legacy groups.</p>
       <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group; removing a member does not revoke access already granted.</p>
     </form>
     <div class="sheet-actions">
@@ -758,6 +763,39 @@
       <button id="agent-sheet-close" type="button" class="quiet sheet-close" aria-label="Close agent details">Close</button>
     </div>
     <div id="agent-tree" class="tree-panel"></div>
+    <div class="agent-access-editor">
+      <div class="section-head">
+        <div>
+          <h3>Access settings</h3>
+          <p class="muted">Inherit from groups or set an individual override.</p>
+        </div>
+      </div>
+      <label for="agent-access-mode">Credential disclosure</label>
+      <select id="agent-access-mode">
+        <option value="inherit">Inherit from groups</option>
+        <option value="brokered">Brokered Use</option>
+        <option value="plaintext">Plaintext Reveal</option>
+      </select>
+      <p class="field-hint">Brokered lets the agent use credentials without receiving them. Plaintext only applies where a credential rule already permits redemption. An individual override outranks group defaults.</p>
+      <label for="agent-unlock-mode">Vault unlock</label>
+      <select id="agent-unlock-mode">
+        <option value="inherit">Inherit from groups</option>
+        <option value="denied">Deny</option>
+      </select>
+      <p class="field-hint">To grant unlock, add the agent to an access group with Vault Unlock enabled.</p>
+      <div class="button-row">
+        <button id="agent-access-save" type="button">Save access settings</button>
+      </div>
+    </div>
+    <div class="agent-schedule-editor">
+      <div class="section-head">
+        <div>
+          <h3>Access schedule</h3>
+          <p id="agent-schedule-summary" class="muted">No schedule — always open.</p>
+        </div>
+        <button id="agent-schedule-edit" type="button" class="quiet">Edit schedule</button>
+      </div>
+    </div>
     <div class="agent-access-editor">
       <div class="section-head">
         <div>

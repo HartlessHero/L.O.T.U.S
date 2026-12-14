@@ -27,7 +27,6 @@ let groupDraftItems = new Set();
 let groupDraftAgents = new Set();
 let groupSheetReturnFocus = null;
 let agentSheetReturnFocus = null;
-let groupPlaintextDirty = false;
 
 const ENV_FOCUS_ORDER_KEY = "lotus.environment.order.v1";
 let envFocusOrder = loadEnvFocusOrder();
@@ -495,6 +494,9 @@ function renderAgents() {
     if (agentNeedsKeyIcon(agent.id)) {
       name.append(" ", keyBadgeIcon(agentBrokerProblem(agent.id)));
     }
+    if (agentHasTimeLock(agent.id)) {
+      name.append(" ", timeLockBadgeIcon(`Time-locked: ${agentSchedule(agent.id)?.summary || "access schedule"}`));
+    }
     const status = document.createElement("span");
     status.className = `status-pill ${agent.status}`;
     status.textContent = agent.status;
@@ -757,7 +759,23 @@ function groupsForAgent(agentId) {
 }
 
 function agentCanUnlock(agentId) {
-  return groupsForAgent(agentId).some((group) => group.can_unlock);
+  const agent = agentById(agentId);
+  return (
+    agent?.unlock_mode !== "denied" &&
+    groupsForAgent(agentId).some((group) => group.can_unlock)
+  );
+}
+
+function agentSchedule(agentId) {
+  return state.seasons.find((entry) => entry.agent_id === agentId) || null;
+}
+
+function agentHasTimeLock(agentId) {
+  const season = agentSchedule(agentId);
+  return Boolean(
+    season &&
+      (season.mode === "window" || season.expires_at || season.auto_delete_at),
+  );
 }
 
 function directItemsForAgent(agentId) {
@@ -805,6 +823,27 @@ function keyBadgeIcon(titleText = "No brokered credential access") {
   const title = document.createElementNS(namespace, "title");
   title.textContent = titleText;
   svg.append(title, bow, shaft);
+  return svg;
+}
+
+function timeLockBadgeIcon(titleText = "Time-locked") {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "tree-icon time-icon");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", titleText);
+  const shackle = document.createElementNS(namespace, "path");
+  shackle.setAttribute("d", "M9 8V6a3 3 0 0 1 6 0v2");
+  const face = document.createElementNS(namespace, "circle");
+  face.setAttribute("cx", "12");
+  face.setAttribute("cy", "13");
+  face.setAttribute("r", "6");
+  const hands = document.createElementNS(namespace, "path");
+  hands.setAttribute("d", "M12 10v3l2 1");
+  const title = document.createElementNS(namespace, "title");
+  title.textContent = titleText;
+  svg.append(title, shackle, face, hands);
   return svg;
 }
 
@@ -1051,6 +1090,29 @@ async function grantDirectAccess() {
   message(`Direct access granted: ${agent.name} can use ${item.name || "that credential"}.`);
 }
 
+async function saveAgentAccessSettings() {
+  const agent = agentById(activeAgentSheetId);
+  if (!agent) return;
+  const button = el("agent-access-save");
+  button.disabled = true;
+  try {
+    await api(`/api/agents/${agent.id}/access`, {
+      method: "POST",
+      body: JSON.stringify({
+        access_mode: el("agent-access-mode").value,
+        unlock_mode: el("agent-unlock-mode").value,
+      }),
+    });
+    await loadManagement();
+    renderAgentSheet(agent.id);
+    message("Agent access settings saved.");
+  } catch (error) {
+    message(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function setDirectRedemption(agent, item, allowRedeem) {
   await api("/api/policies", {
     method: "POST",
@@ -1084,6 +1146,17 @@ function renderAgentSheet(agentId) {
     const groups = groupsForAgent(agentId);
     const direct = directItemsForAgent(agentId);
     meta.textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
+  }
+  const accessMode = el("agent-access-mode");
+  if (accessMode) accessMode.value = agent.access_mode || "inherit";
+  const unlockMode = el("agent-unlock-mode");
+  if (unlockMode) unlockMode.value = agent.unlock_mode || "inherit";
+  const scheduleSummary = el("agent-schedule-summary");
+  if (scheduleSummary) {
+    const season = agentSchedule(agentId);
+    scheduleSummary.textContent = season
+      ? `${season.summary} · ${season.active_now ? "open now" : "closed now"}`
+      : "No schedule — always open.";
   }
   container.textContent = "";
   container.append(treeList(root));
@@ -1207,6 +1280,13 @@ async function handleEnvironmentDrop(targetKind, targetId, raw) {
   }
 }
 
+function groupAccessModeValue(group) {
+  if (["inherit", "brokered", "plaintext"].includes(group.access_mode)) {
+    return group.access_mode;
+  }
+  return groupPlaintextState(group);
+}
+
 function groupPlaintextState(group) {
   const policies = state.policies.filter(
     (policy) =>
@@ -1214,10 +1294,10 @@ function groupPlaintextState(group) {
       group.item_ids.includes(policy.item_id) &&
       group.agent_ids.includes(policy.agent_id),
   );
-  if (policies.length === 0) return "empty";
+  if (policies.length === 0) return "brokered";
   const plaintext = policies.every((policy) => policy.allow_redeem === true);
   const brokered = policies.every((policy) => policy.allow_redeem === false);
-  return plaintext ? "plaintext" : brokered ? "brokered" : "mixed";
+  return plaintext ? "plaintext" : brokered ? "brokered" : "inherit";
 }
 
 async function saveGroupMembership(group, itemIds, agentIds) {
@@ -1227,6 +1307,7 @@ async function saveGroupMembership(group, itemIds, agentIds) {
       name: group.name,
       high_risk: false,
       can_unlock: Boolean(group.can_unlock),
+      access_mode: group.access_mode || "inherit",
       item_ids: itemIds,
       agent_ids: agentIds,
     }),
@@ -1357,6 +1438,11 @@ function renderEnvironment() {
     const card = envCard("agent", agent.id, agent.name, meta, "Drop a credential for direct access");
     if (agentNeedsKeyIcon(agent.id)) {
       card.querySelector(".env-card-title")?.append(keyBadgeIcon(agentBrokerProblem(agent.id)));
+    }
+    if (agentHasTimeLock(agent.id)) {
+      card
+        .querySelector(".env-card-title")
+        ?.append(timeLockBadgeIcon(`Time-locked: ${agentSchedule(agent.id)?.summary || "access schedule"}`));
     }
     const editAccess = document.createElement("button");
     editAccess.type = "button";
@@ -2171,10 +2257,7 @@ function renderSeasons() {
   el("season-empty").hidden = state.seasons.length > 0;
 }
 
-function beginSeasonEdit(agentId) {
-  const season = state.seasons.find((entry) => entry.agent_id === agentId);
-  if (!season) return;
-  el("season-agent").value = agentId;
+function applySeasonToForm(season) {
   el("season-mode").value = season.mode;
   el("season-start").value = minutesToTime(season.start_minute);
   el("season-end").value = minutesToTime(season.end_minute);
@@ -2186,6 +2269,24 @@ function beginSeasonEdit(agentId) {
   }
   el("season-clear").disabled = false;
   toggleSeasonWindow();
+}
+
+function beginSeasonEdit(agentId) {
+  const season = state.seasons.find((entry) => entry.agent_id === agentId);
+  if (!season) return;
+  el("season-agent").value = agentId;
+  applySeasonToForm(season);
+  activateTab("schedules");
+  el("season-mode").focus();
+}
+
+function beginAgentSchedule(agentId) {
+  if (!agentById(agentId)) return;
+  closeAgentSheet();
+  resetSeasonForm();
+  el("season-agent").value = agentId;
+  const season = state.seasons.find((entry) => entry.agent_id === agentId);
+  if (season) applySeasonToForm(season);
   activateTab("schedules");
   el("season-mode").focus();
 }
@@ -2275,10 +2376,7 @@ function beginGroupEdit(id, opener = null) {
   state.selectedEnvironment = { kind: "group", id };
   el("group-name").value = group.name;
   el("group-unlock").checked = Boolean(group.can_unlock);
-  const plaintextState = groupPlaintextState(group);
-  el("group-allow-plaintext").checked = plaintextState === "plaintext";
-  el("group-allow-plaintext").indeterminate = plaintextState === "mixed";
-  groupPlaintextDirty = false;
+  el("group-access-mode").value = groupAccessModeValue(group);
   el("group-form-title").textContent = "Access group";
   el("group-submit").textContent = "Save and apply access";
   renderGroups();
@@ -2294,9 +2392,8 @@ function resetGroupForm() {
   editingGroup = null;
   groupDraftItems = new Set();
   groupDraftAgents = new Set();
-  groupPlaintextDirty = false;
   el("group-form").reset();
-  el("group-allow-plaintext").indeterminate = false;
+  el("group-access-mode").value = "brokered";
   el("group-form-title").textContent = "New access group";
   el("group-submit").textContent = "Save and apply access";
   const tree = el("group-tree-panel");
@@ -2742,10 +2839,6 @@ el("recover-form").addEventListener("submit", async (event) => {
 });
 
 el("item-type").addEventListener("change", syncSshFields);
-el("group-allow-plaintext").addEventListener("change", () => {
-  groupPlaintextDirty = true;
-  el("group-allow-plaintext").indeterminate = false;
-});
 
 el("generate-ssh-key").addEventListener("click", async () => {
   const button = el("generate-ssh-key");
@@ -3083,6 +3176,7 @@ el("group-form").addEventListener("submit", async (event) => {
   const payload = {
     name: el("group-name").value,
     can_unlock: el("group-unlock").checked,
+    access_mode: el("group-access-mode").value,
     item_ids: [...groupDraftItems],
     agent_ids: [...groupDraftAgents],
   };
@@ -3096,10 +3190,11 @@ el("group-form").addEventListener("submit", async (event) => {
     let applied = null;
     let applyError = "";
     if (groupId) {
-      const allowPlaintext = el("group-allow-plaintext").checked;
-      const applyQuery = groupPlaintextDirty
-        ? `?allow_redeem=${allowPlaintext ? "true" : "false"}`
-        : "";
+      const accessMode = el("group-access-mode").value;
+      const applyQuery =
+        accessMode === "inherit"
+          ? ""
+          : `?allow_redeem=${accessMode === "plaintext" ? "true" : "false"}`;
       try {
         applied = await api(
           `/api/groups/${groupId}/apply${applyQuery}`,
@@ -3171,6 +3266,14 @@ el("agent-sheet-close").addEventListener("click", () => closeAgentSheet());
 
 el("agent-direct-add").addEventListener("click", () => {
   grantDirectAccess().catch((error) => message(error.message));
+});
+
+el("agent-access-save").addEventListener("click", () => {
+  saveAgentAccessSettings().catch((error) => message(error.message));
+});
+
+el("agent-schedule-edit").addEventListener("click", () => {
+  if (activeAgentSheetId) beginAgentSchedule(activeAgentSheetId);
 });
 
 el("sheet-scrim").addEventListener("click", () => {

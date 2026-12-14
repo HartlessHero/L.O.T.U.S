@@ -95,6 +95,59 @@ impl GrantStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAccessMode {
+    #[default]
+    Inherit,
+    Brokered,
+    Plaintext,
+}
+
+impl AgentAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Brokered => "brokered",
+            Self::Plaintext => "plaintext",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "inherit" => Ok(Self::Inherit),
+            "brokered" => Ok(Self::Brokered),
+            "plaintext" => Ok(Self::Plaintext),
+            _ => Err(Error::UnsupportedSuite("unknown agent access mode".into())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentUnlockMode {
+    #[default]
+    Inherit,
+    Denied,
+}
+
+impl AgentUnlockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Denied => "denied",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "inherit" => Ok(Self::Inherit),
+            "denied" => Ok(Self::Denied),
+            _ => Err(Error::UnsupportedSuite("unknown agent unlock mode".into())),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -102,6 +155,10 @@ pub struct Agent {
     pub public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem_public_key: Option<String>,
+    #[serde(default)]
+    pub access_mode: AgentAccessMode,
+    #[serde(default)]
+    pub unlock_mode: AgentUnlockMode,
     pub status: AgentStatus,
     pub created_at: String,
     pub revoked_at: Option<String>,

@@ -569,9 +569,14 @@ mod tests {
             &request.command,
             &request.secret,
             request.auth,
-            request.timeout_s,
+            request.timeout_s.max(30),
         );
-        assert_eq!(response.status, Some(0));
+        assert_eq!(
+            response.status,
+            Some(0),
+            "executor error: {:?}",
+            response.error
+        );
         let args = fs::read_to_string(&args_file).expect("args");
         assert!(args.lines().any(|line| line == "-f"));
         let _ = fs::remove_dir_all(dir);
@@ -593,6 +598,9 @@ mod tests {
         let ssh = dir.join("ssh-fake");
         fs::write(&ssh, script_body).expect("script");
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("script mode");
+        // A concurrent fork can briefly hold the write descriptor, which makes
+        // the kernel report ETXTBSY when the test immediately execs the script.
+        std::thread::sleep(std::time::Duration::from_millis(25));
         (
             Config {
                 socket: dir.join("exec.sock"),

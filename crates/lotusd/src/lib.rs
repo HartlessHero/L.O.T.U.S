@@ -33,11 +33,11 @@ use tokio::net::{TcpListener, UnixStream};
 use tower::ServiceExt;
 
 use lotus_core::{
-    ActorType, AgentAuthProof, AgentKey, AgentStatus, AuditLog, BackupConfig, BackupFrequency,
-    BackupStatus, Decision, EventInput, Grant, GrantMode, GrantStatus, ItemId, ItemPayload,
-    ItemType, KdfParams, ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest,
-    SignedProxyRequest, SignedRedeemRequest, Store, StoreError, Surface, UseMode, VaultKey,
-    create_bundle, verify_agent_signature,
+    ActorType, AgentAccessMode, AgentAuthProof, AgentKey, AgentStatus, AgentUnlockMode, AuditLog,
+    BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, Grant, GrantMode,
+    GrantStatus, GroupAccessMode, ItemId, ItemPayload, ItemType, KdfParams, ProxyPolicy, Season,
+    SeasonMode, SignedAgentRequest, SignedExecRequest, SignedProxyRequest, SignedRedeemRequest,
+    Store, StoreError, Surface, UseMode, VaultKey, create_bundle, verify_agent_signature,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -409,6 +409,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/enrollments/{id}/approve", post(approve_enrollment))
         .route("/api/enrollments/{id}/deny", post(deny_enrollment))
         .route("/api/agents/{id}", post(rename_agent))
+        .route("/api/agents/{id}/access", post(set_agent_access))
         .route("/api/agents/{id}/revoke", post(revoke_agent))
         .route("/api/agents/{id}/enabled", post(set_agent_enabled))
         .route("/api/agents/{id}/delete", post(delete_agent))
@@ -1697,12 +1698,20 @@ struct AgentRenameRequest {
 }
 
 #[derive(Deserialize)]
+struct AgentAccessRequest {
+    access_mode: String,
+    unlock_mode: String,
+}
+
+#[derive(Deserialize)]
 struct GroupRequest {
     name: String,
     #[serde(default)]
     high_risk: bool,
     #[serde(default)]
     can_unlock: bool,
+    #[serde(default)]
+    access_mode: Option<String>,
     #[serde(default)]
     item_ids: Vec<String>,
     #[serde(default)]
@@ -1786,6 +1795,8 @@ async fn list_agents(
                 "name": agent.name,
                 "public_key": agent.public_key,
                 "status": agent.status,
+                "access_mode": agent.access_mode,
+                "unlock_mode": agent.unlock_mode,
                 "seed_status": seed_status,
                 "created_at": agent.created_at,
                 "revoked_at": agent.revoked_at,
@@ -2108,6 +2119,44 @@ async fn rename_agent(
     Ok(Json(json!({"agent": agent})).into_response())
 }
 
+async fn set_agent_access(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<AgentAccessRequest>,
+) -> Result<Response, ApiError> {
+    let access_mode = AgentAccessMode::parse(&request.access_mode)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid access mode"))?;
+    let unlock_mode = AgentUnlockMode::parse(&request.unlock_mode)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid unlock mode"))?;
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let current = inner.store.get_agent(&id).map_err(|error| match error {
+        StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "agent not found"),
+        other => internal(&other),
+    })?;
+    if current.status == AgentStatus::Revoked {
+        return Err(api_error(StatusCode::FORBIDDEN, "agent is revoked"));
+    }
+    audit_optional(
+        &mut inner,
+        "agent.access",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("agent:{id}")),
+    )?;
+    let agent = inner
+        .store
+        .set_agent_access(&id, access_mode, unlock_mode)
+        .map_err(|error| match error {
+            StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "agent not found"),
+            other => internal(&other),
+        })?;
+    Ok(Json(json!({"agent": agent})).into_response())
+}
+
 async fn revoke_agent(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -2282,6 +2331,11 @@ async fn create_group(
     Json(request): Json<GroupRequest>,
 ) -> Result<Response, ApiError> {
     let item_ids = parse_group_items(&request.item_ids)?;
+    let access_mode = match request.access_mode.as_deref() {
+        Some(value) => GroupAccessMode::parse(value)
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid group access mode"))?,
+        None => GroupAccessMode::Inherit,
+    };
     let mut inner = state.lock_inner();
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, true)?;
@@ -2291,6 +2345,8 @@ async fn create_group(
         .create_group(
             &request.name,
             request.high_risk,
+            request.can_unlock,
+            access_mode,
             &item_ids,
             &request.agent_ids,
         )
@@ -2332,12 +2388,19 @@ async fn update_group(
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, true)?;
     inner.last_activity = Instant::now();
+    let current = inner.store.get_group(&id).map_err(group_store_error)?;
+    let access_mode = match request.access_mode.as_deref() {
+        Some(value) => GroupAccessMode::parse(value)
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid group access mode"))?,
+        None => current.access_mode,
+    };
     let group = inner
         .store
         .update_group(
             &id,
             &request.name,
             request.high_risk,
+            access_mode,
             &item_ids,
             &request.agent_ids,
         )
@@ -2426,6 +2489,7 @@ async fn apply_group(
     let mut updated = 0u32;
     let mut skipped = 0u32;
     let mut revoked_agents = 0u32;
+    let group_plaintext = group.access_mode == GroupAccessMode::Plaintext;
     for agent_id in &group.agent_ids {
         let agent = inner
             .store
@@ -2479,7 +2543,7 @@ async fn apply_group(
                     &item_id,
                     GrantMode::Grant,
                     false,
-                    apply.allow_redeem.unwrap_or(false),
+                    apply.allow_redeem.unwrap_or(group_plaintext),
                     None,
                 )
                 .map_err(|error| internal(&error))?;
@@ -3094,6 +3158,16 @@ async fn agent_unlock_groups(
         .store
         .list_agent_unlock_wraps(&agent_id)
         .map_err(|error| internal(&error))?;
+    let agent = inner
+        .store
+        .get_agent(&agent_id)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+    if agent.unlock_mode == AgentUnlockMode::Denied {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "agent vault unlock is denied",
+        ));
+    }
     let rows: Vec<Value> = wraps
         .into_iter()
         .map(|wrap| {
@@ -3121,6 +3195,16 @@ async fn agent_unlock_group(
         .store
         .list_agent_unlock_wraps(&agent_id)
         .map_err(|error| internal(&error))?;
+    let agent = inner
+        .store
+        .get_agent(&agent_id)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+    if agent.unlock_mode == AgentUnlockMode::Denied {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "agent vault unlock is denied",
+        ));
+    }
     let wrap = wraps
         .into_iter()
         .find(|wrap| wrap.group_id == group_id)
@@ -3152,6 +3236,16 @@ async fn agent_unlock(
         .store
         .list_agent_unlock_wraps(&agent_id)
         .map_err(|error| internal(&error))?;
+    let agent = inner
+        .store
+        .get_agent(&agent_id)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+    if agent.unlock_mode == AgentUnlockMode::Denied {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "agent vault unlock is denied",
+        ));
+    }
     if !wraps.iter().any(|wrap| wrap.group_id == request.group_id) {
         return Err(api_error(StatusCode::FORBIDDEN, "not in this unlock group"));
     }
@@ -3730,17 +3824,22 @@ async fn agent_request(
         )?;
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
-    if request.mode == GrantMode::Grant && !policy.allow_redeem && item.payload.ssh_policy.is_none()
-    {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.request",
-            Decision::Deny,
-            Some("plaintext_not_allowed"),
-            Some(format!("item:{}", item_id.to_hex())),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    if request.mode == GrantMode::Grant && item.payload.ssh_policy.is_none() {
+        let allowed = inner
+            .store
+            .effective_allow_redeem(&agent_id, &item_id, policy.allow_redeem)
+            .map_err(|error| internal(&error))?;
+        if !allowed {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "grant.request",
+                Decision::Deny,
+                Some("plaintext_not_allowed"),
+                Some(format!("item:{}", item_id.to_hex())),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
     }
     if request.ttl_s == 0 || request.ttl_s > lotus_core::agent::MAX_TTL_SECONDS {
         audit_agent(
@@ -3914,7 +4013,11 @@ async fn agent_redeem(
             .store
             .policy_for(vault, &agent_id, &item_id)
             .map_err(|error| internal(&error))?;
-        policy.map(|policy| policy.allow_redeem).unwrap_or(false)
+        let policy_allow = policy.map(|policy| policy.allow_redeem).unwrap_or(false);
+        inner
+            .store
+            .effective_allow_redeem(&agent_id, &item_id, policy_allow)
+            .map_err(|error| internal(&error))?
     };
     if !allow_redeem {
         audit_agent(
@@ -5492,6 +5595,76 @@ mod tests {
                 .iter()
                 .any(|event| event["action"] == "policy.migrate"),
             "unlock must audit the policy migration"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_access_settings_round_trip() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let (cookie, csrf) = login_tokens(&app).await;
+        let agent = {
+            let inner = state.lock_inner();
+            let key = AgentKey::generate();
+            inner
+                .store
+                .create_agent("access-agent", &key.verifying_key_hex())
+                .expect("agent")
+        };
+        let path = format!("/api/agents/{}/access", agent.id);
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &path,
+                    Some(json!({"access_mode":"plaintext","unlock_mode":"denied"})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("access");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = body(response).await;
+        assert_eq!(value["agent"]["access_mode"], "plaintext");
+        assert_eq!(value["agent"]["unlock_mode"], "denied");
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/agents", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("agents");
+        let listed = body(response).await;
+        let listed_agent = listed["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|entry| entry["id"] == agent.id)
+            .expect("agent listed");
+        assert_eq!(listed_agent["access_mode"], "plaintext");
+        assert_eq!(listed_agent["unlock_mode"], "denied");
+
+        let response = app
+            .oneshot(authed(
+                request(Method::GET, "/api/events?limit=50", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("events");
+        let events = body(response).await;
+        assert!(
+            events["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .any(|event| event["action"] == "agent.access"),
+            "access settings must be audited"
         );
     }
 

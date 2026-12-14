@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::aead;
-use crate::agent::{Agent, AgentStatus, Grant, GrantMode, GrantStatus, Policy};
+use crate::agent::{
+    Agent, AgentAccessMode, AgentStatus, AgentUnlockMode, Grant, GrantMode, GrantStatus, Policy,
+};
 use crate::audit::AuditKey;
 use crate::envelope::Envelope;
 use crate::error::Error;
@@ -20,7 +22,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION: &str = "7";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -52,6 +54,36 @@ struct LegacyPolicyMigration {
     blob: Vec<u8>,
 }
 
+/// A group's default disclosure policy. `Inherit` keeps the historical
+/// per-rule setting; new groups start brokered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAccessMode {
+    #[default]
+    Inherit,
+    Brokered,
+    Plaintext,
+}
+
+impl GroupAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Brokered => "brokered",
+            Self::Plaintext => "plaintext",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "inherit" => Ok(Self::Inherit),
+            "brokered" => Ok(Self::Brokered),
+            "plaintext" => Ok(Self::Plaintext),
+            _ => Err(StoreError::Corrupt("group access mode")),
+        }
+    }
+}
+
 /// A named bundle of credentials and the agents it is applied to.
 #[derive(Debug, Clone, Serialize)]
 pub struct Group {
@@ -59,6 +91,7 @@ pub struct Group {
     pub name: String,
     pub high_risk: bool,
     pub can_unlock: bool,
+    pub access_mode: GroupAccessMode,
     pub item_ids: Vec<String>,
     pub agent_ids: Vec<String>,
     pub created_at: String,
@@ -80,6 +113,8 @@ type AgentRow = (
     String,
     String,
     Option<String>,
+    String,
+    String,
     String,
     String,
     Option<String>,
@@ -209,6 +244,8 @@ CREATE TABLE IF NOT EXISTS agents (
     name       TEXT NOT NULL,
     public_key TEXT NOT NULL,
     kem_public_key TEXT,
+    access_mode TEXT NOT NULL DEFAULT 'inherit',
+    unlock_mode TEXT NOT NULL DEFAULT 'inherit',
     status     TEXT NOT NULL,
     created_at TEXT NOT NULL,
     revoked_at TEXT
@@ -246,6 +283,7 @@ CREATE TABLE IF NOT EXISTS groups (
     name       TEXT NOT NULL COLLATE NOCASE UNIQUE,
     high_risk  INTEGER NOT NULL DEFAULT 0,
     can_unlock INTEGER NOT NULL DEFAULT 0,
+    access_mode TEXT NOT NULL DEFAULT 'inherit',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 ) STRICT;
@@ -554,7 +592,11 @@ impl Store {
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "6" => {}
+                "7" => {}
+                "6" => {
+                    ensure_v7_columns(&conn)?;
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "1" | "2" | "3" | "4" | "5" => {
                     if !column_exists(&conn, "agents", "kem_public_key")? {
                         conn.execute("ALTER TABLE agents ADD COLUMN kem_public_key TEXT", [])?;
@@ -565,6 +607,7 @@ impl Store {
                             [],
                         )?;
                     }
+                    ensure_v7_columns(&conn)?;
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
                 _ => return Err(StoreError::UnsupportedSchema),
@@ -953,8 +996,9 @@ impl Store {
         let id = random_id_hex()?;
         let now = now_rfc3339()?;
         self.conn.execute(
-            "INSERT INTO agents (id, name, public_key, kem_public_key, status, created_at, revoked_at)
-             VALUES (?1, ?2, ?3, ?4, 'active', ?5, NULL)",
+            "INSERT INTO agents
+             (id, name, public_key, kem_public_key, access_mode, unlock_mode, status, created_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, 'inherit', 'inherit', 'active', ?5, NULL)",
             params![id, name, public_key, kem_public_key, now],
         )?;
         Ok(Agent {
@@ -962,6 +1006,8 @@ impl Store {
             name: name.to_owned(),
             public_key: public_key.to_owned(),
             kem_public_key: kem_public_key.map(str::to_owned),
+            access_mode: AgentAccessMode::Inherit,
+            unlock_mode: AgentUnlockMode::Inherit,
             status: AgentStatus::Active,
             created_at: now,
             revoked_at: None,
@@ -970,7 +1016,7 @@ impl Store {
 
     pub fn list_agents(&self) -> Result<Vec<Agent>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, name, public_key, kem_public_key, status, created_at, revoked_at
+            "SELECT id, name, public_key, kem_public_key, access_mode, unlock_mode, status, created_at, revoked_at
              FROM agents ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -981,17 +1027,33 @@ impl Store {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut agents = Vec::new();
         for row in rows {
-            let (id, name, public_key, kem_public_key, status, created_at, revoked_at) = row?;
+            let (
+                id,
+                name,
+                public_key,
+                kem_public_key,
+                access_mode,
+                unlock_mode,
+                status,
+                created_at,
+                revoked_at,
+            ) = row?;
             agents.push(Agent {
                 id,
                 name,
                 public_key,
                 kem_public_key,
+                access_mode: AgentAccessMode::parse(&access_mode)
+                    .map_err(|_| StoreError::Corrupt("agent access mode"))?,
+                unlock_mode: AgentUnlockMode::parse(&unlock_mode)
+                    .map_err(|_| StoreError::Corrupt("agent unlock mode"))?,
                 status: AgentStatus::parse(&status)
                     .map_err(|_| StoreError::Corrupt("agent status"))?,
                 created_at,
@@ -1005,7 +1067,7 @@ impl Store {
         let row: Option<AgentRow> = self
             .conn
             .query_row(
-                "SELECT id, name, public_key, kem_public_key, status, created_at, revoked_at
+                "SELECT id, name, public_key, kem_public_key, access_mode, unlock_mode, status, created_at, revoked_at
                  FROM agents WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1017,17 +1079,32 @@ impl Store {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
                     ))
                 },
             )
             .optional()?;
-        let (id, name, public_key, kem_public_key, status, created_at, revoked_at) =
-            row.ok_or(StoreError::NotFound)?;
+        let (
+            id,
+            name,
+            public_key,
+            kem_public_key,
+            access_mode,
+            unlock_mode,
+            status,
+            created_at,
+            revoked_at,
+        ) = row.ok_or(StoreError::NotFound)?;
         Ok(Agent {
             id,
             name,
             public_key,
             kem_public_key,
+            access_mode: AgentAccessMode::parse(&access_mode)
+                .map_err(|_| StoreError::Corrupt("agent access mode"))?,
+            unlock_mode: AgentUnlockMode::parse(&unlock_mode)
+                .map_err(|_| StoreError::Corrupt("agent unlock mode"))?,
             status: AgentStatus::parse(&status).map_err(|_| StoreError::Corrupt("agent status"))?,
             created_at,
             revoked_at,
@@ -1215,6 +1292,73 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         self.get_agent(id)
+    }
+
+    /// Set the agent-level disclosure and vault-unlock overrides. `Inherit`
+    /// leaves the decision to the agent's groups.
+    pub fn set_agent_access(
+        &self,
+        id: &str,
+        access_mode: AgentAccessMode,
+        unlock_mode: AgentUnlockMode,
+    ) -> Result<Agent, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE agents SET access_mode = ?1, unlock_mode = ?2 WHERE id = ?3",
+            params![access_mode.as_str(), unlock_mode.as_str(), id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.get_agent(id)
+    }
+
+    /// Access-mode settings for every group that contains both this agent and
+    /// this credential. Used to resolve inherited disclosure.
+    pub fn group_access_modes_for(
+        &self,
+        agent_id: &str,
+        item_id: &ItemId,
+    ) -> Result<Vec<GroupAccessMode>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT g.access_mode
+             FROM groups g
+             JOIN group_agents ga ON ga.group_id = g.id
+             JOIN group_items gi ON gi.group_id = g.id
+             WHERE ga.agent_id = ?1 AND gi.item_id = ?2
+             ORDER BY g.name COLLATE NOCASE, g.id",
+        )?;
+        let rows = statement.query_map(params![agent_id, &item_id.0[..]], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut modes = Vec::new();
+        for row in rows {
+            modes.push(GroupAccessMode::parse(&row?)?);
+        }
+        Ok(modes)
+    }
+
+    /// Resolve the effective plaintext decision for one agent/credential.
+    /// The policy must already permit redemption; group and agent modes can
+    /// only restrict it. An explicit agent override outranks group defaults;
+    /// otherwise any Brokered group wins over a Plaintext one.
+    pub fn effective_allow_redeem(
+        &self,
+        agent_id: &str,
+        item_id: &ItemId,
+        policy_allow: bool,
+    ) -> Result<bool, StoreError> {
+        if !policy_allow {
+            return Ok(false);
+        }
+        let agent = self.get_agent(agent_id)?;
+        match agent.access_mode {
+            AgentAccessMode::Brokered => Ok(false),
+            AgentAccessMode::Plaintext => Ok(true),
+            AgentAccessMode::Inherit => {
+                let modes = self.group_access_modes_for(agent_id, item_id)?;
+                Ok(!modes.contains(&GroupAccessMode::Brokered))
+            }
+        }
     }
 
     /// Rename an agent without changing its identity or key material.
@@ -1450,6 +1594,8 @@ impl Store {
         &self,
         name: &str,
         high_risk: bool,
+        can_unlock: bool,
+        access_mode: GroupAccessMode,
         item_ids: &[ItemId],
         agent_ids: &[String],
     ) -> Result<Group, StoreError> {
@@ -1475,9 +1621,16 @@ impl Store {
         let now = now_rfc3339()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO groups (id, name, high_risk, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![id, name, i64::from(high_risk), now],
+            "INSERT INTO groups (id, name, high_risk, can_unlock, access_mode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![
+                id,
+                name,
+                i64::from(high_risk),
+                i64::from(can_unlock),
+                access_mode.as_str(),
+                now
+            ],
         )
         .map_err(group_error)?;
         for item_id in item_ids {
@@ -1504,6 +1657,7 @@ impl Store {
         id: &str,
         name: &str,
         high_risk: bool,
+        access_mode: GroupAccessMode,
         item_ids: &[ItemId],
         agent_ids: &[String],
     ) -> Result<Group, StoreError> {
@@ -1529,8 +1683,14 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let changed = tx
             .execute(
-                "UPDATE groups SET name = ?1, high_risk = ?2, updated_at = ?3 WHERE id = ?4",
-                params![name, i64::from(high_risk), now, id],
+                "UPDATE groups SET name = ?1, high_risk = ?2, access_mode = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    name,
+                    i64::from(high_risk),
+                    access_mode.as_str(),
+                    now,
+                    id
+                ],
             )
             .map_err(group_error)?;
         if changed == 0 {
@@ -1557,7 +1717,7 @@ impl Store {
 
     pub fn list_groups(&self) -> Result<Vec<Group>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, name, high_risk, can_unlock, created_at, updated_at
+            "SELECT id, name, high_risk, can_unlock, access_mode, created_at, updated_at
              FROM groups ORDER BY name COLLATE NOCASE, id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -1568,11 +1728,12 @@ impl Store {
                 row.get::<_, i64>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })?;
         let mut groups = Vec::new();
         for row in rows {
-            let (id, name, high_risk, can_unlock, created_at, updated_at) = row?;
+            let (id, name, high_risk, can_unlock, access_mode, created_at, updated_at) = row?;
             groups.push(Group {
                 item_ids: self.group_item_ids(&id)?,
                 agent_ids: self.group_agent_ids(&id)?,
@@ -1580,6 +1741,7 @@ impl Store {
                 name,
                 high_risk: high_risk != 0,
                 can_unlock: can_unlock != 0,
+                access_mode: GroupAccessMode::parse(&access_mode)?,
                 created_at,
                 updated_at,
             });
@@ -1588,10 +1750,10 @@ impl Store {
     }
 
     pub fn get_group(&self, id: &str) -> Result<Group, StoreError> {
-        let row: Option<(String, String, i64, i64, String, String)> = self
+        let row: Option<(String, String, i64, i64, String, String, String)> = self
             .conn
             .query_row(
-                "SELECT id, name, high_risk, can_unlock, created_at, updated_at
+                "SELECT id, name, high_risk, can_unlock, access_mode, created_at, updated_at
                  FROM groups WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1602,11 +1764,12 @@ impl Store {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
+                        row.get(6)?,
                     ))
                 },
             )
             .optional()?;
-        let (id, name, high_risk, can_unlock, created_at, updated_at) =
+        let (id, name, high_risk, can_unlock, access_mode, created_at, updated_at) =
             row.ok_or(StoreError::NotFound)?;
         Ok(Group {
             item_ids: self.group_item_ids(&id)?,
@@ -1615,6 +1778,7 @@ impl Store {
             name,
             high_risk: high_risk != 0,
             can_unlock: can_unlock != 0,
+            access_mode: GroupAccessMode::parse(&access_mode)?,
             created_at,
             updated_at,
         })
@@ -2394,6 +2558,28 @@ fn random_id_hex() -> Result<String, StoreError> {
     Ok(hex::encode(bytes))
 }
 
+fn ensure_v7_columns(conn: &Connection) -> Result<(), StoreError> {
+    if !column_exists(conn, "agents", "access_mode")? {
+        conn.execute(
+            "ALTER TABLE agents ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'inherit'",
+            [],
+        )?;
+    }
+    if !column_exists(conn, "agents", "unlock_mode")? {
+        conn.execute(
+            "ALTER TABLE agents ADD COLUMN unlock_mode TEXT NOT NULL DEFAULT 'inherit'",
+            [],
+        )?;
+    }
+    if !column_exists(conn, "groups", "access_mode")? {
+        conn.execute(
+            "ALTER TABLE groups ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'inherit'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
     let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
@@ -2472,6 +2658,8 @@ mod tests {
             .create_group(
                 "Readers",
                 false,
+                false,
+                GroupAccessMode::Inherit,
                 &[group_item],
                 std::slice::from_ref(&agent.id),
             )
@@ -2514,6 +2702,108 @@ mod tests {
     }
 
     #[test]
+    fn agent_and_group_access_modes_resolve_plaintext() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let key = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("mode-agent", &key.verifying_key_hex())
+            .expect("agent");
+        let brokered = store
+            .create_group(
+                "Brokered",
+                false,
+                false,
+                GroupAccessMode::Brokered,
+                std::slice::from_ref(&item),
+                std::slice::from_ref(&agent.id),
+            )
+            .expect("brokered group");
+        store
+            .set_policy(
+                &vault,
+                &agent.id,
+                &item,
+                GrantMode::Grant,
+                false,
+                true,
+                None,
+            )
+            .expect("policy");
+        assert!(
+            !store
+                .effective_allow_redeem(&agent.id, &item, true)
+                .expect("brokered effective")
+        );
+        store
+            .set_agent_access(
+                &agent.id,
+                AgentAccessMode::Plaintext,
+                AgentUnlockMode::Inherit,
+            )
+            .expect("agent plaintext");
+        assert!(
+            store
+                .effective_allow_redeem(&agent.id, &item, true)
+                .expect("agent override")
+        );
+        store
+            .set_agent_access(
+                &agent.id,
+                AgentAccessMode::Brokered,
+                AgentUnlockMode::Inherit,
+            )
+            .expect("agent brokered");
+        assert!(
+            !store
+                .effective_allow_redeem(&agent.id, &item, true)
+                .expect("agent brokered")
+        );
+
+        let plain_item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("plain item");
+        let plain_agent = store
+            .create_agent("plain-agent", &key.verifying_key_hex())
+            .expect("plain agent");
+        let plaintext = store
+            .create_group(
+                "Plaintext",
+                false,
+                false,
+                GroupAccessMode::Plaintext,
+                std::slice::from_ref(&plain_item),
+                std::slice::from_ref(&plain_agent.id),
+            )
+            .expect("plaintext group");
+        assert!(
+            store
+                .effective_allow_redeem(&plain_agent.id, &plain_item, true)
+                .expect("plaintext effective")
+        );
+        let second = store
+            .create_group(
+                "Second brokered",
+                false,
+                false,
+                GroupAccessMode::Brokered,
+                std::slice::from_ref(&plain_item),
+                std::slice::from_ref(&plain_agent.id),
+            )
+            .expect("second group");
+        assert!(
+            !store
+                .effective_allow_redeem(&plain_agent.id, &plain_item, true)
+                .expect("most restrictive")
+        );
+        assert_eq!(brokered.access_mode, GroupAccessMode::Brokered);
+        assert_eq!(plaintext.access_mode, GroupAccessMode::Plaintext);
+        assert_eq!(second.access_mode, GroupAccessMode::Brokered);
+    }
+
+    #[test]
     fn group_unlock_wraps_round_trip() {
         let (store, vault) = initialized();
         let item_id = store
@@ -2529,7 +2819,14 @@ mod tests {
             )
             .expect("agent");
         let group = store
-            .create_group("Unlock", false, &[item_id], std::slice::from_ref(&agent.id))
+            .create_group(
+                "Unlock",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[item_id],
+                std::slice::from_ref(&agent.id),
+            )
             .expect("group");
         let wrapped = store
             .set_group_unlock(&vault, &group.id, true)
@@ -2609,7 +2906,7 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"6");
+        assert_eq!(version, b"7");
         assert!(store.list_agents().expect("agents").is_empty());
     }
 
