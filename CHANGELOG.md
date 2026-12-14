@@ -28,6 +28,8 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
 - `lotus-exec` starts in CT 133 with `PrivateDevices=false` and a closed device
   cgroup allowing only `/dev/null`, `/dev/urandom` and `/dev/random`; a private
   `/dev` is mounted `nodev` in this LXC and makes SSH's `/dev/null` open fail.
+- `lotus-exec` only adjusts the socket parent's mode when the executor owns it;
+  it no longer changes an arbitrary directory such as `/tmp`.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.

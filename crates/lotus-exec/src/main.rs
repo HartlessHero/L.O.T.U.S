@@ -7,7 +7,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -96,7 +96,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(parent) = config.socket.parent() {
         fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o770));
+        if fs::metadata(parent)
+            .map(|metadata| metadata.uid() == nix::unistd::geteuid().as_raw())
+            .unwrap_or(false)
+        {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o770));
+        }
     }
     if config.socket.exists() {
         match UnixStream::connect(&config.socket) {
