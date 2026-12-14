@@ -1589,7 +1589,7 @@ async fn start_network_gui(
     if bind.ip().is_loopback() || bind.ip().is_unspecified() {
         return Err("network GUI requires a concrete, non-loopback address".to_owned());
     }
-    let material = tls::ensure_material(&state.data_dir(), true)?;
+    let material = tls::ensure_material_with_ips(&state.data_dir(), true, &[bind.ip()])?;
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(
         &material.cert_path,
         &material.key_path,
