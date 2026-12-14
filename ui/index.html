@@ -365,7 +365,7 @@
                 <input id="item-ssh-users" type="text" maxlength="1024" placeholder="admin, git">
                 <label for="item-ssh-commands">Allowed commands <span class="optional">one per line, exact arguments</span></label>
                 <textarea id="item-ssh-commands" rows="3" maxlength="4096" placeholder="systemctl status radarr"></textarea>
-                <p class="field-hint">Each line must match the full command exactly. An entry for <code>cat /var/log/app</code> does not allow extra arguments.</p>
+                <p class="field-hint">Each line must match the full command exactly. Arguments are split on whitespace, so an argument containing spaces cannot be expressed. An entry for <code>cat /var/log/app</code> does not allow extra arguments.</p>
               </div>
               <div class="span-2 form-actions">
                 <button id="credential-submit" type="submit">Add credential</button>
@@ -382,6 +382,7 @@
             </div>
             <span id="agent-count" class="count"></span>
           </div>
+          <p id="broker-warning" class="warning" role="status" hidden></p>
           <ul id="agent-list" class="agent-grid"></ul>
           <p id="agent-empty" class="empty-state" hidden>No agents yet. Add one below.</p>
 
@@ -740,7 +741,7 @@
       <label class="inline"><input id="group-unlock" type="checkbox"> Allow members to unlock the vault</label>
       <p class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
       <label class="inline"><input id="group-allow-plaintext" type="checkbox"> Allow plaintext redemption for this group</label>
-      <p class="field-hint">Off by default: new and existing grant rules for this group are brokered, so agents use credentials without receiving the secret. Turning this on lets them redeem plaintext; turning it back off restores brokered access on the next save.</p>
+      <p class="field-hint">Off by default: new access rules are brokered, so agents use credentials without receiving the secret. This checkbox is explicit: saving the form applies it to existing rules. Changing membership alone preserves each rule's current plaintext or brokered setting.</p>
       <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group; removing a member does not revoke access already granted.</p>
     </form>
     <div class="sheet-actions">

@@ -118,6 +118,22 @@ in CI. A dependency with a `build.rs` needs an explicit review note.
   returns only status and capped output. A timeout kills the local process group; the remote
   command may survive.
 
+### Pinned SSH targets
+
+`lotus-exec` uses `StrictHostKeyChecking=yes` with `GlobalKnownHostsFile=/dev/null`; it never
+trusts a host on first use. Add every outbound target to `/etc/lotus-bearer/known_hosts` before
+allowing it in an `ssh_policy`:
+
+```sh
+ssh-keyscan -t ed25519 service.example > /tmp/service.example.keys
+ssh-keygen -lf /tmp/service.example.keys   # compare this fingerprint out of band
+sudo install -o root -g root -m 0644 /tmp/service.example.keys /etc/lotus-bearer/known_hosts
+```
+
+For several targets, scan each host to a separate file, verify each fingerprint, then concatenate
+the verified files. Do not use `StrictHostKeyChecking=accept-new` or trust an unverified scan: a
+wrong key fails closed, which is the intended behavior.
+
 ## 6. Storage schema
 
 SQLite, one file. `PRAGMA journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`.

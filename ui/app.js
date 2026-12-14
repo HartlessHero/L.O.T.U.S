@@ -27,6 +27,7 @@ let groupDraftItems = new Set();
 let groupDraftAgents = new Set();
 let groupSheetReturnFocus = null;
 let agentSheetReturnFocus = null;
+let groupPlaintextDirty = false;
 
 const ENV_FOCUS_ORDER_KEY = "lotus.environment.order.v1";
 let envFocusOrder = loadEnvFocusOrder();
@@ -372,6 +373,7 @@ async function loadManagement() {
   renderBackups();
   renderEnrollments();
   renderEnvironment();
+  renderBrokerWarning();
   updateEnrollmentState();
 }
 
@@ -491,7 +493,7 @@ function renderAgents() {
     id.title = agent.id;
     identity.append(name, id);
     if (agentNeedsKeyIcon(agent.id)) {
-      name.append(" ", keyBadgeIcon());
+      name.append(" ", keyBadgeIcon(agentBrokerProblem(agent.id)));
     }
     const status = document.createElement("span");
     status.className = `status-pill ${agent.status}`;
@@ -787,13 +789,13 @@ function unlockBadgeIcon() {
   return svg;
 }
 
-function keyBadgeIcon() {
+function keyBadgeIcon(titleText = "No brokered credential access") {
   const namespace = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(namespace, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("class", "tree-icon key-icon");
   svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "No brokered credential access");
+  svg.setAttribute("aria-label", titleText);
   const bow = document.createElementNS(namespace, "circle");
   bow.setAttribute("cx", "8");
   bow.setAttribute("cy", "12");
@@ -801,9 +803,22 @@ function keyBadgeIcon() {
   const shaft = document.createElementNS(namespace, "path");
   shaft.setAttribute("d", "M12 12h9m-3 0v3m-3-3v2");
   const title = document.createElementNS(namespace, "title");
-  title.textContent = "No brokered credential access";
+  title.textContent = titleText;
   svg.append(title, bow, shaft);
   return svg;
+}
+
+function itemHasUsePolicy(itemId) {
+  const item = itemById(itemId);
+  return item ? item.has_use_policy === true : false;
+}
+
+function policyNeedsUsePolicy(policy) {
+  return (
+    policy.mode === "grant" &&
+    policy.allow_redeem === false &&
+    !itemHasUsePolicy(policy.item_id)
+  );
 }
 
 function agentPolicies(agentId) {
@@ -812,13 +827,43 @@ function agentPolicies(agentId) {
 
 function agentHasBrokeredAccess(agentId) {
   return agentPolicies(agentId).some(
-    (policy) => policy.mode === "proxy" || (policy.mode === "grant" && policy.allow_redeem === false),
+    (policy) =>
+      policy.mode === "proxy" ||
+      (policy.mode === "grant" &&
+        policy.allow_redeem === false &&
+        itemHasUsePolicy(policy.item_id)),
   );
 }
 
-function agentNeedsKeyIcon(agentId) {
+function agentBrokerProblem(agentId) {
   const policies = agentPolicies(agentId);
-  return policies.length > 0 && !agentHasBrokeredAccess(agentId);
+  if (!policies.length) return "";
+  const stranded = policies.filter(policyNeedsUsePolicy);
+  if (stranded.length) {
+    const names = [...new Set(stranded.map((policy) => itemLabel(policy.item_id)))];
+    return `Brokered access needs a use-only policy: ${names.join(", ")}`;
+  }
+  return agentHasBrokeredAccess(agentId) ? "" : "No brokered credential access";
+}
+
+function agentNeedsKeyIcon(agentId) {
+  return agentPolicies(agentId).length > 0 && Boolean(agentBrokerProblem(agentId));
+}
+
+function strandedBrokerRules() {
+  return state.policies
+    .filter(policyNeedsUsePolicy)
+    .map((policy) => `${agentLabel(policy.agent_id)} — ${itemLabel(policy.item_id)}`);
+}
+
+function renderBrokerWarning() {
+  const warning = el("broker-warning");
+  if (!warning) return;
+  const stranded = strandedBrokerRules();
+  warning.hidden = stranded.length === 0;
+  warning.textContent = stranded.length
+    ? `No use-only path: ${stranded.join("; ")}. Add an SSH use policy to the credential or allow plaintext in the agent's access settings.`
+    : "";
 }
 
 function treeNode(label, kind, children = [], badge = "", icon = "") {
@@ -1162,14 +1207,17 @@ async function handleEnvironmentDrop(targetKind, targetId, raw) {
   }
 }
 
-function groupAllowsPlaintext(group) {
+function groupPlaintextState(group) {
   const policies = state.policies.filter(
     (policy) =>
       policy.mode === "grant" &&
       group.item_ids.includes(policy.item_id) &&
       group.agent_ids.includes(policy.agent_id),
   );
-  return policies.length > 0 && policies.every((policy) => policy.allow_redeem === true);
+  if (policies.length === 0) return "empty";
+  const plaintext = policies.every((policy) => policy.allow_redeem === true);
+  const brokered = policies.every((policy) => policy.allow_redeem === false);
+  return plaintext ? "plaintext" : brokered ? "brokered" : "mixed";
 }
 
 async function saveGroupMembership(group, itemIds, agentIds) {
@@ -1183,9 +1231,8 @@ async function saveGroupMembership(group, itemIds, agentIds) {
       agent_ids: agentIds,
     }),
   });
-  const allowPlaintext = groupAllowsPlaintext(group);
   await api(
-    `/api/groups/${group.id}/apply${allowPlaintext ? "?allow_redeem=true" : ""}`,
+    `/api/groups/${group.id}/apply`,
     { method: "POST" },
   );
   await loadManagement();
@@ -1309,7 +1356,7 @@ function renderEnvironment() {
     const meta = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
     const card = envCard("agent", agent.id, agent.name, meta, "Drop a credential for direct access");
     if (agentNeedsKeyIcon(agent.id)) {
-      card.querySelector(".env-card-title")?.append(keyBadgeIcon());
+      card.querySelector(".env-card-title")?.append(keyBadgeIcon(agentBrokerProblem(agent.id)));
     }
     const editAccess = document.createElement("button");
     editAccess.type = "button";
@@ -2228,7 +2275,10 @@ function beginGroupEdit(id, opener = null) {
   state.selectedEnvironment = { kind: "group", id };
   el("group-name").value = group.name;
   el("group-unlock").checked = Boolean(group.can_unlock);
-  el("group-allow-plaintext").checked = groupAllowsPlaintext(group);
+  const plaintextState = groupPlaintextState(group);
+  el("group-allow-plaintext").checked = plaintextState === "plaintext";
+  el("group-allow-plaintext").indeterminate = plaintextState === "mixed";
+  groupPlaintextDirty = false;
   el("group-form-title").textContent = "Access group";
   el("group-submit").textContent = "Save and apply access";
   renderGroups();
@@ -2244,7 +2294,9 @@ function resetGroupForm() {
   editingGroup = null;
   groupDraftItems = new Set();
   groupDraftAgents = new Set();
+  groupPlaintextDirty = false;
   el("group-form").reset();
+  el("group-allow-plaintext").indeterminate = false;
   el("group-form-title").textContent = "New access group";
   el("group-submit").textContent = "Save and apply access";
   const tree = el("group-tree-panel");
@@ -2690,6 +2742,10 @@ el("recover-form").addEventListener("submit", async (event) => {
 });
 
 el("item-type").addEventListener("change", syncSshFields);
+el("group-allow-plaintext").addEventListener("change", () => {
+  groupPlaintextDirty = true;
+  el("group-allow-plaintext").indeterminate = false;
+});
 
 el("generate-ssh-key").addEventListener("click", async () => {
   const button = el("generate-ssh-key");
@@ -3041,9 +3097,12 @@ el("group-form").addEventListener("submit", async (event) => {
     let applyError = "";
     if (groupId) {
       const allowPlaintext = el("group-allow-plaintext").checked;
+      const applyQuery = groupPlaintextDirty
+        ? `?allow_redeem=${allowPlaintext ? "true" : "false"}`
+        : "";
       try {
         applied = await api(
-          `/api/groups/${groupId}/apply${allowPlaintext ? "?allow_redeem=true" : ""}`,
+          `/api/groups/${groupId}/apply${applyQuery}`,
           { method: "POST" },
         );
       } catch (error) {

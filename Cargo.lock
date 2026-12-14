@@ -1384,6 +1384,7 @@ dependencies = [
  "nix",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

@@ -268,7 +268,6 @@ fn valid_request(request: &Request) -> Result<(), String> {
     for arg in &request.command {
         if arg.is_empty()
             || arg.len() > 1024
-            || arg.starts_with('-')
             || !arg.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric()
                     || matches!(
@@ -525,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn request_validation_rejects_shell_and_flag_injection() {
+    fn request_validation_rejects_shell_injection_but_allows_remote_flags() {
         assert!(valid_request(&base_request()).is_ok());
 
         let mut bad = base_request();
@@ -536,13 +535,47 @@ mod tests {
         bad.command = vec!["id;whoami".into()];
         assert!(valid_request(&bad).is_err());
 
-        let mut bad = base_request();
-        bad.command = vec!["-oProxyCommand=evil".into()];
-        assert!(valid_request(&bad).is_err());
+        let mut flags = base_request();
+        flags.command = vec!["hostname".into(), "-f".into()];
+        assert!(
+            valid_request(&flags).is_ok(),
+            "flags are remote command arguments, not ssh options"
+        );
 
         let mut bad = base_request();
         bad.timeout_s = 301;
         assert!(valid_request(&bad).is_err());
+    }
+
+    #[test]
+    fn remote_flags_reach_ssh_argv() {
+        let args_file =
+            std::env::temp_dir().join(format!("lotus-exec-flags-{}", random_tag().expect("tag")));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit 0\n",
+            args_file.display()
+        );
+        let (config, dir) = fake_ssh_config(&script);
+        fs::create_dir_all(&config.data_dir).expect("data dir");
+        let request = Request {
+            command: vec!["hostname".into(), "-f".into()],
+            ..base_request()
+        };
+        assert!(valid_request(&request).is_ok());
+        let response = exec_ssh(
+            &config,
+            &request.host,
+            &request.user,
+            &request.command,
+            &request.secret,
+            request.auth,
+            request.timeout_s,
+        );
+        assert_eq!(response.status, Some(0));
+        let args = fs::read_to_string(&args_file).expect("args");
+        assert!(args.lines().any(|line| line == "-f"));
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_file(args_file);
     }
 
     #[test]

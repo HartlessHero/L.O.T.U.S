@@ -1371,13 +1371,14 @@ async fn list_items(
     let items: Vec<Value> = summaries
         .into_iter()
         .map(|item| {
-            let (name, host) = inner
+            let (name, host, has_use_policy) = inner
                 .store
                 .get_item(vault, &item.id)
                 .map(|stored| {
                     (
                         stored.payload.name,
                         item_host(stored.payload.url.as_deref()),
+                        stored.payload.ssh_policy.is_some(),
                     )
                 })
                 .unwrap_or_default();
@@ -1386,6 +1387,7 @@ async fn list_items(
                 "name": name,
                 "type": item.item_type.as_str(),
                 "use_modes": item.item_type.use_modes(),
+                "has_use_policy": has_use_policy,
                 "host": host,
                 "version": item.version,
                 "created_at": item.created_at,
@@ -1710,7 +1712,7 @@ struct GroupRequest {
 #[derive(Deserialize)]
 struct GroupApplyQuery {
     #[serde(default)]
-    allow_redeem: bool,
+    allow_redeem: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2443,12 +2445,14 @@ async fn apply_group(
             {
                 // Group membership grants access; there is no approval tier.
                 // Normalize any legacy high-risk grant policy to normal access.
-                // A deny or proxy policy is not converted here. The group's
-                // plaintext setting is applied to existing grant rules: unchecked
-                // keeps or restores brokered access, checked allows plaintext.
-                if existing.mode == GrantMode::Grant
-                    && (existing.high_risk || existing.allow_redeem != apply.allow_redeem)
-                {
+                // A deny or proxy policy is not converted here. With no
+                // allow_redeem query, preserve each existing rule; only an
+                // explicit query changes the plaintext setting.
+                let next_allow_redeem = apply.allow_redeem.unwrap_or(existing.allow_redeem);
+                let requested_change = apply
+                    .allow_redeem
+                    .is_some_and(|value| value != existing.allow_redeem);
+                if existing.mode == GrantMode::Grant && (existing.high_risk || requested_change) {
                     inner
                         .store
                         .set_policy(
@@ -2457,7 +2461,7 @@ async fn apply_group(
                             &item_id,
                             GrantMode::Grant,
                             false,
-                            apply.allow_redeem,
+                            next_allow_redeem,
                             None,
                         )
                         .map_err(|error| internal(&error))?;
@@ -2475,7 +2479,7 @@ async fn apply_group(
                     &item_id,
                     GrantMode::Grant,
                     false,
-                    apply.allow_redeem,
+                    apply.allow_redeem.unwrap_or(false),
                     None,
                 )
                 .map_err(|error| internal(&error))?;
@@ -5336,6 +5340,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_policies_migrate_on_unlock() {
+        let (state, dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let (cookie, csrf) = login_tokens(&app).await;
+
+        let make_payload = |name: &str| ItemPayload {
+            name: name.into(),
+            username: Some("admin".into()),
+            url: None,
+            notes: None,
+            secret: b"test-secret".to_vec(),
+            public_key: None,
+            ssh_policy: None,
+            canary: false,
+        };
+
+        let (agent_id, legacy_item, explicit_item, legacy_blob) = {
+            let inner = state.lock_inner();
+            let vault = inner.vault.as_ref().expect("vault");
+            let legacy_item = inner
+                .store
+                .insert_item(vault, ItemType::Password, &make_payload("Legacy"))
+                .expect("legacy item");
+            let explicit_item = inner
+                .store
+                .insert_item(vault, ItemType::Password, &make_payload("Explicit"))
+                .expect("explicit item");
+            let key = AgentKey::generate();
+            let agent = inner
+                .store
+                .create_agent("migration-agent", &key.verifying_key_hex())
+                .expect("agent");
+            inner
+                .store
+                .set_policy(
+                    vault,
+                    &agent.id,
+                    &legacy_item,
+                    GrantMode::Grant,
+                    false,
+                    true,
+                    None,
+                )
+                .expect("legacy policy");
+            inner
+                .store
+                .set_policy(
+                    vault,
+                    &agent.id,
+                    &explicit_item,
+                    GrantMode::Grant,
+                    false,
+                    true,
+                    None,
+                )
+                .expect("explicit policy");
+            let body = serde_json::json!({"mode": "grant", "high_risk": false});
+            let plaintext = serde_json::to_vec(&body).expect("legacy body");
+            let envelope =
+                lotus_core::vault::seal_secret(vault, b"lotus-bearer:policy:v1", &plaintext)
+                    .expect("seal legacy");
+            (
+                agent.id,
+                legacy_item,
+                explicit_item,
+                lotus_core::Envelope::Aead(envelope).encode(),
+            )
+        };
+
+        let database = rusqlite::Connection::open(dir.path().join("vault.db")).expect("database");
+        database
+            .busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        database
+            .execute(
+                "UPDATE policies SET blob = ?1 WHERE agent_id = ?2 AND item_id = ?3",
+                rusqlite::params![
+                    legacy_blob.into_bytes(),
+                    agent_id,
+                    hex::decode(legacy_item.to_hex()).expect("item bytes")
+                ],
+            )
+            .expect("legacy policy body");
+
+        let lock = authed(request(Method::POST, "/api/lock", None), &cookie, &csrf);
+        let response = app.clone().oneshot(lock).await.expect("lock");
+        assert_eq!(response.status(), StatusCode::OK);
+        let status = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/status", None))
+            .await
+            .expect("status after lock");
+        let login_csrf = body(status).await["login_csrf"]
+            .as_str()
+            .expect("login csrf")
+            .to_owned();
+        let unlock = add_header(
+            request(
+                Method::POST,
+                "/api/unlock",
+                Some(json!({"passphrase": "a sufficiently long passphrase"})),
+            ),
+            CSRF_HEADER,
+            &login_csrf,
+        );
+        let response = app.clone().oneshot(unlock).await.expect("unlock");
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("cookie")
+            .to_str()
+            .expect("cookie text")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+        let unlocked = body(response).await;
+        let csrf = unlocked["csrf_token"].as_str().expect("csrf").to_owned();
+
+        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
+        let response = app.clone().oneshot(policies).await.expect("policies");
+        let listed = body(response).await;
+        let find = |item: &ItemId| {
+            listed["policies"]
+                .as_array()
+                .expect("policies")
+                .iter()
+                .find(|policy| policy["item_id"] == item.to_hex())
+                .expect("policy")
+        };
+        let migrated = find(&legacy_item);
+        assert_eq!(migrated["allow_redeem"], false);
+        assert_eq!(migrated["version"], 2);
+        let explicit = find(&explicit_item);
+        assert_eq!(explicit["allow_redeem"], true);
+        assert_eq!(explicit["version"], 1);
+
+        let events = authed(
+            request(Method::GET, "/api/events?limit=50", None),
+            &cookie,
+            &csrf,
+        );
+        let response = app.oneshot(events).await.expect("events");
+        let events = body(response).await;
+        assert!(
+            events["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .any(|event| event["action"] == "policy.migrate"),
+            "unlock must audit the policy migration"
+        );
+    }
+
+    #[tokio::test]
     async fn enrollment_accepts_a_caller_generated_public_key() {
         let (state, _dir) = state_with(Duration::from_secs(900));
         let app = router(state);
@@ -5472,6 +5632,70 @@ mod tests {
                 .iter()
                 .all(|policy| policy["allow_redeem"] == false),
             "group apply must default to brokered access"
+        );
+
+        let set_plaintext = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": first_id,
+                    "mode": "grant",
+                    "high_risk": false,
+                    "allow_redeem": true
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = app.clone().oneshot(set_plaintext).await.expect("plaintext");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let preserve = authed(
+            request(Method::POST, &format!("/api/groups/{group_id}/apply"), None),
+            &cookie,
+            &csrf,
+        );
+        let response = app.clone().oneshot(preserve).await.expect("preserve apply");
+        assert_eq!(response.status(), StatusCode::OK);
+        let preserved = body(response).await;
+        assert_eq!(preserved["skipped"], 2);
+        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
+        let response = app.clone().oneshot(policies).await.expect("mixed policies");
+        let mixed = body(response).await;
+        let allow: Vec<bool> = mixed["policies"]
+            .as_array()
+            .expect("policies")
+            .iter()
+            .map(|policy| policy["allow_redeem"].as_bool().expect("allow_redeem"))
+            .collect();
+        assert!(allow.contains(&true) && allow.contains(&false));
+
+        let downgrade = authed(
+            request(
+                Method::POST,
+                &format!("/api/groups/{group_id}/apply?allow_redeem=false"),
+                None,
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = app.clone().oneshot(downgrade).await.expect("downgrade");
+        assert_eq!(response.status(), StatusCode::OK);
+        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
+        let response = app
+            .clone()
+            .oneshot(policies)
+            .await
+            .expect("brokered policies");
+        let brokered = body(response).await;
+        assert!(
+            brokered["policies"]
+                .as_array()
+                .expect("policies")
+                .iter()
+                .all(|policy| policy["allow_redeem"] == false)
         );
 
         let apply = authed(
@@ -6295,6 +6519,45 @@ mod tests {
             list_body["items"][0]["name"], "Example",
             "list body: {list_body}"
         );
+        assert_eq!(
+            list_body["items"][0]["has_use_policy"], false,
+            "a password item without an ssh_policy must not claim a use-only path"
+        );
+
+        let create_use_only = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "ssh",
+                    "name": "Use only",
+                    "secret": "not-a-real-key",
+                    "ssh_policy": {
+                        "allowed_hosts": ["target.example"],
+                        "allowed_users": ["admin"],
+                        "allowed_commands": ["id"]
+                    }
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = app
+            .clone()
+            .oneshot(create_use_only)
+            .await
+            .expect("use-only");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let list = add_header(request(Method::GET, "/api/items", None), "cookie", &cookie);
+        let response = app.clone().oneshot(list).await.expect("use-only list");
+        let use_only_list = body(response).await;
+        let use_only = use_only_list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["name"] == "Use only")
+            .expect("use-only item");
+        assert_eq!(use_only["has_use_policy"], true);
 
         let reveal = authed(
             request(Method::POST, &format!("/api/items/{item_id}/reveal"), None),

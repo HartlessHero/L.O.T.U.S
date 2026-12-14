@@ -35,4 +35,5 @@ workspace = true
 [dev-dependencies]
 hex = "0.4.3"
 http-body-util = "0.1.5"
+rusqlite = "0.44.0"
 tempfile = "3.27.0"

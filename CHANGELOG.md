@@ -39,6 +39,13 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   brokered access in one transaction. The migration is idempotent, leaves an
   explicit plaintext opt-in untouched, bumps the policy version, and writes a
   `policy.migrate` audit event before changing the rows.
+- The executor accepts remote command flags such as `hostname -f`; host and
+  user values still reject leading dashes. The SSH policy and executor now use
+  the same argument grammar. A membership-only group save preserves each
+  existing rule's plaintext setting, and an explicit checkbox is required to
+  change it. The item list reports `has_use_policy`, and the Agents tab warns
+  when a brokered rule has no use-only path. Known-host provisioning is
+  documented with an out-of-band fingerprint check.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.

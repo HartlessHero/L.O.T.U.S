@@ -271,6 +271,34 @@ mod tests {
     }
 
     #[test]
+    fn ssh_policy_allows_a_command_flag() {
+        let policy = SshPolicy {
+            allowed_hosts: vec!["service.example".into()],
+            allowed_users: vec!["admin".into()],
+            allowed_commands: vec!["hostname -f".into(), "hostname".into()],
+        }
+        .normalized()
+        .expect("policy");
+        assert!(policy.allows(
+            "service.example",
+            "admin",
+            &["hostname".into(), "-f".into()]
+        ));
+        let hostname_only = SshPolicy {
+            allowed_hosts: vec!["service.example".into()],
+            allowed_users: vec!["admin".into()],
+            allowed_commands: vec!["hostname".into()],
+        }
+        .normalized()
+        .expect("policy");
+        assert!(!hostname_only.allows(
+            "service.example",
+            "admin",
+            &["hostname".into(), "-f".into()]
+        ));
+    }
+
+    #[test]
     fn ssh_policy_does_not_allow_command_prefixes_to_grow_arguments() {
         let policy = SshPolicy {
             allowed_hosts: vec!["service.example".into()],
