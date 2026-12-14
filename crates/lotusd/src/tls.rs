@@ -56,6 +56,17 @@ pub fn save_state(data_dir: &Path, state: &TlsState) -> Result<(), String> {
 /// Ensure the CA and server leaf exist. `reissue_leaf` replaces the leaf with a
 /// certificate for the current host names and addresses; the CA is not rotated.
 pub fn ensure_material(data_dir: &Path, reissue_leaf: bool) -> Result<Material, String> {
+    ensure_material_with_ips(data_dir, reissue_leaf, &[])
+}
+
+/// Ensure the CA and leaf exist, adding explicit addresses to the leaf SANs.
+/// The network GUI binds to a concrete interface address; do not rely on the
+/// host's interface enumeration to include it.
+pub fn ensure_material_with_ips(
+    data_dir: &Path,
+    reissue_leaf: bool,
+    extra_ips: &[IpAddr],
+) -> Result<Material, String> {
     let (ca_path, ca_key_path, cert_path, key_path) = default_paths(data_dir);
     let dir = data_dir.join("tls");
     create_private_dir(&dir)?;
@@ -93,7 +104,7 @@ pub fn ensure_material(data_dir: &Path, reissue_leaf: bool) -> Result<Material, 
     };
 
     if reissue_leaf || !cert_path.exists() || !key_path.exists() {
-        let leaf = issue_leaf(&ca_pem, &ca_key_path)?;
+        let leaf = issue_leaf(&ca_pem, &ca_key_path, extra_ips)?;
         write_file(&cert_path, leaf.0.as_bytes(), 0o644)?;
         write_file(&key_path, leaf.1.as_bytes(), 0o600)?;
     }
@@ -110,7 +121,11 @@ pub fn read_ca(data_dir: &Path) -> Result<String, String> {
     fs::read_to_string(&ca_path).map_err(|error| format!("read CA: {error}"))
 }
 
-fn issue_leaf(ca_pem: &str, ca_key_path: &Path) -> Result<(String, String), String> {
+fn issue_leaf(
+    ca_pem: &str,
+    ca_key_path: &Path,
+    extra_ips: &[IpAddr],
+) -> Result<(String, String), String> {
     let ca_key_pem =
         fs::read_to_string(ca_key_path).map_err(|error| format!("read CA key: {error}"))?;
     let ca_key =
@@ -149,7 +164,11 @@ fn issue_leaf(ca_pem: &str, ca_key_path: &Path) -> Result<(String, String), Stri
         .push(DnType::CommonName, "Lotus Bearer Agent");
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    for ip in local_addresses() {
+    let mut addresses = local_addresses();
+    addresses.extend(extra_ips.iter().copied());
+    addresses.sort();
+    addresses.dedup();
+    for ip in addresses {
         params.subject_alt_names.push(SanType::IpAddress(ip));
     }
     let now = OffsetDateTime::now_utc();
