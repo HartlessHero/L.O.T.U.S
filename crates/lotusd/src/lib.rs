@@ -5812,6 +5812,9 @@ mod tests {
     #[tokio::test]
     async fn exec_request_replay_is_refused() {
         use lotus_core::agent::{AgentRequest, ExecRequest, GrantMode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        use tokio::sync::oneshot;
 
         let (state, _dir) = state_with(Duration::from_secs(900));
         let gui = router(state.clone());
@@ -5924,12 +5927,44 @@ mod tests {
             )
         };
 
+        let listener = UnixListener::bind(&*state.exec_socket).expect("fake executor");
+        let (auth_tx, auth_rx) = oneshot::channel();
+        let executor = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut length = [0u8; 4];
+            socket.read_exact(&mut length).await.expect("length");
+            let mut body = vec![0u8; u32::from_be_bytes(length) as usize];
+            socket.read_exact(&mut body).await.expect("body");
+            let request: Value = serde_json::from_slice(&body).expect("executor request");
+            let auth = request["auth"]
+                .as_str()
+                .expect("explicit auth mode")
+                .to_owned();
+            let _ = auth_tx.send(auth);
+            let response = serde_json::to_vec(&json!({
+                "status": 0,
+                "stdout": "exec-ok",
+                "stderr": "",
+                "error": null
+            }))
+            .expect("response");
+            socket
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .await
+                .expect("response length");
+            socket.write_all(&response).await.expect("response");
+            socket.flush().await.expect("flush");
+        });
+
         let response = agent_api
             .clone()
             .oneshot(post_exec(json!(signed_exec)))
             .await
             .expect("first exec");
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["stdout"], "exec-ok");
+        assert_eq!(auth_rx.await.expect("auth"), "password");
+        executor.await.expect("executor");
 
         let response = agent_api
             .oneshot(post_exec(json!(signed_exec)))
