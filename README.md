@@ -7,7 +7,7 @@
 <p align="center"><strong>Let only the user see.</strong></p>
 
 <p align="center">
-  A local credential vault for one human and the agents that work for them.
+  A quantum-resistant password broker and vault for agents.
 </p>
 
 <p align="center">
@@ -19,14 +19,14 @@
 
 ---
 
-Lotus Bearer keeps credentials encrypted on a host you control. The human — the
-Bearer — unlocks the vault in a local GUI and is the only party that ever sees a
-secret in the clear. Agents authenticate with their own keys, receive scoped,
-one-use grants, and never hold the vault key.
+Lotus Bearer is a quantum-resistant password broker and vault for agents.
 
-It is built for the case where one person runs several agents and needs to give
-them access to real systems without putting passwords in prompts, environment
-files, or an agent framework's memory.
+Credentials stay encrypted on a host you control. Agents authenticate with their
+own post-quantum keys, receive scoped, one-use grants, and never hold the vault
+key. A local GUI handles vault unlock and administration.
+
+It lets agents reach real systems without putting passwords in prompts,
+environment files, or an agent framework's memory.
 
 **Status: v0.12.0.** The suite contains 136 tests; formatting and clippy are
 clean. The daemon is a source build; the last
@@ -38,8 +38,8 @@ the off-host audit anchor is still an open design decision.
 - **Generated credentials.** Ed25519 SSH keys can be generated in the credential
   form. The private key stays encrypted in the vault; the public key is ready to
   paste into GitHub or an `authorized_keys` file.
-- **A human gate.** The GUI binds to `127.0.0.1`; the vault serves nothing until
-  the Bearer unlocks it. Locking is one click, and the daemon auto-locks after
+- **A local unlock gate.** The GUI binds to `127.0.0.1`; the vault serves nothing
+  until it is unlocked. Locking is one click, and the daemon auto-locks after
   15 minutes idle.
 - **Group-scoped access, not a policy editor.** A group bundles credentials and
   agents. Membership is the access boundary. There is no approval queue and no
@@ -69,8 +69,7 @@ the off-host audit anchor is still an open design decision.
 
 ```mermaid
 flowchart LR
-    Human([Bearer]) -->|passphrase| GUI[Lotus GUI<br/>127.0.0.1]
-    GUI --> Daemon[lotusd]
+    GUI[Lotus GUI<br/>127.0.0.1] -->|passphrase unlock| Daemon[lotusd]
     Agent[Agent] --> Broker[lotus-mcp<br/>owns agent keys]
     Broker -->|HTTPS + ML-DSA<br/>signed request| Daemon
     Daemon --> Vault[(Encrypted SQLite)]
@@ -83,7 +82,7 @@ The daemon has two surfaces:
 
 | Surface | Default | Purpose |
 | --- | --- | --- |
-| GUI | `127.0.0.1:8710` | Human unlock, groups, credentials, enrollment, backups |
+| GUI | `127.0.0.1:8710` | Vault unlock, groups, credentials, enrollment, backups |
 | Agent TLS | `:9443` when enabled | Signed agent requests, MCP bridge, unlock groups |
 
 The agent listener has no admin verbs. A credential is encrypted under a key
@@ -160,7 +159,7 @@ The broker exposes nine tools:
 | Tool | Purpose |
 | --- | --- |
 | `enroll` | Generate the agent keypairs and start a pending enrollment |
-| `enrollment_status` | Poll until the Bearer approves the request |
+| `enrollment_status` | Poll until the local GUI approves the request |
 | `whoami` | Confirm the enrolled agent identity |
 | `list_credentials` | List metadata for credentials this agent may request |
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
@@ -169,11 +168,11 @@ The broker exposes nine tools:
 | `ssh_exec` | Use an SSH item without receiving its key or password; exact host, user and argv policy |
 | `proxy_request` | Make an HTTP request without receiving the token; host, path and method policy apply |
 
-Enrollment is GUI-approved. The agent prints a six-digit code; the Bearer
-compares it in **Agents → Pending agents**, approves the request, and adds the
-agent to an access group. Ticking **Allow members to unlock the vault** wraps
-that group's unlock key to every member's ML-KEM public key. The agent can then
-unlock without the passphrase.
+Enrollment is approved in the local GUI. The agent prints a six-digit code; the
+GUI shows the same code, and approving the request adds the agent to an access
+group. Ticking **Allow members to unlock the vault** wraps that group's unlock
+key to every member's ML-KEM public key. The agent can then unlock without the
+passphrase.
 
 See [`docs/agent-enrollment.md`](docs/agent-enrollment.md) for the full
 enrollment and unlock flow.
