@@ -114,9 +114,18 @@ pub struct Policy {
     pub item_id: String,
     pub mode: GrantMode,
     pub high_risk: bool,
+    /// Whether the agent may receive the raw secret. New policies default to
+    /// brokered access; a legacy policy body without this field remains
+    /// readable as plaintext access.
+    #[serde(default = "default_allow_redeem")]
+    pub allow_redeem: bool,
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyPolicy>,
+}
+
+fn default_allow_redeem() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

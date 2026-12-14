@@ -477,6 +477,8 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .tree-host { color: var(--muted); font-size: 0.78rem; }
 .tree-badge { color: var(--teal); font-size: 0.68rem; }
 .tree-icon { width: 0.85rem; height: 0.85rem; flex: none; fill: none; stroke: var(--gold); stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.agent-name .tree-icon { margin-left: 0.25rem; vertical-align: -0.1em; }
+.env-card-title .tree-icon { margin-left: auto; }
 .tree-empty { color: var(--muted); font-size: 0.8rem; }
 
 /* Transfer lists */

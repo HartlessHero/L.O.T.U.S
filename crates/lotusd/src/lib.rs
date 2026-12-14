@@ -1706,6 +1706,12 @@ struct GroupRequest {
 }
 
 #[derive(Deserialize)]
+struct GroupApplyQuery {
+    #[serde(default)]
+    allow_redeem: bool,
+}
+
+#[derive(Deserialize)]
 struct SeasonRequest {
     #[serde(default = "default_season_mode")]
     mode: String,
@@ -1734,6 +1740,8 @@ struct PolicyRequest {
     mode: String,
     #[serde(default)]
     high_risk: bool,
+    #[serde(default)]
+    allow_redeem: bool,
     #[serde(default)]
     allowed_hosts: Vec<String>,
     #[serde(default)]
@@ -2388,6 +2396,7 @@ async fn delete_group(
 async fn apply_group(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(apply): Query<GroupApplyQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let mut inner = state.lock_inner();
@@ -2432,11 +2441,23 @@ async fn apply_group(
             {
                 // Group membership grants access; there is no approval tier.
                 // Normalize any legacy high-risk grant policy to normal access.
-                // A deny or proxy policy is not converted here.
-                if existing.mode == GrantMode::Grant && existing.high_risk {
+                // A deny or proxy policy is not converted here. The group's
+                // plaintext setting is applied to existing grant rules: unchecked
+                // keeps or restores brokered access, checked allows plaintext.
+                if existing.mode == GrantMode::Grant
+                    && (existing.high_risk || existing.allow_redeem != apply.allow_redeem)
+                {
                     inner
                         .store
-                        .set_policy(vault, agent_id, &item_id, GrantMode::Grant, false, None)
+                        .set_policy(
+                            vault,
+                            agent_id,
+                            &item_id,
+                            GrantMode::Grant,
+                            false,
+                            apply.allow_redeem,
+                            None,
+                        )
                         .map_err(|error| internal(&error))?;
                     updated += 1;
                 } else {
@@ -2446,7 +2467,15 @@ async fn apply_group(
             }
             inner
                 .store
-                .set_policy(vault, agent_id, &item_id, GrantMode::Grant, false, None)
+                .set_policy(
+                    vault,
+                    agent_id,
+                    &item_id,
+                    GrantMode::Grant,
+                    false,
+                    apply.allow_redeem,
+                    None,
+                )
                 .map_err(|error| internal(&error))?;
             created += 1;
         }
@@ -2494,6 +2523,7 @@ async fn list_policies(
                 "item_id": policy.item_id,
                 "mode": policy.mode,
                 "high_risk": policy.high_risk,
+                "allow_redeem": policy.allow_redeem,
                 "version": policy.version,
                 "proxy": policy.proxy,
             })
@@ -2594,6 +2624,7 @@ async fn set_policy(
             &item_id,
             mode,
             request.high_risk,
+            request.allow_redeem,
             proxy,
         )
         .map_err(|error| internal(&error))?;
@@ -2603,6 +2634,7 @@ async fn set_policy(
         "item_id": policy.item_id,
         "mode": policy.mode,
         "high_risk": policy.high_risk,
+        "allow_redeem": policy.allow_redeem,
         "version": policy.version,
     }))
     .into_response())
@@ -2983,7 +3015,15 @@ async fn approve_enrollment(
                     {
                         inner
                             .store
-                            .set_policy(vault, &agent.id, &item_id, GrantMode::Grant, false, None)
+                            .set_policy(
+                                vault,
+                                &agent.id,
+                                &item_id,
+                                GrantMode::Grant,
+                                false,
+                                false,
+                                None,
+                            )
                             .map_err(|error| internal(&error))?;
                         access_created += 1;
                     }
@@ -3678,6 +3718,18 @@ async fn agent_request(
         )?;
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
+    if request.mode == GrantMode::Grant && !policy.allow_redeem && item.payload.ssh_policy.is_none()
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "grant.request",
+            Decision::Deny,
+            Some("plaintext_not_allowed"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
     if request.ttl_s == 0 || request.ttl_s > lotus_core::agent::MAX_TTL_SECONDS {
         audit_agent(
             &mut inner,
@@ -3840,6 +3892,30 @@ async fn agent_redeem(
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
 
+    let item_id = ItemId::from_hex(&grant.item_id).map_err(|_| internal(&"grant item"))?;
+    let allow_redeem = {
+        let vault = inner
+            .vault
+            .as_ref()
+            .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+        let policy = inner
+            .store
+            .policy_for(vault, &agent_id, &item_id)
+            .map_err(|error| internal(&error))?;
+        policy.map(|policy| policy.allow_redeem).unwrap_or(false)
+    };
+    if !allow_redeem {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "grant.redeem",
+            Decision::Deny,
+            Some("plaintext_not_allowed"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+
     audit_agent(
         &mut inner,
         &agent_id,
@@ -3852,7 +3928,6 @@ async fn agent_redeem(
         .store
         .redeem_grant(&grant.id, &now)
         .map_err(|error| internal(&error))?;
-    let item_id = ItemId::from_hex(&grant.item_id).map_err(|_| internal(&"grant item"))?;
     let vault = inner
         .vault
         .as_ref()
@@ -5346,6 +5421,19 @@ mod tests {
         assert_eq!(applied["created"], 2);
         assert_eq!(applied["skipped"], 0);
 
+        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
+        let response = app.clone().oneshot(policies).await.expect("policies");
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = body(response).await;
+        assert!(
+            listed["policies"]
+                .as_array()
+                .expect("policies")
+                .iter()
+                .all(|policy| policy["allow_redeem"] == false),
+            "group apply must default to brokered access"
+        );
+
         let apply = authed(
             request(Method::POST, &format!("/api/groups/{group_id}/apply"), None),
             &cookie,
@@ -5589,6 +5677,24 @@ mod tests {
             &csrf,
         );
         let response = gui.clone().oneshot(apply).await.expect("apply");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": item_id,
+                    "mode": "grant",
+                    "high_risk": false,
+                    "allow_redeem": true
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(policy).await.expect("policy");
         assert_eq!(response.status(), StatusCode::OK);
 
         let lock = authed(request(Method::POST, "/api/lock", None), &cookie, &csrf);
@@ -5886,7 +5992,8 @@ mod tests {
                     "agent_id": agent_id,
                     "item_id": item_id,
                     "mode": "grant",
-                    "high_risk": false
+                    "high_risk": false,
+                    "allow_redeem": true
                 })),
             ),
             &cookie,
@@ -6368,7 +6475,8 @@ mod tests {
                     "agent_id": agent_id,
                     "item_id": item_id,
                     "mode": "grant",
-                    "high_risk": false
+                    "high_risk": false,
+                    "allow_redeem": true
                 })),
             ),
             &cookie,
@@ -6473,7 +6581,8 @@ mod tests {
                     "agent_id": agent_id,
                     "item_id": canary_id,
                     "mode": "grant",
-                    "high_risk": false
+                    "high_risk": false,
+                    "allow_redeem": true
                 })),
             ),
             &cookie,
@@ -6680,6 +6789,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn brokered_policy_refuses_plaintext_grant() {
+        use lotus_core::SignedAgentRequest;
+        use lotus_core::agent::{AgentRequest, GrantMode};
+
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+
+        let item = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "password",
+                    "name": "Brokered item",
+                    "secret": "never-returned"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(item).await.expect("item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"].as_str().expect("id").to_owned();
+
+        let enroll = authed(
+            request(
+                Method::POST,
+                "/api/agents",
+                Some(json!({"name": "brokered-agent"})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(enroll).await.expect("enroll");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let enrolled = body(response).await;
+        let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
+        let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
+        let agent_key = AgentKey::from_seed(&seed).unwrap();
+
+        let policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": item_id,
+                    "mode": "grant",
+                    "high_risk": false
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.oneshot(policy).await.expect("policy");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let agent_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id,
+            mode: GrantMode::Grant,
+            purpose: "brokered test".into(),
+            ttl_s: 60,
+            nonce: "brokered-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedAgentRequest {
+            signature: agent_key.sign(&agent_request).unwrap(),
+            request: agent_request,
+        };
+        let response = agent_api
+            .oneshot(add_header(
+                request(Method::POST, "/agent/request", Some(json!(signed))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("request");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn agent_api_and_mcp_parity() {
         use lotus_core::agent::{AgentRequest, GrantMode};
 
@@ -6731,7 +6924,8 @@ mod tests {
                     "agent_id": agent_id,
                     "item_id": item_id,
                     "mode": "grant",
-                    "high_risk": false
+                    "high_risk": false,
+                    "allow_redeem": true
                 })),
             ),
             &cookie,

@@ -35,8 +35,14 @@ const RECOVERY_META: &str = "recovery_envelope";
 struct PolicyBody {
     mode: GrantMode,
     high_risk: bool,
+    #[serde(default = "allow_redeem_for_legacy_policy")]
+    allow_redeem: bool,
     #[serde(default)]
     proxy: Option<crate::agent::ProxyPolicy>,
+}
+
+fn allow_redeem_for_legacy_policy() -> bool {
+    true
 }
 
 /// A named bundle of credentials and the agents it is applied to.
@@ -1817,6 +1823,7 @@ impl Store {
 
     /// Set or replace one agent/item policy. The mode is duplicated in the
     /// clear index and in the encrypted body; reads reject a mismatch.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_policy(
         &self,
         vault: &VaultKey,
@@ -1824,6 +1831,7 @@ impl Store {
         item_id: &ItemId,
         mode: GrantMode,
         high_risk: bool,
+        allow_redeem: bool,
         proxy: Option<crate::agent::ProxyPolicy>,
     ) -> Result<Policy, StoreError> {
         let agent = self.get_agent(agent_id)?;
@@ -1862,6 +1870,7 @@ impl Store {
         let body = PolicyBody {
             mode,
             high_risk,
+            allow_redeem,
             proxy: proxy.clone(),
         };
         let plaintext = serde_json::to_vec(&body)?;
@@ -1897,6 +1906,7 @@ impl Store {
             item_id: item_id.to_hex(),
             mode,
             high_risk,
+            allow_redeem,
             version,
             proxy,
         })
@@ -2194,6 +2204,7 @@ fn policy_from_row(
         item_id: hex::encode(item_id),
         mode: clear_mode,
         high_risk: clear_high_risk,
+        allow_redeem: body.allow_redeem,
         version,
         proxy: body.proxy,
     })
@@ -2386,6 +2397,7 @@ mod tests {
                 &direct_item,
                 GrantMode::Grant,
                 false,
+                true,
                 None,
             )
             .expect("direct policy");
@@ -2734,6 +2746,49 @@ mod tests {
         );
         store.delete_agent(&agent.id).unwrap();
         assert_eq!(store.get_agent_season(&agent.id).unwrap(), None);
+    }
+
+    #[test]
+    fn policy_allow_redeem_round_trips() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let key = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("brokered", &key.verifying_key_hex())
+            .expect("agent");
+        let brokered = store
+            .set_policy(
+                &vault,
+                &agent.id,
+                &item,
+                GrantMode::Grant,
+                false,
+                false,
+                None,
+            )
+            .expect("brokered policy");
+        assert!(!brokered.allow_redeem);
+        assert!(
+            !store
+                .policy_for(&vault, &agent.id, &item)
+                .expect("policy")
+                .expect("present")
+                .allow_redeem
+        );
+        let plaintext = store
+            .set_policy(
+                &vault,
+                &agent.id,
+                &item,
+                GrantMode::Grant,
+                false,
+                true,
+                None,
+            )
+            .expect("plaintext policy");
+        assert!(plaintext.allow_redeem);
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {

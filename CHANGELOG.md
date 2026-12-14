@@ -30,6 +30,11 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   `/dev` is mounted `nodev` in this LXC and makes SSH's `/dev/null` open fail.
 - `lotus-exec` only adjusts the socket parent's mode when the executor owns it;
   it no longer changes an arbitrary directory such as `/tmp`.
+- New access rules are brokered by default: group apply, direct grants and
+  enrollment create `allow_redeem = false` policies. Plaintext requires an
+  explicit **Allow plaintext redemption** setting; existing legacy policies
+  remain plaintext until changed. Agents whose rules have no brokered path show
+  a key badge in the client list.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.

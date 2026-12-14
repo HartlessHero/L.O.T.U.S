@@ -739,6 +739,8 @@
 
       <label class="inline"><input id="group-unlock" type="checkbox"> Allow members to unlock the vault</label>
       <p class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
+      <label class="inline"><input id="group-allow-plaintext" type="checkbox"> Allow plaintext redemption for this group</label>
+      <p class="field-hint">Off by default: new and existing grant rules for this group are brokered, so agents use credentials without receiving the secret. Turning this on lets them redeem plaintext; turning it back off restores brokered access on the next save.</p>
       <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group; removing a member does not revoke access already granted.</p>
     </form>
     <div class="sheet-actions">
@@ -771,6 +773,8 @@
           <select id="agent-direct-select"></select>
           <button id="agent-direct-add" type="button">Grant</button>
         </div>
+        <label class="inline"><input id="agent-direct-plaintext" type="checkbox"> Allow plaintext redemption</label>
+        <p class="field-hint">Off by default. Brokered access works through the proxy or SSH executor; plaintext lets this agent receive the raw secret.</p>
       </div>
     </div>
   </aside>
