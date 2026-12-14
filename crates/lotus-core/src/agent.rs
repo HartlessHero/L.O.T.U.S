@@ -1,5 +1,7 @@
 //! Agent identity, policies and grants. Signatures use ML-DSA-65.
 
+use std::collections::BTreeMap;
+
 use ml_dsa::{
     EncodedSignature, Generate, KeyExport, KeyInit, Keypair, MlDsa65, Signature, SignatureEncoding,
     Signer, SigningKey, Verifier, VerifyingKey,
@@ -198,7 +200,65 @@ pub struct ProxyPolicy {
     pub allowed_paths: Vec<String>,
     #[serde(default)]
     pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub auth: ProxyAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<FormLogin>,
     pub header: String,
+}
+
+/// How the broker authenticates a proxied HTTP request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyAuth {
+    /// Put the stored secret in `ProxyPolicy::header` verbatim.
+    #[default]
+    Header,
+    /// Build `Authorization: Basic base64(username:password)`.
+    Basic,
+    /// Fetch the login form, submit the username and password, keep the
+    /// resulting cookies for the one request, and discard them afterwards.
+    Form,
+}
+
+impl ProxyAuth {
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "header" => Ok(Self::Header),
+            "basic" => Ok(Self::Basic),
+            "form" => Ok(Self::Form),
+            _ => Err(Error::UnsupportedSuite("unknown proxy auth mode".into())),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Basic => "basic",
+            Self::Form => "form",
+        }
+    }
+}
+
+/// Configuration for a form-based login. The broker performs the login once
+/// per proxy request and never returns the session cookie to the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormLogin {
+    pub login_path: String,
+    #[serde(default = "default_username_field")]
+    pub username_field: String,
+    #[serde(default = "default_password_field")]
+    pub password_field: String,
+    #[serde(default)]
+    pub extra_fields: BTreeMap<String, String>,
+}
+
+fn default_username_field() -> String {
+    "username".to_owned()
+}
+
+fn default_password_field() -> String {
+    "password".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,5 +463,33 @@ mod tests {
         let mut changed = request.clone();
         changed.ttl_s = 61;
         assert!(!verify(&key.verifying_key_hex(), &changed, &signature));
+    }
+}
+
+#[cfg(test)]
+mod proxy_policy_tests {
+    use super::*;
+
+    #[test]
+    fn older_policies_default_to_header_authentication() {
+        let value = serde_json::json!({
+            "asset_id": null,
+            "allowed_hosts": ["api.example.com"],
+            "allowed_paths": ["/v1"],
+            "allowed_methods": ["GET"],
+            "header": "X-Api-Key"
+        });
+        let policy: ProxyPolicy = serde_json::from_value(value).expect("policy");
+        assert_eq!(policy.auth, ProxyAuth::Header);
+        assert!(policy.form.is_none());
+    }
+
+    #[test]
+    fn proxy_auth_parses_and_defaults_to_header() {
+        assert_eq!(ProxyAuth::parse("header").unwrap(), ProxyAuth::Header);
+        assert_eq!(ProxyAuth::parse("basic").unwrap(), ProxyAuth::Basic);
+        assert_eq!(ProxyAuth::parse("form").unwrap(), ProxyAuth::Form);
+        assert!(ProxyAuth::parse("digest").is_err());
+        assert_eq!(ProxyAuth::default(), ProxyAuth::Header);
     }
 }

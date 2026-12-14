@@ -552,7 +552,7 @@ fn tools() -> Value {
         ),
         tool(
             "proxy_request",
-            "Use a proxied credential without receiving it. Lotus sends the HTTP request, injects the credential header, and returns the response.",
+            "Use a proxied credential without receiving it. Lotus sends the HTTP request, authenticates with the credential, and returns the response. The proxy route chooses custom header, HTTP Basic, or form login; form login submits the login form and keeps the session cookie only for this request.",
             json!({
                 "type":"object",
                 "properties":{

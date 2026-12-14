@@ -21,6 +21,7 @@ const state = {
   gui: null,
   selected: null,
   selectedEnvironment: null,
+  selectedAsset: null,
   status: null,
 };
 
@@ -465,7 +466,10 @@ function renderAssets() {
     return !query || haystack.includes(query);
   });
   const list = el("asset-list");
-  if (!list) return;
+  if (!list) {
+    renderAssetFocus();
+    return;
+  }
   list.textContent = "";
   el("asset-count").textContent = plural(state.assets.length, "asset", "assets");
   for (const asset of assets) {
@@ -499,7 +503,10 @@ function renderAssets() {
 
 function renderAssetGroups() {
   const list = el("asset-group-list");
-  if (!list) return;
+  if (!list) {
+    renderAssetFocus();
+    return;
+  }
   list.textContent = "";
   el("asset-group-count").textContent = plural(state.assetGroups.length, "group", "groups");
   for (const group of state.assetGroups) {
@@ -540,6 +547,345 @@ function renderAssetGroupMembers() {
     selected,
     "asset-group-members",
   );
+}
+
+function assetFocusNode(kind, id, title, subtitle, badge = "") {
+  const li = document.createElement("li");
+  li.className = `env-focus-item env-focus-${kind}`;
+  li.dataset.kind = kind;
+  li.dataset.nodeId = id;
+  li.dataset.label = title;
+  const node = document.createElement("div");
+  node.className = "env-focus-node";
+  node.tabIndex = 0;
+  node.dataset.kind = kind;
+  node.dataset.id = id;
+  if (state.selectedAsset?.kind === kind && state.selectedAsset?.id === id) {
+    node.classList.add("selected");
+  }
+  const caret = document.createElement("button");
+  caret.type = "button";
+  caret.className = "env-focus-caret empty";
+  caret.textContent = "";
+  caret.tabIndex = -1;
+  const mark = document.createElement("span");
+  mark.className = "env-focus-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = {
+    root: "AS",
+    assetgroup: "AG",
+    asset: "T",
+    credential: "C",
+  }[kind] || "?";
+  const main = document.createElement("div");
+  main.className = "env-focus-main";
+  const titleRow = document.createElement("div");
+  titleRow.className = "env-focus-title";
+  const strong = document.createElement("strong");
+  strong.textContent = title;
+  titleRow.append(strong);
+  if (badge) {
+    const badgeNode = document.createElement("span");
+    badgeNode.className = "env-focus-badge";
+    badgeNode.textContent = badge;
+    titleRow.append(badgeNode);
+  }
+  const sub = document.createElement("div");
+  sub.className = "env-focus-sub";
+  sub.textContent = subtitle || "";
+  main.append(titleRow, sub);
+  node.append(caret, mark, main);
+  const select = () => {
+    state.selectedAsset = { kind, id };
+    renderAssetFocus();
+  };
+  node.addEventListener("click", (event) => {
+    if (event.target.closest("button")) return;
+    select();
+  });
+  node.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      select();
+    }
+  });
+  li.append(node);
+  return { li, node };
+}
+
+function attachAssetFocusChildren(li, node, children) {
+  if (!children.children.length) return;
+  li.append(children);
+  const caret = node.querySelector(".env-focus-caret");
+  if (!caret) return;
+  caret.classList.remove("empty");
+  caret.textContent = "▾";
+  caret.setAttribute("aria-label", "Collapse branch");
+  caret.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const hidden = children.hidden;
+    children.hidden = !hidden;
+    caret.textContent = hidden ? "▾" : "▸";
+    caret.setAttribute("aria-label", hidden ? "Collapse branch" : "Expand branch");
+  });
+}
+
+function assetFocusPathFrom(li) {
+  const path = [];
+  let cursor = li;
+  while (cursor && cursor.id !== "asset-focus-tree") {
+    if (cursor.dataset?.label) path.unshift(cursor.dataset.label);
+    cursor = cursor.parentElement?.closest("li");
+  }
+  return path;
+}
+
+function renderAssetFocusRelated(entries) {
+  const section = el("asset-focus-related-section");
+  const list = el("asset-focus-related");
+  if (!section || !list) return;
+  list.textContent = "";
+  section.hidden = !entries.length;
+  for (const entry of entries) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.textContent = entry;
+    list.append(chip);
+  }
+}
+
+function addAssetFocusAction(label, className, handler) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = label;
+  button.addEventListener("click", handler);
+  el("asset-focus-actions").append(button);
+}
+
+function assetAddressLabel(asset) {
+  return asset.kind === "host" && asset.port !== 22
+    ? `${asset.address}:${asset.port}`
+    : asset.address;
+}
+
+function renderAssetFocusInspector() {
+  const selected = state.selectedAsset;
+  const node = document.querySelector("#asset-focus-tree .env-focus-node.selected");
+  const li = node?.closest("li");
+  const kind = selected?.kind || "root";
+  const title = li?.dataset.label || (kind === "root" ? "Assets" : "Select a branch");
+  const path = li ? assetFocusPathFrom(li) : ["Assets"];
+  const pathNode = el("asset-focus-path");
+  pathNode.textContent = "";
+  path.forEach((part, index) => {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.textContent = part;
+    pathNode.append(chip);
+    if (index < path.length - 1) {
+      const arrow = document.createElement("span");
+      arrow.className = "arrow";
+      arrow.textContent = "→";
+      pathNode.append(arrow);
+    }
+  });
+
+  const group = kind === "assetgroup" ? assetGroupById(selected.id) : null;
+  const asset = kind === "asset" ? assetById(selected.id) : null;
+  const item = kind === "credential" ? itemById(selected.id) : null;
+  el("asset-focus-title").textContent = title;
+  el("asset-focus-kind").textContent = kind === "root" ? "Root" : kind === "assetgroup" ? "Asset group" : kind;
+  el("asset-focus-meta").textContent = "";
+  el("asset-focus-note").textContent = "";
+  el("asset-focus-actions").textContent = "";
+  renderAssetFocusRelated([]);
+
+  if (group) {
+    const members = group.asset_ids.map((id) => assetById(id)).filter(Boolean);
+    const ungrouped = state.assets.filter(
+      (entry) => !state.assetGroups.some((candidate) => candidate.asset_ids.includes(entry.id)),
+    );
+    el("asset-focus-meta").textContent = `${plural(members.length, "asset", "assets")} · ${plural(state.items.filter((entry) => members.some((member) => credentialUsesAsset(entry, member.id))).length, "credential", "credentials")}`;
+    el("asset-focus-note").textContent = "A reusable bundle of targets. Membership is a view over the assets, not a copy.";
+    renderAssetFocusRelated(members.map((entry) => entry.name));
+    addAssetFocusAction("Edit asset group", "", () => beginAssetGroupEdit(group.id));
+    addAssetFocusAction("Delete asset group", "danger", () => deleteAssetGroupFromTree(group.id));
+    if (ungrouped.length) {
+      addAssetFocusAction("Show ungrouped", "quiet", () => {
+        state.selectedAsset = { kind: "assetgroup", id: "ungrouped" };
+        renderAssetFocus();
+      });
+    }
+  } else if (asset) {
+    const users = state.items.filter((entry) => credentialUsesAsset(entry, asset.id));
+    el("asset-focus-meta").textContent = `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)}`;
+    el("asset-focus-note").textContent = asset.kind === "network"
+      ? "A network is a grouping scope. It does not authorize every address in the CIDR for SSH."
+      : "A target credential. Environment membership and credential alignment decide whether an agent can reach it.";
+    renderAssetFocusRelated(users.map((entry) => entry.name || entry.id));
+    addAssetFocusAction("Edit asset", "", () => beginAssetEdit(asset.id));
+    addAssetFocusAction("Delete asset", "danger", () => deleteAssetFromTree(asset.id));
+  } else if (item) {
+    el("asset-focus-meta").textContent = `${item.type} · ${plural((item.asset_ids || []).length + (item.asset_group_ids || []).length, "target", "targets")}`;
+    el("asset-focus-note").textContent = "A stored secret. Its target alignments are shown in the tree.";
+    addAssetFocusAction("Open credential", "", () => {
+      activateTab("credentials");
+      selectItem(item.id).catch((error) => message(error.message));
+    });
+  } else if (kind === "root") {
+    el("asset-focus-meta").textContent = `${plural(state.assets.length, "asset", "assets")} · ${plural(state.assetGroups.length, "asset group", "asset groups")}`;
+    el("asset-focus-note").textContent = "Hosts, networks and URLs credentials can open, grouped the way you think about them. Environment decides which targets are authorized.";
+    addAssetFocusAction("New asset group", "", () => {
+      resetAssetGroupForm();
+      el("asset-group-form").scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    addAssetFocusAction("New asset", "quiet", () => {
+      resetAssetForm();
+      el("asset-form").scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+}
+
+function renderAssetFocus() {
+  const container = el("asset-focus-tree");
+  if (!container) return;
+  const grouped = new Set(state.assetGroups.flatMap((group) => group.asset_ids));
+  const ungrouped = state.assets.filter((asset) => !grouped.has(asset.id));
+  el("asset-focus-asset-count").textContent = `${state.assets.length}`;
+  el("asset-focus-group-count").textContent = `${state.assetGroups.length}`;
+  el("asset-focus-ungrouped-count").textContent = `${ungrouped.length}`;
+  el("asset-focus-asset-label").textContent = state.assets.length === 1 ? "asset" : "assets";
+  el("asset-focus-group-label").textContent = state.assetGroups.length === 1 ? "group" : "groups";
+  el("asset-focus-empty").hidden = state.assets.length + state.assetGroups.length > 0;
+
+  const valid = state.selectedAsset?.kind === "root"
+    || (state.selectedAsset?.kind === "assetgroup" && state.selectedAsset.id === "ungrouped")
+    || (state.selectedAsset?.kind === "assetgroup" && assetGroupById(state.selectedAsset.id))
+    || (state.selectedAsset?.kind === "asset" && assetById(state.selectedAsset.id))
+    || (state.selectedAsset?.kind === "credential" && itemById(state.selectedAsset.id));
+  if (!valid) state.selectedAsset = { kind: "root", id: "assets-root" };
+
+  const root = assetFocusNode(
+    "root",
+    "assets-root",
+    "Assets",
+    `${plural(state.assets.length, "asset", "assets")} · ${plural(state.assetGroups.length, "group", "groups")} · ${plural(ungrouped.length, "ungrouped", "ungrouped")}`,
+    "root",
+  );
+  const children = document.createElement("ul");
+  children.className = "tree";
+  for (const group of state.assetGroups) {
+    const members = group.asset_ids.map((id) => assetById(id)).filter(Boolean);
+    const groupNode = assetFocusNode(
+      "assetgroup",
+      group.id,
+      group.name,
+      plural(members.length, "asset", "assets"),
+      "asset group",
+    );
+    const groupChildren = document.createElement("ul");
+    groupChildren.className = "tree";
+    for (const asset of members) {
+      const assetNode = assetFocusNode(
+        "asset",
+        asset.id,
+        asset.name,
+        `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)}`,
+        assetKindLabel(asset.kind),
+      );
+      const users = state.items.filter((entry) => credentialUsesAsset(entry, asset.id));
+      if (users.length) {
+        const userList = document.createElement("ul");
+        userList.className = "tree";
+        users.forEach((entry) => {
+          const credentialNode = assetFocusNode(
+            "credential",
+            entry.id,
+            entry.name || entry.id,
+            `Credential · ${entry.type}`,
+          );
+          userList.append(credentialNode.li);
+        });
+        attachAssetFocusChildren(assetNode.li, assetNode.node, userList);
+      }
+      groupChildren.append(assetNode.li);
+    }
+    attachAssetFocusChildren(groupNode.li, groupNode.node, groupChildren);
+    children.append(groupNode.li);
+  }
+  if (ungrouped.length) {
+    const branch = assetFocusNode(
+      "assetgroup",
+      "ungrouped",
+      "Ungrouped",
+      plural(ungrouped.length, "asset", "assets"),
+      "ungrouped",
+    );
+    const inner = document.createElement("ul");
+    inner.className = "tree";
+    for (const asset of ungrouped) {
+      const assetNode = assetFocusNode(
+        "asset",
+        asset.id,
+        asset.name,
+        `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)}`,
+        assetKindLabel(asset.kind),
+      );
+      const users = state.items.filter((entry) => credentialUsesAsset(entry, asset.id));
+      if (users.length) {
+        const userList = document.createElement("ul");
+        userList.className = "tree";
+        users.forEach((entry) => {
+          const credentialNode = assetFocusNode(
+            "credential",
+            entry.id,
+            entry.name || entry.id,
+            `Credential · ${entry.type}`,
+          );
+          userList.append(credentialNode.li);
+        });
+        attachAssetFocusChildren(assetNode.li, assetNode.node, userList);
+      }
+      inner.append(assetNode.li);
+    }
+    attachAssetFocusChildren(branch.li, branch.node, inner);
+    children.append(branch.li);
+  }
+  attachAssetFocusChildren(root.li, root.node, children);
+  container.textContent = "";
+  container.append(root.li);
+  renderAssetFocusInspector();
+}
+
+async function deleteAssetFromTree(id) {
+  const asset = assetById(id);
+  if (!asset) return;
+  if (!confirm(`Delete ${asset.name}? Credential and environment alignments to it are removed.`)) return;
+  try {
+    await api(`/api/assets/${id}/delete`, { method: "POST" });
+    resetAssetForm();
+    state.selectedAsset = { kind: "root", id: "assets-root" };
+    await loadManagement();
+    message("Asset deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+}
+
+async function deleteAssetGroupFromTree(id) {
+  const group = assetGroupById(id);
+  if (!group) return;
+  if (!confirm(`Delete ${group.name}? Environment and credential references to it are removed.`)) return;
+  try {
+    await api(`/api/asset-groups/${id}/delete`, { method: "POST" });
+    resetAssetGroupForm();
+    state.selectedAsset = { kind: "root", id: "assets-root" };
+    await loadManagement();
+    message("Asset group deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
 }
 
 function renderAlignments() {
@@ -3266,6 +3612,7 @@ function bloomPalette() {
     teal: read("--teal", "#4ec7b4"),
     gold: read("--gold", "#d6a84f"),
     danger: read("--danger", "#d77a6c"),
+    admin: "#7fa9d8",
     text: read("--text", "#eef4f7"),
     muted: read("--muted", "#93a9b7"),
     line: read("--line", "#294150"),
@@ -3309,47 +3656,101 @@ function bloomTargetLabel(event) {
   return target.length > 34 ? `${target.slice(0, 31)}…` : target;
 }
 
+function bloomActorKey(event) {
+  const surface = event.source && event.source.surface;
+  if (event.actor_type === "human" || surface === "gui") return "admin";
+  if (event.actor_type === "system") return "vault";
+  return `agent:${event.actor_id || "unknown"}`;
+}
+
+function bloomActorLabel(key) {
+  if (key === "admin") return "ADMIN GUI";
+  if (key === "vault") return "VAULT";
+  const id = key.startsWith("agent:") ? key.slice(6) : key;
+  const agent = (state.agents || []).find((entry) => entry.id === id);
+  return (agent && agent.name) || (id ? `AGENT ${id.slice(0, 8)}` : "AGENT");
+}
+
 function buildBloomScene(events) {
   const ordered = [...events].reverse();
   const total = ordered.length;
-  const petals = [];
-  const admin = [];
-  const field = [];
-  ordered.forEach((event, index) => {
-    const flow = bloomFlow(event);
-    const entry = { event, index, flow };
-    if (flow.side === "admin") {
-      admin.push(entry);
-      return;
-    }
-    if (flow.side === "field") {
-      field.push(entry);
-      return;
-    }
-    const seed = bloomHash(
-      `${event.seq}:${event.actor_id}:${event.action}:${event.target || ""}`,
-    );
-    const angle =
-      -Math.PI / 2 +
-      (index / Math.max(total, 1)) * Math.PI * 2 +
-      ((seed % 101) / 101 - 0.5) * 0.045;
-    const long = flow.side === "host" ? 0.92 : 0.68;
-    const short = flow.side === "host" ? 0.68 : 0.50;
-    const denied = event.decision === "deny" || event.decision === "error";
-    petals.push({
-      event,
-      index,
-      flow,
-      angle,
-      length: Math.min(0.99, (flow.direction === "out" ? long : short) + ((seed >>> 7) % 9) / 100),
-      width: flow.side === "host" ? 0.18 : 0.14,
-      color: denied ? "danger" : flow.side === "host" ? "gold" : "teal",
-      alpha: 0.24 + 0.76 * (index / Math.max(total - 1, 1)),
-      denied,
-      isNew: index >= total - 14,
-    });
+  const groups = new Map();
+  ordered.forEach((event) => {
+    const key = bloomActorKey(event);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(event);
   });
-  return { petals, admin, field, total };
+
+  const blooms = [];
+  for (const [key, entries] of groups) {
+    const admin = key === "admin";
+    const system = key === "vault";
+    const count = entries.length;
+    const petals = entries.map((event, index) => {
+      const flow = bloomFlow(event);
+      const seed = bloomHash(`${event.seq}:${event.actor_id}:${event.action}:${event.target || ""}`);
+      const angle =
+        -Math.PI / 2 +
+        (index / Math.max(count, 1)) * Math.PI * 2 +
+        ((seed % 101) / 101 - 0.5) * 0.045;
+      const long = flow.side === "host" ? 0.94 : admin ? 0.66 : system ? 0.52 : 0.69;
+      const short = flow.side === "host" ? 0.70 : admin ? 0.48 : system ? 0.38 : 0.50;
+      const denied = event.decision === "deny" || event.decision === "error";
+      return {
+        event,
+        index,
+        flow,
+        angle,
+        length: Math.min(0.99, (flow.direction === "out" ? long : short) + ((seed >>> 7) % 9) / 100),
+        width: flow.side === "host" ? 0.18 : 0.14,
+        color: denied ? "danger" : admin ? "admin" : system ? "muted" : flow.side === "host" ? "gold" : "teal",
+        alpha: 0.24 + 0.76 * (index / Math.max(count - 1, 1)),
+        denied,
+        isNew: index >= count - 14,
+        bloomKey: key,
+        bloomLabel: bloomActorLabel(key),
+      };
+    });
+    blooms.push({
+      key,
+      label: bloomActorLabel(key),
+      admin,
+      system,
+      color: admin ? "admin" : system ? "muted" : "teal",
+      entries,
+      petals,
+    });
+  }
+
+  const rank = (bloom) => (bloom.admin ? 100 : bloom.system ? 101 : 0);
+  blooms.sort((left, right) => rank(left) - rank(right) || left.label.localeCompare(right.label));
+  return {
+    blooms,
+    petals: blooms.flatMap((bloom) => bloom.petals),
+    total,
+  };
+}
+
+function bloomLayout() {
+  const scene = BLOOM.scene;
+  if (!scene) return;
+  const width = BLOOM.width;
+  const height = BLOOM.height;
+  const count = Math.max(scene.blooms.length, 1);
+  const columns = count === 1 ? 1 : width >= 980 ? Math.min(count, 3) : width >= 620 ? 2 : 1;
+  const rows = Math.ceil(count / columns);
+  const padX = Math.max(18, width * 0.035);
+  const padY = Math.max(18, height * 0.045);
+  const cellW = (width - padX * 2) / columns;
+  const cellH = (height - padY * 2) / rows;
+  const radius = Math.max(36, Math.min(cellW * 0.36, cellH * 0.38, 132));
+  scene.blooms.forEach((bloom, index) => {
+    const column = index % columns;
+    const row = Math.floor(index / columns);
+    bloom.cx = padX + cellW * (column + 0.5);
+    bloom.cy = padY + cellH * (row + 0.47);
+    bloom.radius = radius;
+  });
 }
 
 function bloomResize() {
@@ -3516,16 +3917,56 @@ function bloomDrawPetal(ctx, petal, cx, cy, radius, now) {
   ctx.restore();
 }
 
-function bloomDrawField(ctx, cx, cy, radius) {
+function bloomDrawPond(ctx, width, height) {
+  const palette = bloomPalette();
+  const pond = ctx.createRadialGradient(
+    width * 0.5,
+    height * 0.42,
+    0,
+    width * 0.5,
+    height * 0.48,
+    Math.max(width, height) * 0.8,
+  );
+  pond.addColorStop(0, "rgba(20, 48, 58, 0.42)");
+  pond.addColorStop(0.55, "rgba(9, 22, 31, 0.28)");
+  pond.addColorStop(1, "rgba(4, 11, 17, 0)");
+  ctx.fillStyle = pond;
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.save();
+  ctx.globalAlpha = 0.28;
+  for (let ring = 0; ring < 4; ring += 1) {
+    const radius = ((BLOOM.spin * 18 + ring * 56) % (Math.max(width, height) * 0.7)) + 20;
+    ctx.beginPath();
+    ctx.ellipse(width * 0.5, height * 0.47, radius * 1.4, radius * 0.42, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = bloomAlpha(palette.line, 0.22 - ring * 0.035);
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  for (let index = 0; index < 42; index += 1) {
+    const angle = index * 2.399 + BLOOM.spin * 0.6;
+    const orbit = (index % 11) / 11;
+    const x = width * (0.08 + ((index * 37) % 84) / 100) + Math.cos(angle) * orbit * 9;
+    const y = height * (0.12 + ((index * 53) % 76) / 100) + Math.sin(angle) * orbit * 6;
+    ctx.beginPath();
+    ctx.arc(x, y, index % 9 === 0 ? 1.4 : 0.7, 0, Math.PI * 2);
+    ctx.fillStyle = bloomAlpha(index % 9 === 0 ? palette.gold : palette.teal, 0.15);
+    ctx.fill();
+  }
+}
+
+function bloomDrawField(ctx, cx, cy, radius, phase) {
   const palette = bloomPalette();
   ctx.save();
   ctx.translate(cx, cy);
-  ctx.rotate(BLOOM.spin);
+  ctx.rotate(BLOOM.spin + phase * 0.45);
   ctx.setLineDash([2, 9]);
   for (const [ring, alpha] of [
-    [0.98, 0.26],
-    [0.86, 0.18],
-    [0.72, 0.12],
+    [0.98, 0.24],
+    [0.86, 0.16],
+    [0.72, 0.1],
   ]) {
     ctx.beginPath();
     ctx.arc(0, 0, radius * ring, 0, Math.PI * 2);
@@ -3534,102 +3975,28 @@ function bloomDrawField(ctx, cx, cy, radius) {
     ctx.stroke();
   }
   ctx.setLineDash([]);
-  for (let index = 0; index < 64; index += 1) {
-    const angle = (index / 64) * Math.PI * 2;
-    const orbit = radius * (0.80 + 0.07 * Math.sin(index * 1.7 + BLOOM.spin * 2));
+  for (let index = 0; index < 48; index += 1) {
+    const angle = (index / 48) * Math.PI * 2;
+    const orbit = radius * (0.80 + 0.07 * Math.sin(index * 1.7 + BLOOM.spin * 2 + phase));
     ctx.beginPath();
-    ctx.arc(Math.cos(angle) * orbit, Math.sin(angle) * orbit, index % 7 === 0 ? 1.4 : 0.8, 0, Math.PI * 2);
-    ctx.fillStyle = bloomAlpha(index % 7 === 0 ? palette.gold : palette.teal, index % 7 === 0 ? 0.34 : 0.2);
+    ctx.arc(Math.cos(angle) * orbit, Math.sin(angle) * orbit, index % 7 === 0 ? 1.3 : 0.75, 0, Math.PI * 2);
+    ctx.fillStyle = bloomAlpha(index % 7 === 0 ? palette.gold : palette.teal, index % 7 === 0 ? 0.3 : 0.17);
     ctx.fill();
   }
   ctx.restore();
 }
 
-function bloomStemPoint(cx, cy, bottom, progress) {
-  const x = cx + Math.sin(progress * Math.PI) * 9;
-  const y = cy + (bottom - cy) * progress;
-  return { x, y };
-}
-
-function bloomDrawStem(ctx, cx, cy, radius, scene) {
+function bloomDrawCenter(ctx, cx, cy, radius, bloom, now) {
   const palette = bloomPalette();
-  const bottom = BLOOM.height - 28;
-  const startY = cy + radius * 0.1;
-  ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(cx, startY);
-  ctx.bezierCurveTo(cx - 10, cy + (bottom - cy) * 0.35, cx + 12, cy + (bottom - cy) * 0.68, cx, bottom);
-  ctx.strokeStyle = bloomAlpha(palette.muted, 0.58);
-  ctx.lineWidth = 2.1;
-  ctx.stroke();
-
-  for (const progress of [0.58, 0.4]) {
-    const point = bloomStemPoint(cx, cy, bottom, progress);
-    const side = progress > 0.5 ? -1 : 1;
-    ctx.beginPath();
-    ctx.moveTo(point.x, point.y);
-    ctx.quadraticCurveTo(
-      point.x + side * radius * 0.16,
-      point.y - radius * 0.08,
-      point.x + side * radius * 0.22,
-      point.y - radius * 0.02,
-    );
-    ctx.quadraticCurveTo(
-      point.x + side * radius * 0.12,
-      point.y + radius * 0.025,
-      point.x,
-      point.y,
-    );
-    ctx.fillStyle = bloomAlpha(palette.teal, 0.12);
-    ctx.fill();
-    ctx.strokeStyle = bloomAlpha(palette.teal, 0.3);
-    ctx.lineWidth = 0.7;
-    ctx.stroke();
-  }
-
-  ctx.beginPath();
-  ctx.arc(cx, bottom, 4, 0, Math.PI * 2);
-  ctx.fillStyle = bloomAlpha(palette.teal, 0.8);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(cx, bottom, 8, 0, Math.PI * 2);
-  ctx.strokeStyle = bloomAlpha(palette.teal, 0.22);
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  const admin = scene ? scene.admin : [];
-  admin.forEach((entry, index) => {
-    const progress = (index + 1) / (admin.length + 1);
-    const point = bloomStemPoint(cx, cy, bottom, progress);
-    const newest = index === admin.length - 1;
-    ctx.beginPath();
-    ctx.arc(point.x, point.y, newest ? 3.2 : 2, 0, Math.PI * 2);
-    ctx.fillStyle = bloomAlpha(palette.gold, newest ? 0.95 : 0.55);
-    if (newest && !BLOOM.reduced) {
-      ctx.shadowColor = bloomAlpha(palette.gold, 0.8);
-      ctx.shadowBlur = 10;
-    }
-    ctx.fill();
-    ctx.shadowBlur = 0;
-  });
-
-  ctx.textAlign = "center";
-  ctx.font = `9px ${palette.mono}`;
-  ctx.fillStyle = bloomAlpha(palette.muted, 0.8);
-  ctx.fillText("localhost · admin", cx, bottom + 17);
-  ctx.restore();
-}
-
-function bloomDrawCenter(ctx, cx, cy, radius, now) {
-  const palette = bloomPalette();
-  const pulse = BLOOM.reduced ? 1 : 1 + Math.sin(now / 520) * 0.035;
-  const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 0.32);
-  glow.addColorStop(0, bloomAlpha(palette.teal, 0.18));
-  glow.addColorStop(0.55, bloomAlpha(palette.teal, 0.06));
-  glow.addColorStop(1, bloomAlpha(palette.teal, 0));
+  const paint = palette[bloom.color] || palette.teal;
+  const pulse = BLOOM.reduced ? 1 : 1 + Math.sin(now / 520 + cx * 0.01) * 0.035;
+  const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 0.38);
+  glow.addColorStop(0, bloomAlpha(paint, 0.2));
+  glow.addColorStop(0.55, bloomAlpha(paint, 0.06));
+  glow.addColorStop(1, bloomAlpha(paint, 0));
   ctx.fillStyle = glow;
   ctx.beginPath();
-  ctx.arc(cx, cy, radius * 0.32, 0, Math.PI * 2);
+  ctx.arc(cx, cy, radius * 0.38, 0, Math.PI * 2);
   ctx.fill();
 
   for (let index = 0; index < 8; index += 1) {
@@ -3637,9 +4004,9 @@ function bloomDrawCenter(ctx, cx, cy, radius, now) {
     ctx.save();
     ctx.translate(cx, cy);
     bloomPath(ctx, angle, radius * 0.17 * pulse, 0.25);
-    ctx.fillStyle = bloomAlpha(index % 2 === 0 ? palette.teal : palette.gold, 0.14);
+    ctx.fillStyle = bloomAlpha(index % 2 === 0 ? paint : palette.gold, 0.14);
     ctx.fill();
-    ctx.strokeStyle = bloomAlpha(index % 2 === 0 ? palette.teal : palette.gold, 0.32);
+    ctx.strokeStyle = bloomAlpha(index % 2 === 0 ? paint : palette.gold, 0.32);
     ctx.lineWidth = 0.7;
     ctx.stroke();
     ctx.restore();
@@ -3649,7 +4016,7 @@ function bloomDrawCenter(ctx, cx, cy, radius, now) {
   ctx.arc(cx, cy, radius * 0.105 * pulse, 0, Math.PI * 2);
   ctx.fillStyle = "#0a141c";
   ctx.fill();
-  ctx.strokeStyle = bloomAlpha(palette.teal, 0.8);
+  ctx.strokeStyle = bloomAlpha(paint, 0.82);
   ctx.lineWidth = 1.4;
   ctx.stroke();
   ctx.beginPath();
@@ -3658,11 +4025,15 @@ function bloomDrawCenter(ctx, cx, cy, radius, now) {
   ctx.lineWidth = 0.8;
   ctx.stroke();
 
+  const label = bloom.label.length > 15 ? `${bloom.label.slice(0, 13)}…` : bloom.label;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.font = `600 ${Math.max(8, Math.round(radius * 0.042))}px ${palette.mono}`;
-  ctx.fillStyle = bloomAlpha(palette.text, 0.9);
-  ctx.fillText("LOTUS", cx, cy + 0.5);
+  ctx.font = `600 ${Math.max(8, Math.min(11, Math.round(radius * 0.085)))}px ${palette.mono}`;
+  ctx.fillStyle = bloomAlpha(palette.text, 0.92);
+  ctx.fillText(label, cx, cy + radius * 0.6);
+  ctx.font = `${Math.max(7, Math.round(radius * 0.065))}px ${palette.mono}`;
+  ctx.fillStyle = bloomAlpha(palette.muted, 0.8);
+  ctx.fillText(`${bloom.petals.length} events`, cx, cy + radius * 0.73);
   ctx.textBaseline = "alphabetic";
 }
 
@@ -3672,47 +4043,46 @@ function bloomDraw(now) {
   const width = BLOOM.width;
   const height = BLOOM.height;
   if (!width || !height) return;
-  const cx = width / 2;
-  const cy = height * 0.46;
-  const radius = Math.min(width * 0.46, height * 0.4);
   ctx.clearRect(0, 0, width, height);
-  bloomDrawField(ctx, cx, cy, radius);
-  bloomDrawStem(ctx, cx, cy, radius, BLOOM.scene);
-  for (const petal of BLOOM.scene.petals) {
-    bloomDrawPetal(ctx, petal, cx, cy, radius, now);
-  }
-  bloomDrawCenter(ctx, cx, cy, radius, now);
+  bloomDrawPond(ctx, width, height);
+  bloomLayout();
+  BLOOM.scene.blooms.forEach((bloom, index) => {
+    bloomDrawField(ctx, bloom.cx, bloom.cy, bloom.radius, index);
+    for (const petal of bloom.petals) {
+      bloomDrawPetal(ctx, petal, bloom.cx, bloom.cy, bloom.radius, now);
+    }
+    bloomDrawCenter(ctx, bloom.cx, bloom.cy, bloom.radius, bloom, now);
+  });
 }
 
 function bloomHitTest(x, y) {
   if (!BLOOM.scene) return null;
-  const width = BLOOM.width;
-  const height = BLOOM.height;
-  const cx = width / 2;
-  const cy = height * 0.46;
-  const radius = Math.min(width * 0.46, height * 0.4);
-  const dx = x - cx;
-  const dy = y - cy;
-  const distance = Math.hypot(dx, dy);
-  if (distance < radius * 0.12 || distance > radius * 1.02) return null;
-  const angle = Math.atan2(dy, dx);
-  let best = null;
-  let bestScore = Number.POSITIVE_INFINITY;
-  for (const petal of BLOOM.scene.petals) {
-    let difference = angle - petal.angle;
-    while (difference > Math.PI) difference -= Math.PI * 2;
-    while (difference < -Math.PI) difference += Math.PI * 2;
-    const angular = Math.abs(difference);
-    if (angular > petal.width * 1.5) continue;
-    const radial = distance / (radius * petal.length);
-    if (radial < 0.14 || radial > 1.05) continue;
-    const score = angular * 2 + Math.abs(radial - 0.62) * 0.4;
-    if (score < bestScore) {
-      bestScore = score;
-      best = petal;
+  bloomLayout();
+  for (const bloom of BLOOM.scene.blooms) {
+    const dx = x - bloom.cx;
+    const dy = y - bloom.cy;
+    const distance = Math.hypot(dx, dy);
+    if (distance < bloom.radius * 0.12 || distance > bloom.radius * 1.02) continue;
+    const angle = Math.atan2(dy, dx);
+    let best = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const petal of bloom.petals) {
+      let difference = angle - petal.angle;
+      while (difference > Math.PI) difference -= Math.PI * 2;
+      while (difference < -Math.PI) difference += Math.PI * 2;
+      const angular = Math.abs(difference);
+      if (angular > petal.width * 1.5) continue;
+      const radial = distance / (bloom.radius * petal.length);
+      if (radial < 0.14 || radial > 1.05) continue;
+      const score = angular * 2 + Math.abs(radial - 0.62) * 0.4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = petal;
+      }
     }
+    if (best) return best;
   }
-  return best;
+  return null;
 }
 
 function bloomShowTooltip(petal, x, y) {
@@ -3720,7 +4090,7 @@ function bloomShowTooltip(petal, x, y) {
   if (!tooltip) return;
   const event = petal.event;
   const title = document.createElement("strong");
-  title.textContent = `#${event.seq} · ${ACTION_LABELS[event.action] || event.action}`;
+  title.textContent = `${petal.bloomLabel} · #${event.seq} · ${ACTION_LABELS[event.action] || event.action}`;
   const meta = document.createElement("div");
   meta.className = "muted";
   meta.textContent = [
@@ -3771,20 +4141,21 @@ function bloomPointerLeave() {
 function renderBloom() {
   const scene = buildBloomScene(state.events);
   BLOOM.scene = scene;
+  BLOOM.hover = null;
   const empty = el("bloom-empty");
   if (empty) empty.hidden = state.events.length !== 0;
   const status = el("bloom-status");
   if (status) {
     const denied = state.events.filter((event) => event.decision === "deny" || event.decision === "error").length;
     status.textContent = state.events.length
-      ? `${state.events.length} events · ${scene.petals.length} petals${denied ? ` · ${denied} denied` : ""}`
+      ? `${state.events.length} events · ${scene.blooms.length} blooms · ${scene.petals.length} petals${denied ? ` · ${denied} denied` : ""}`
       : "";
   }
   const canvas = el("event-bloom");
   if (canvas) {
     canvas.setAttribute(
       "aria-label",
-      `Audit activity bloom: ${state.events.length} events, ${scene.petals.length} agent and host paths.`,
+      `Audit pond: ${scene.blooms.length} blooms, ${state.events.length} events, ${scene.petals.length} petals.`,
     );
   }
   if (state.eventView === "bloom") {
@@ -4497,7 +4868,15 @@ el("backup-run").addEventListener("click", async () => {
 });
 
 el("asset-kind").addEventListener("change", syncAssetFields);
-el("asset-search").addEventListener("input", renderAssets);
+el("asset-search")?.addEventListener("input", renderAssets);
+el("asset-focus-new-group").addEventListener("click", () => {
+  resetAssetGroupForm();
+  el("asset-group-form").scrollIntoView({ behavior: "smooth", block: "center" });
+});
+el("asset-focus-new-asset").addEventListener("click", () => {
+  resetAssetForm();
+  el("asset-form").scrollIntoView({ behavior: "smooth", block: "center" });
+});
 el("alignment-item").addEventListener("change", loadAlignmentSelection);
 
 el("asset-form").addEventListener("submit", async (event) => {
@@ -4780,6 +5159,15 @@ el("event-limit").addEventListener("change", () => {
   loadEvents().catch((error) => message(error.message));
 });
 
+function togglePolicyAuth() {
+  const mode = el("policy-auth").value;
+  el("policy-header-row").hidden = mode !== "header";
+  el("policy-form-fields").hidden = mode !== "form";
+}
+
+el("policy-auth").addEventListener("change", togglePolicyAuth);
+togglePolicyAuth();
+
 el("policy-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
@@ -4799,6 +5187,11 @@ el("policy-form").addEventListener("submit", async (event) => {
         allowed_hosts: split(el("policy-hosts").value),
         allowed_paths: split(el("policy-paths").value),
         proxy_header: el("policy-header").value || null,
+        proxy_auth: el("policy-auth").value,
+        form_login_path: el("policy-login-path").value || null,
+        form_username_field: el("policy-username-field").value || null,
+        form_password_field: el("policy-password-field").value || null,
+        form_extra_fields: el("policy-form-extra").value || null,
       }),
     });
     await loadManagement();

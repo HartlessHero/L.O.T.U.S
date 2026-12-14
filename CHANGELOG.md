@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.17.0 — 2026-12-14
+
+Web authentication modes and the audit pond.
+
+- **HTTP Basic proxy authentication.** A proxy route can now use the
+  credential's username and secret to send `Authorization: Basic ...` instead
+  of a fixed header value.
+- **Form login proxy authentication.** A proxy route can fetch the login page,
+  submit the configured username/password fields (plus optional extra fields),
+  keep the returned cookies for that one request, and discard them afterwards.
+  The agent never receives the session or the password.
+- **Audit pond.** Activity now draws one stemless bloom per actor: agents,
+  the vault, and the admin GUI login each have their own bloom. Petals retain
+  the agent/host/denied semantics, and the stem is gone.
+- **Asset tree.** Assets now uses the same tree-and-inspector layout as Environment: asset groups hold assets, assets hold aligned credentials, with an Ungrouped branch and edit/delete actions.
+- 149 tests pass; formatting and clippy are clean.
+
 ## 0.16.0 — 2026-12-14
 
 Network GUI access and audit bloom.

@@ -5,7 +5,7 @@ mod gui_access;
 pub mod harden;
 mod tls;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use chrono::{DateTime, Datelike, Days, TimeZone, Utc};
 use chrono_tz::Tz;
 use getrandom::{SysRng, rand_core::UnwrapErr};
@@ -35,11 +38,11 @@ use tower::ServiceExt;
 
 use lotus_core::{
     ActorType, AgentAccessMode, AgentAuthProof, AgentKey, AgentStatus, AgentUnlockMode, AssetKind,
-    AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, Grant, GrantMode,
-    GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
-    ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
-    SignedRedeemRequest, Store, StoreError, Surface, UseMode, VaultKey, create_bundle,
-    verify_agent_signature,
+    AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, FormLogin, Grant,
+    GrantMode, GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
+    ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest,
+    SignedProxyRequest, SignedRedeemRequest, Store, StoreError, Surface, UseMode, VaultKey,
+    create_bundle, verify_agent_signature,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -2110,12 +2113,47 @@ struct PolicyRequest {
     allowed_methods: Vec<String>,
     #[serde(default)]
     proxy_header: Option<String>,
+    #[serde(default)]
+    proxy_auth: Option<String>,
+    #[serde(default)]
+    form_login_path: Option<String>,
+    #[serde(default)]
+    form_username_field: Option<String>,
+    #[serde(default)]
+    form_password_field: Option<String>,
+    #[serde(default)]
+    form_extra_fields: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct PolicyDeleteRequest {
     agent_id: String,
     item_id: String,
+}
+
+fn parse_form_extra_fields(raw: Option<&str>) -> Result<BTreeMap<String, String>, ApiError> {
+    let mut fields = BTreeMap::new();
+    let Some(raw) = raw else {
+        return Ok(fields);
+    };
+    for line in raw.split(['\n', '\r', ',']) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "form extra fields must be key=value pairs",
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() || key.len() > 128 {
+            return Err(api_error(StatusCode::BAD_REQUEST, "bad form field name"));
+        }
+        fields.insert(key.to_owned(), value.trim().to_owned());
+    }
+    Ok(fields)
 }
 
 async fn list_agents(
@@ -3431,11 +3469,16 @@ async fn set_policy(
     let mode = GrantMode::parse(&request.mode)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad policy mode"))?;
     let proxy = if mode == GrantMode::Proxy {
-        let header = request
-            .proxy_header
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "proxy header required"))?;
+        let auth = ProxyAuth::parse(request.proxy_auth.as_deref().unwrap_or("header"))
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad proxy auth mode"))?;
+        let header = match auth {
+            ProxyAuth::Header => request
+                .proxy_header
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "proxy header required"))?,
+            ProxyAuth::Basic | ProxyAuth::Form => "authorization".to_owned(),
+        };
         HeaderName::from_bytes(header.as_bytes())
             .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad proxy header"))?;
         let methods = if request.allowed_methods.is_empty() {
@@ -3456,11 +3499,49 @@ async fn set_policy(
                 "choose a URL asset or provide a host and path allowlist",
             ));
         }
+        if auth == ProxyAuth::Form && asset_id.is_none() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "form login requires a URL asset",
+            ));
+        }
+        let form = if auth == ProxyAuth::Form {
+            let login_path = request
+                .form_login_path
+                .clone()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "form login path required"))?;
+            if !login_path.starts_with('/') || login_path.contains("://") {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "form login path must be relative to the URL asset",
+                ));
+            }
+            Some(FormLogin {
+                login_path,
+                username_field: request
+                    .form_username_field
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "username".to_owned()),
+                password_field: request
+                    .form_password_field
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "password".to_owned()),
+                extra_fields: parse_form_extra_fields(request.form_extra_fields.as_deref())?,
+            })
+        } else {
+            None
+        };
         Some(ProxyPolicy {
             asset_id,
             allowed_hosts: request.allowed_hosts.clone(),
             allowed_paths: request.allowed_paths.clone(),
             allowed_methods: methods,
+            auth,
+            form,
             header,
         })
     } else {
@@ -5384,6 +5465,110 @@ async fn call_executor(
         .map_err(|_| api_error(StatusCode::GATEWAY_TIMEOUT, "executor timed out"))?
 }
 
+enum ProxyAuthPlan {
+    Header {
+        header_name: HeaderName,
+        value: String,
+    },
+    Basic {
+        username: String,
+        password: String,
+    },
+    Form {
+        form: FormLogin,
+        username: String,
+        password: String,
+    },
+}
+
+fn collect_cookies(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    let mut cookies = Vec::new();
+    for value in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        let Some(pair) = value.split(';').next() else {
+            continue;
+        };
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.is_empty() {
+            cookies.push((name.to_owned(), value.trim().to_owned()));
+        }
+    }
+    cookies
+}
+
+fn cookie_header(cookies: &[(String, String)]) -> Option<String> {
+    if cookies.is_empty() {
+        return None;
+    }
+    Some(
+        cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+async fn form_login(
+    client: &reqwest::Client,
+    target: &reqwest::Url,
+    form: &FormLogin,
+    username: &str,
+    password: &str,
+) -> Result<Vec<(String, String)>, ApiError> {
+    let login_url = target
+        .join(&form.login_path)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad login path"))?;
+    if login_url.scheme() != target.scheme()
+        || login_url.host_str() != target.host_str()
+        || login_url.port_or_known_default() != target.port_or_known_default()
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "login path must stay on the same origin",
+        ));
+    }
+
+    let page = client
+        .get(login_url.clone())
+        .send()
+        .await
+        .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "login page unavailable"))?;
+    let mut cookies = collect_cookies(page.headers());
+    if !page.status().is_success() && !page.status().is_redirection() {
+        return Err(api_error(StatusCode::BAD_GATEWAY, "login page failed"));
+    }
+
+    let mut fields = form.extra_fields.clone();
+    fields.insert(form.username_field.clone(), username.to_owned());
+    fields.insert(form.password_field.clone(), password.to_owned());
+    let fields: Vec<(String, String)> = fields.into_iter().collect();
+    let mut request = client.post(login_url).form(&fields);
+    if let Some(cookie) = cookie_header(&cookies) {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "login request failed"))?;
+    if !response.status().is_success() && !response.status().is_redirection() {
+        return Err(api_error(StatusCode::BAD_GATEWAY, "login failed"));
+    }
+    for (name, value) in collect_cookies(response.headers()) {
+        if let Some(existing) = cookies.iter_mut().find(|(key, _)| key == &name) {
+            existing.1 = value;
+        } else {
+            cookies.push((name, value));
+        }
+    }
+    Ok(cookies)
+}
+
 async fn agent_proxy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5391,7 +5576,7 @@ async fn agent_proxy(
 ) -> Result<Response, ApiError> {
     let signed: SignedProxyRequest = serde_json::from_value(value)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad request"))?;
-    let (agent_id, grant_id, authority, method, url, header_name, secret, body) = {
+    let (agent_id, grant_id, authority, method, url, auth_plan, body) = {
         let mut inner = state.lock_inner();
         maybe_autolock(&mut inner);
         if inner.vault.is_none() {
@@ -5673,8 +5858,48 @@ async fn agent_proxy(
             .map_err(|error| internal(&error))?;
         let secret = String::from_utf8(item.payload.secret)
             .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "secret is not text"))?;
-        let header_name = HeaderName::from_bytes(proxy.header.as_bytes())
-            .map_err(|_| internal(&"proxy header"))?;
+        let auth_plan = match proxy.auth {
+            ProxyAuth::Header => {
+                let header_name = HeaderName::from_bytes(proxy.header.as_bytes())
+                    .map_err(|_| internal(&"proxy header"))?;
+                ProxyAuthPlan::Header {
+                    header_name,
+                    value: secret,
+                }
+            }
+            ProxyAuth::Basic => {
+                let username = item
+                    .payload
+                    .username
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        api_error(StatusCode::FORBIDDEN, "basic auth requires a username")
+                    })?;
+                ProxyAuthPlan::Basic {
+                    username,
+                    password: secret,
+                }
+            }
+            ProxyAuth::Form => {
+                let username = item
+                    .payload
+                    .username
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        api_error(StatusCode::FORBIDDEN, "form login requires a username")
+                    })?;
+                let form = proxy.form.clone().ok_or_else(|| {
+                    internal(&"form login policy is missing its form configuration")
+                })?;
+                ProxyAuthPlan::Form {
+                    form,
+                    username,
+                    password: secret,
+                }
+            }
+        };
 
         audit_agent(
             &mut inner,
@@ -5692,8 +5917,7 @@ async fn agent_proxy(
             authority,
             method,
             url,
-            header_name,
-            secret,
+            auth_plan,
             signed.request.body,
         )
     };
@@ -5704,7 +5928,30 @@ async fn agent_proxy(
         .map_err(|_| internal(&"proxy client"))?;
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad method"))?;
-    let mut request_builder = client.request(method, url).header(header_name, secret);
+    let mut request_builder = client.request(method, url.clone());
+    match auth_plan {
+        ProxyAuthPlan::Header { header_name, value } => {
+            request_builder = request_builder.header(header_name, value);
+        }
+        ProxyAuthPlan::Basic { username, password } => {
+            let encoded = STANDARD.encode(format!("{username}:{password}"));
+            request_builder = request_builder.header(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Basic {encoded}"))
+                    .map_err(|_| internal(&"basic auth header"))?,
+            );
+        }
+        ProxyAuthPlan::Form {
+            form,
+            username,
+            password,
+        } => {
+            let cookies = form_login(&client, &url, &form, &username, &password).await?;
+            if let Some(cookie) = cookie_header(&cookies) {
+                request_builder = request_builder.header(header::COOKIE, cookie);
+            }
+        }
+    }
     if let Some(body) = body {
         request_builder = request_builder.body(body);
     }
@@ -9326,6 +9573,100 @@ mod tests {
         assert!(private_key.ends_with("-----END OPENSSH PRIVATE KEY-----\n"));
         assert!(public_key.starts_with("ssh-ed25519 "));
         assert!(public_key.ends_with(" lotus-bearer"));
+    }
+}
+
+#[cfg(test)]
+mod proxy_cookie_tests {
+    use super::*;
+
+    #[test]
+    fn cookie_header_joins_names_and_values() {
+        let cookies = vec![
+            ("session".to_owned(), "abc".to_owned()),
+            ("theme".to_owned(), "dark".to_owned()),
+        ];
+        assert_eq!(
+            cookie_header(&cookies).as_deref(),
+            Some("session=abc; theme=dark")
+        );
+        assert!(cookie_header(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn form_login_submits_fields_and_keeps_the_session_cookie() {
+        use axum::routing::get;
+        use std::sync::Arc;
+
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_by_post = seen.clone();
+        let app = Router::new().route(
+            "/login",
+            get(|| async {
+                (
+                    [(header::SET_COOKIE, "pre=1; Path=/; HttpOnly")],
+                    "<form method=\"post\"></form>",
+                )
+            })
+            .post(move |body: String| {
+                let seen = seen_by_post.clone();
+                async move {
+                    *seen.lock().expect("seen") = body;
+                    (
+                        [(header::SET_COOKIE, "session=ok; Path=/; HttpOnly")],
+                        StatusCode::FOUND,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let target = reqwest::Url::parse(&format!("http://{address}/data")).expect("target");
+        let form = FormLogin {
+            login_path: "/login".to_owned(),
+            username_field: "username".to_owned(),
+            password_field: "password".to_owned(),
+            extra_fields: [("rememberMe".to_owned(), "true".to_owned())]
+                .into_iter()
+                .collect(),
+        };
+        let cookies = form_login(&client, &target, &form, "alice", "correct horse")
+            .await
+            .expect("login");
+        assert_eq!(
+            cookie_header(&cookies).as_deref(),
+            Some("pre=1; session=ok")
+        );
+        let body = seen.lock().expect("seen").clone();
+        assert!(body.contains("username=alice"), "{body}");
+        assert!(body.contains("password=correct+horse"), "{body}");
+        assert!(body.contains("rememberMe=true"), "{body}");
+    }
+
+    #[test]
+    fn set_cookie_headers_are_collected_without_attributes() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("session=abc; Path=/; HttpOnly"),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("theme=dark; SameSite=Strict"),
+        );
+        let cookies = collect_cookies(&headers);
+        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies[0], ("session".to_owned(), "abc".to_owned()));
+        assert_eq!(cookies[1], ("theme".to_owned(), "dark".to_owned()));
     }
 }
 

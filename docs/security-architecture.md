@@ -337,8 +337,8 @@ creation rejects a type that cannot be proxied.
   `cargo-audit` run in CI and fail the build.
 - `unsafe` forbidden except in one audited FFI module; `#![forbid(unsafe_code)]` elsewhere.
 - SBOM generated (`cargo-cyclonedx`) and published with each release.
-- Reproducible builds are not yet implemented in CI; the current source build is not a signed
-  release. The last signed release was 0.10.7; a release-signing decision remains open.
+- Reproducible builds are not yet implemented in CI. Signed releases are intentionally deferred
+  until the operator says otherwise; the current source build is not a signed release.
 - No network access from the daemon except the proxy's allowlisted destinations. DNS for the
   proxy resolves through the LAN resolver; egress is denied by default.
 

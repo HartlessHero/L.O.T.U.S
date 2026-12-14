@@ -365,20 +365,66 @@
         </section>
 
         <section id="tab-assets" class="tab-panel" role="tabpanel" aria-label="Assets" hidden>
-          <div class="split">
-            <section class="card">
-              <div class="section-head">
+          <div class="env-focus">
+            <section class="card env-focus-canvas">
+              <div class="env-focus-head">
                 <div>
-                  <h3>Targets</h3>
-                  <p class="muted">Hosts, networks and URLs that credentials can open.</p>
+                  <h3>Asset tree</h3>
+                  <p class="muted">Groups hold assets; assets hold the credentials aligned to them. Select a branch to inspect or edit it.</p>
                 </div>
-                <span id="asset-count" class="count"></span>
+                <div class="env-focus-head-actions">
+                  <div class="env-focus-stats" aria-label="Asset totals">
+                    <span><b id="asset-focus-asset-count">0</b> <span id="asset-focus-asset-label">assets</span></span>
+                    <span><b id="asset-focus-group-count">0</b> <span id="asset-focus-group-label">groups</span></span>
+                    <span><b id="asset-focus-ungrouped-count">0</b> ungrouped</span>
+                  </div>
+                  <div class="button-row">
+                    <button id="asset-focus-new-group" type="button">+ Asset group</button>
+                    <button id="asset-focus-new-asset" type="button" class="quiet">+ Asset</button>
+                  </div>
+                </div>
               </div>
-              <input id="asset-search" class="filter" type="search" placeholder="Filter assets" aria-label="Filter assets">
-              <ul id="asset-list" class="item-list"></ul>
-              <p id="asset-empty" class="empty-state" hidden>No assets yet. Add a host, network or URL.</p>
+              <div id="asset-focus-tree" class="env-focus-tree"></div>
+              <p id="asset-focus-empty" class="empty-state" hidden>No assets or asset groups yet. Add a host, network, URL, or group to begin.</p>
+              <div class="env-focus-foot">
+                <span class="env-focus-legend host"><i></i>Asset group</span>
+                <span class="env-focus-legend asset"><i></i>Asset</span>
+                <span class="env-focus-legend credential"><i></i>Credential</span>
+                <span class="env-focus-hint">The tree is a view over the same asset records; it is not a copy.</span>
+              </div>
             </section>
 
+            <aside class="card env-focus-inspector" id="asset-focus-inspector" aria-live="polite">
+              <div class="env-focus-inspector-head">
+                <p class="eyebrow">Selected</p>
+                <div class="env-focus-inspector-title">
+                  <h2 id="asset-focus-title">Assets</h2>
+                  <span id="asset-focus-kind" class="env-focus-kind">Root</span>
+                </div>
+                <p id="asset-focus-meta" class="muted">Select a branch in the tree.</p>
+              </div>
+              <div class="env-focus-inspector-body">
+                <section class="env-focus-section">
+                  <h3>What this is</h3>
+                  <p id="asset-focus-note" class="muted"></p>
+                </section>
+                <section class="env-focus-section">
+                  <h3>Path</h3>
+                  <div id="asset-focus-path" class="env-focus-path"></div>
+                </section>
+                <section class="env-focus-section" id="asset-focus-related-section" hidden>
+                  <h3>Related</h3>
+                  <div id="asset-focus-related" class="env-focus-related"></div>
+                </section>
+                <section class="env-focus-section">
+                  <h3>Actions</h3>
+                  <div id="asset-focus-actions" class="env-focus-actions"></div>
+                </section>
+              </div>
+            </aside>
+          </div>
+
+          <div class="split">
             <section class="card form-card">
               <div class="section-head">
                 <h3 id="asset-form-title">Add asset</h3>
@@ -415,20 +461,6 @@
                   <button id="asset-delete" type="button" class="danger" hidden>Delete asset</button>
                 </div>
               </form>
-            </section>
-          </div>
-
-          <div class="split">
-            <section class="card">
-              <div class="section-head">
-                <div>
-                  <h3>Asset groups</h3>
-                  <p class="muted">Reusable bundles of targets.</p>
-                </div>
-                <span id="asset-group-count" class="count"></span>
-              </div>
-              <ul id="asset-group-list" class="item-list"></ul>
-              <p id="asset-group-empty" class="empty-state" hidden>No asset groups yet.</p>
             </section>
 
             <section class="card form-card">
@@ -642,6 +674,15 @@
                   <select id="policy-item" required></select>
                 </div>
                 <div class="span-2">
+                  <label for="policy-auth">Authentication</label>
+                  <select id="policy-auth">
+                    <option value="header">Custom header value</option>
+                    <option value="basic">HTTP Basic (username + password)</option>
+                    <option value="form">Form login (username + password)</option>
+                  </select>
+                  <p class="field-hint">Basic and form login use the credential's username and secret. Form login submits the login form once per request and keeps the session cookie only for that request.</p>
+                </div>
+                <div class="span-2">
                   <label for="policy-asset">URL asset <span class="optional">preferred</span></label>
                   <select id="policy-asset"></select>
                   <p class="field-hint">Choose a URL asset from Assets. The asset's origin and path prefix are the target boundary.</p>
@@ -654,9 +695,31 @@
                   <label for="policy-paths">Legacy path allowlist <span class="optional">comma separated</span></label>
                   <input id="policy-paths" type="text" placeholder="/v1/">
                 </div>
-                <div class="span-2">
-                  <label for="policy-header">Injected header <span class="optional">optional</span></label>
-                  <input id="policy-header" type="text" placeholder="Authorization">
+                <div class="span-2" id="policy-header-row">
+                  <label for="policy-header">Injected header <span class="optional">custom header mode</span></label>
+                  <input id="policy-header" type="text" placeholder="X-Api-Key">
+                </div>
+                <div class="span-2" id="policy-form-fields" hidden>
+                  <div class="form-grid">
+                    <div>
+                      <label for="policy-login-path">Login path</label>
+                      <input id="policy-login-path" type="text" placeholder="/login">
+                      <p class="field-hint">Relative to the URL asset origin.</p>
+                    </div>
+                    <div>
+                      <label for="policy-form-extra">Extra form fields</label>
+                      <input id="policy-form-extra" type="text" placeholder="rememberMe=true">
+                      <p class="field-hint">Optional key=value pairs, comma separated.</p>
+                    </div>
+                    <div>
+                      <label for="policy-username-field">Username field</label>
+                      <input id="policy-username-field" type="text" value="username">
+                    </div>
+                    <div>
+                      <label for="policy-password-field">Password field</label>
+                      <input id="policy-password-field" type="text" value="password">
+                    </div>
+                  </div>
                 </div>
                 <p class="field-hint span-2">Proxy routes define a route only. Access is granted by group membership.</p>
                 <div class="span-2 form-actions"><button type="submit">Save proxy route</button></div>
@@ -672,10 +735,11 @@
           </div>
         </section>
 
-        <section id="tab-activity" class="tab-panel" role="tabpanel" aria-label="Activity" hidden>
+        <section id="tab-activity" class="tab-panel" role="tabpanel" aria-label="Audit pond" hidden>
           <div class="section-head">
             <div class="event-heading">
-              <h3>Activity</h3>
+              <h3>Audit pond</h3>
+              <p class="muted">One bloom per actor: each agent, the vault, and the admin GUI.</p>
               <div class="event-view-toggle" role="group" aria-label="Activity view">
                 <button id="events-view-bloom" type="button" class="quiet" aria-pressed="true">Bloom</button>
                 <button id="events-view-list" type="button" class="quiet" aria-pressed="false">List</button>
@@ -694,16 +758,16 @@
           </div>
           <div id="event-bloom-view" class="bloom-view">
             <div class="bloom-stage">
-              <canvas id="event-bloom" role="img" aria-label="Audit activity bloom"></canvas>
+              <canvas id="event-bloom" role="img" aria-label="Audit pond"></canvas>
               <p id="bloom-empty" class="bloom-empty" hidden>No activity yet.</p>
               <div id="bloom-tooltip" class="bloom-tooltip" hidden></div>
             </div>
             <div class="bloom-footer">
               <span id="bloom-status" class="muted"></span>
               <div class="bloom-legend" aria-hidden="true">
-                <span class="bloom-key"><i class="agent"></i>Agent to Lotus</span>
-                <span class="bloom-key"><i class="host"></i>Lotus to host</span>
-                <span class="bloom-key"><i class="admin"></i>Admin stem</span>
+                <span class="bloom-key"><i class="agent"></i>Agent petal</span>
+                <span class="bloom-key"><i class="host"></i>Host petal</span>
+                <span class="bloom-key"><i class="admin"></i>Admin GUI bloom</span>
                 <span class="bloom-key"><i class="denied"></i>Denied</span>
               </div>
             </div>

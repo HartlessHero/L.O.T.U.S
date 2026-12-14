@@ -1,6 +1,6 @@
 # Lotus Bearer build plan
 
-Status: plan, 2026-12-14. M0–M10 are implemented. The contract is
+Status: plan, 2026-12-14. M0–M11 are implemented. The contract is
 [`security-architecture.md`](security-architecture.md). Code that cannot satisfy an invariant
 there does not ship. This document is the order of work, the crate boundaries, the schema, and
 the gates that prove each step.
@@ -25,6 +25,7 @@ scoped, time-bound grants that are written to a tamper-evident audit log before 
 | M8 | Hardening and signed release | Sandbox, mlock, static binary, reproducible build, SBOM |
 | M9 | Assets and target-based authorization | Host, network and URL assets; many-to-many alignment; environment asset intersection; Brokered SSH and HTTP by `asset_id` |
 | M10 | TLS network GUI and audit bloom | Optional non-loopback GUI listener with source-IP allowlist, runtime start/stop, Activity bloom |
+| M11 | Proxy web auth and audit pond | Basic and form-login proxy authentication; one stemless bloom per actor |
 
 Each step lands on `main` with its tests and a CHANGELOG entry. No step starts before the
 previous gate is green.
@@ -522,8 +523,9 @@ limit and swap before a deployment is declared ready.
 
 Every v1 invariant has a passing test in CI. INV-10 is the exception and is not claimed: no
 stateful signer ships in v1, only the `Signer` trait. The restore drill refuses rollback. The
-release is reproducible and signed, with an SBOM. Those release properties are not yet
-implemented; this section describes the intended v1 bar, not the current 0.12.0 build. `lotus-verify` validates an exported bundle
+release is reproducible and signed, with an SBOM. Signed releases are intentionally deferred
+until the operator says otherwise; this section describes the intended v1 bar, not the current
+0.17.0 build. `lotus-verify` validates an exported bundle
 without the daemon. The threat model has had an external review, and the GUI and agent API have
 had a penetration test. The user guide, agent integration guide and audit verification guide are
 written.
