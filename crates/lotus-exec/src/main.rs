@@ -496,6 +496,7 @@ fn lookup_uid(name: &str) -> Option<u32> {
     for line in text.lines() {
         let mut fields = line.split(':');
         if fields.next() == Some(name) {
+            let _password = fields.next()?;
             return fields.next()?.parse().ok();
         }
     }
@@ -537,6 +538,11 @@ mod tests {
         let mut bad = base_request();
         bad.timeout_s = 301;
         assert!(valid_request(&bad).is_err());
+    }
+
+    #[test]
+    fn lookup_uid_reads_the_uid_field() {
+        assert_eq!(lookup_uid("root"), Some(0));
     }
 
     fn fake_ssh_config(script_body: &str) -> (Config, PathBuf) {

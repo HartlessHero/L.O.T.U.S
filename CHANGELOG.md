@@ -22,6 +22,9 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   rejects unsupported item types.
 - The MCP broker exposes `proxy_request` and returns each credential's
   `use_modes` in `list_credentials`.
+- `lotus-exec` now parses the UID field from `/etc/passwd` correctly; the
+  previous lookup compared the password placeholder, so the executor refused to
+  start with `allowed user lotus does not exist`.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.
