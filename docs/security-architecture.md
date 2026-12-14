@@ -268,6 +268,18 @@ Supporting controls:
 - Rate limits per agent and per item; repeated denials raise an alert.
 - Canary items: fake credentials that no legitimate workflow needs. Any read is an incident.
 
+### Use-only SSH
+
+An `ssh` or `password` item may carry an `ssh_policy`. While that policy is present, the agent
+cannot redeem the credential; it must call `ssh_exec` with a host, user and command. The daemon
+checks the signed `ExecRequest`, including its `issued_at` and nonce, before spending a one-use
+grant, and matches the host, user and **exact argv** against the policy. An allow entry for
+`cat /var/log/app` does not permit `cat /var/log/app /etc/shadow`. The daemon passes the item's
+explicit authentication kind (`ssh_key` or `password`) to `lotus-exec`; the executor does not sniff
+the secret for a PEM header. `lotus-exec` runs the command with pinned `known_hosts`, no local
+shell, a capped output and a timeout that kills the local process group. A timed-out remote
+command may continue on the target; the executor cannot reliably terminate it.
+
 ## 9. Memory and process hygiene
 
 - `mlockall(MCL_CURRENT | MCL_FUTURE)` at startup; refuse to start if it fails.

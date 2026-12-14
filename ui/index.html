@@ -363,8 +363,9 @@
                 <input id="item-ssh-hosts" type="text" maxlength="1024" placeholder="service.example, github.com">
                 <label for="item-ssh-users">Allowed users <span class="optional">comma separated</span></label>
                 <input id="item-ssh-users" type="text" maxlength="1024" placeholder="admin, git">
-                <label for="item-ssh-commands">Allowed commands <span class="optional">one per line</span></label>
+                <label for="item-ssh-commands">Allowed commands <span class="optional">one per line, exact arguments</span></label>
                 <textarea id="item-ssh-commands" rows="3" maxlength="4096" placeholder="systemctl status radarr"></textarea>
+                <p class="field-hint">Each line must match the full command exactly. An entry for <code>cat /var/log/app</code> does not allow extra arguments.</p>
               </div>
               <div class="span-2 form-actions">
                 <button id="credential-submit" type="submit">Add credential</button>

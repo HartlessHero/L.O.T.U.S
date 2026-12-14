@@ -82,12 +82,14 @@ impl SshPolicy {
         if !self.allowed_users.iter().any(|allowed| allowed == user) {
             return false;
         }
-        let command = argv.join(" ");
+        let command = argv;
         self.allowed_commands.iter().any(|allowed| {
-            command == *allowed
-                || command
-                    .strip_prefix(allowed)
-                    .is_some_and(|rest| rest.starts_with(' '))
+            let allowed: Vec<&str> = allowed.split_whitespace().collect();
+            allowed.len() == command.len()
+                && allowed
+                    .iter()
+                    .zip(command.iter())
+                    .all(|(left, right)| *left == right)
         })
     }
 }
@@ -256,7 +258,8 @@ mod tests {
             "admin",
             &["systemctl".into(), "status".into(), "radarr".into()]
         ));
-        assert!(policy.allows(
+        assert!(policy.allows("service.example", "admin", &["git-upload-pack".into()]));
+        assert!(!policy.allows(
             "service.example",
             "admin",
             &["git-upload-pack".into(), "hodlhart/lotusbearer.git".into()]
@@ -265,6 +268,27 @@ mod tests {
         assert!(!policy.allows("service.example", "root", &["id".into()]));
         assert!(!policy.allows("service.example", "admin", &["rm".into(), "-rf".into()]));
         assert!(!policy.allows("service.example", "admin", &["id;whoami".into()]));
+    }
+
+    #[test]
+    fn ssh_policy_does_not_allow_command_prefixes_to_grow_arguments() {
+        let policy = SshPolicy {
+            allowed_hosts: vec!["service.example".into()],
+            allowed_users: vec!["admin".into()],
+            allowed_commands: vec!["cat /var/log/app".into()],
+        }
+        .normalized()
+        .expect("policy");
+        assert!(policy.allows(
+            "service.example",
+            "admin",
+            &["cat".into(), "/var/log/app".into()]
+        ));
+        assert!(!policy.allows(
+            "service.example",
+            "admin",
+            &["cat".into(), "/var/log/app".into(), "/etc/shadow".into()]
+        ));
     }
 
     #[test]

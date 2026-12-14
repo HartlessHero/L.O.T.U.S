@@ -181,6 +181,7 @@ pub struct ExecRequest {
     pub user: String,
     pub command: Vec<String>,
     pub nonce: String,
+    pub issued_at: i64,
     #[serde(default = "default_exec_timeout")]
     pub timeout_s: u64,
 }

@@ -13,6 +13,10 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   accepts `--passphrase-file` to decrypt encrypted audit bundles. Verification
   without the key refuses encrypted bundles instead of treating missing plaintext
   as valid.
+- Use-only SSH now matches commands by exact argv, passes an explicit key/password
+  authentication kind to `lotus-exec`, rejects replayed or stale exec requests,
+  and has executor tests for argument validation, authentication selection,
+  output caps and timeout cleanup.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.

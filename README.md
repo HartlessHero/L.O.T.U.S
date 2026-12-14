@@ -28,7 +28,7 @@ It is built for the case where one person runs several agents and needs to give
 them access to real systems without putting passwords in prompts, environment
 files, or an agent framework's memory.
 
-**Status: v0.12.0.** The suite contains 119 tests; formatting and clippy are
+**Status: v0.12.0.** The suite contains 126 tests; formatting and clippy are
 clean. The daemon is a source build; the last
 signed release was 0.10.7. This code has not had an external security audit, and
 the off-host audit anchor is still an open design decision.
@@ -49,6 +49,10 @@ the off-host audit anchor is still an open design decision.
 - **One-use grants.** An authorized agent asks for a credential, receives a
   short-lived grant, redeems it once, and gets only that secret. The model never
   sees the vault key.
+- **Use-only SSH.** An SSH or password credential can carry a policy that
+  confines agents to exact hosts, users and argument lists. The agent receives
+  only command output; `lotus-exec` holds the key or password and enforces the
+  policy. It is opt-in per credential and requires the separate executor service.
 - **Agent-owned identity.** ML-DSA-65 signs requests. ML-KEM-768 wraps the
   unlock key for agents in an **unlock group**, so an agent can wake the vault
   without ever receiving the passphrase.
@@ -151,7 +155,7 @@ mcp_servers:
     connect_timeout: 20
 ```
 
-The broker exposes seven tools:
+The broker exposes eight tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -162,6 +166,7 @@ The broker exposes seven tools:
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
 | `request_credential` | Ask for a one-use grant for an item |
 | `redeem_credential` | Redeem the grant and return the secret once |
+| `ssh_exec` | Use an SSH item without receiving its key or password; exact host, user and argv policy |
 
 Enrollment is GUI-approved. The agent prints a six-digit code; the Bearer
 compares it in **Agents → Pending agents**, approves the request, and adds the
@@ -179,6 +184,9 @@ enrollment and unlock flow.
 - The GUI is loopback-only. Remote agents use the TLS listener with a
   server-authenticated certificate; the listener exposes no admin routes.
 - Grants are one-use, TTL-bounded, rate-limited, and signed by the daemon.
+- Use-only SSH items refuse redemption and require an exact host, user and argv
+  policy. Command arguments are validated, `known_hosts` is pinned, and the
+  executor never reads the vault.
 - A disabled or revoked agent is refused by every agent route. Removing an
   agent from a group prevents future unlocks, but does not retroactively revoke
   an already-issued grant.

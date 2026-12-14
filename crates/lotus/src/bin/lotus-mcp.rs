@@ -351,6 +351,10 @@ impl Broker {
             user: user.to_owned(),
             command,
             nonce: hex::encode(nonce),
+            issued_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "clock".to_owned())?
+                .as_secs() as i64,
             timeout_s,
         };
         let signature = self

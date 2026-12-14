@@ -9,17 +9,27 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::{Signal, killpg};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthKind {
+    SshKey,
+    Password,
+}
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -27,6 +37,7 @@ struct Request {
     user: String,
     command: Vec<String>,
     secret: String,
+    auth: AuthKind,
     #[serde(default = "default_timeout")]
     timeout_s: u64,
 }
@@ -192,6 +203,7 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
             &request.user,
             &request.command,
             &secret,
+            request.auth,
             request.timeout_s,
         )
     };
@@ -251,6 +263,7 @@ fn valid_request(request: &Request) -> Result<(), String> {
     for arg in &request.command {
         if arg.is_empty()
             || arg.len() > 1024
+            || arg.starts_with('-')
             || !arg.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric()
                     || matches!(
@@ -274,6 +287,7 @@ fn exec_ssh(
     user: &str,
     command: &[String],
     secret: &str,
+    auth: AuthKind,
     timeout_s: u64,
 ) -> Response {
     if !config.ssh.is_file() {
@@ -286,7 +300,7 @@ fn exec_ssh(
     let key_path = config.data_dir.join(format!("key-{tag}"));
     let password_path = config.data_dir.join(format!("password-{tag}"));
     let askpass_path = config.data_dir.join(format!("askpass-{tag}.sh"));
-    let is_key = secret.contains("-----BEGIN OPENSSH PRIVATE KEY-----");
+    let is_key = auth == AuthKind::SshKey;
 
     let cleanup = || {
         let _ = fs::remove_file(&key_path);
@@ -296,6 +310,7 @@ fn exec_ssh(
 
     let mut command_builder = Command::new(&config.ssh);
     command_builder
+        .process_group(0)
         .arg("-F")
         .arg("/dev/null")
         .arg("-o")
@@ -391,6 +406,10 @@ fn exec_ssh(
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() >= deadline => {
                 timed_out = true;
+                // Kill the whole local process group. Killing only ssh can
+                // leave its remote-command children holding the pipes open,
+                // which makes a one-second timeout take as long as the child.
+                let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -481,4 +500,149 @@ fn lookup_uid(name: &str) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn base_request() -> Request {
+        Request {
+            host: "service.example".into(),
+            user: "admin".into(),
+            command: vec!["id".into()],
+            secret: "secret".into(),
+            auth: AuthKind::Password,
+            timeout_s: 30,
+        }
+    }
+
+    #[test]
+    fn request_validation_rejects_shell_and_flag_injection() {
+        assert!(valid_request(&base_request()).is_ok());
+
+        let mut bad = base_request();
+        bad.host = "-oProxyCommand=evil".into();
+        assert!(valid_request(&bad).is_err());
+
+        let mut bad = base_request();
+        bad.command = vec!["id;whoami".into()];
+        assert!(valid_request(&bad).is_err());
+
+        let mut bad = base_request();
+        bad.command = vec!["-oProxyCommand=evil".into()];
+        assert!(valid_request(&bad).is_err());
+
+        let mut bad = base_request();
+        bad.timeout_s = 301;
+        assert!(valid_request(&bad).is_err());
+    }
+
+    fn fake_ssh_config(script_body: &str) -> (Config, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("lotus-exec-test-{}", random_tag().expect("tag")));
+        fs::create_dir_all(&dir).expect("test dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
+        let known_hosts = dir.join("known_hosts");
+        fs::write(&known_hosts, "").expect("known_hosts");
+        let ssh = dir.join("ssh-fake");
+        fs::write(&ssh, script_body).expect("script");
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("script mode");
+        (
+            Config {
+                socket: dir.join("exec.sock"),
+                known_hosts,
+                allowed_user: "nobody".into(),
+                data_dir: dir.join("data"),
+                ssh,
+            },
+            dir,
+        )
+    }
+
+    #[test]
+    fn explicit_auth_kind_selects_key_or_password_path() {
+        let args_file =
+            std::env::temp_dir().join(format!("lotus-exec-args-{}", random_tag().expect("tag")));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit 0\n",
+            args_file.display()
+        );
+        let (config, dir) = fake_ssh_config(&script);
+        fs::create_dir_all(&config.data_dir).expect("data dir");
+
+        let key_like_password = "-----BEGIN OPENSSH PRIVATE KEY-----\nnot-a-key";
+        let response = exec_ssh(
+            &config,
+            "service.example",
+            "admin",
+            &["id".into()],
+            key_like_password,
+            AuthKind::Password,
+            5,
+        );
+        assert_eq!(response.status, Some(0));
+        let args = fs::read_to_string(&args_file).expect("args");
+        assert!(args.contains("PreferredAuthentications=password,keyboard-interactive"));
+        assert!(!args.lines().any(|line| line == "-i"));
+
+        let response = exec_ssh(
+            &config,
+            "service.example",
+            "admin",
+            &["id".into()],
+            "not-a-pem-key",
+            AuthKind::SshKey,
+            5,
+        );
+        assert_eq!(response.status, Some(0));
+        let args = fs::read_to_string(&args_file).expect("args");
+        assert!(args.lines().any(|line| line == "-i"));
+        assert!(args.contains("IdentitiesOnly=yes"));
+        assert!(!args.contains("PreferredAuthentications=password"));
+
+        assert!(
+            fs::read_dir(&config.data_dir)
+                .expect("data dir")
+                .next()
+                .is_none(),
+            "temporary credential files were not removed"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_file(args_file);
+    }
+
+    #[test]
+    fn executor_caps_output() {
+        let input = vec![b'x'; MAX_OUTPUT + 1024];
+        assert_eq!(read_capped(input.as_slice()).len(), MAX_OUTPUT);
+    }
+
+    #[test]
+    fn executor_caps_a_timed_out_ssh_process() {
+        let script = "#!/bin/sh\nsleep 5\nexit 0\n";
+        let (config, dir) = fake_ssh_config(script);
+        fs::create_dir_all(&config.data_dir).expect("data dir");
+        let started = Instant::now();
+        let response = exec_ssh(
+            &config,
+            "service.example",
+            "admin",
+            &["id".into()],
+            "secret",
+            AuthKind::Password,
+            1,
+        );
+        assert!(
+            response
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out")
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let _ = fs::remove_dir_all(dir);
+    }
 }

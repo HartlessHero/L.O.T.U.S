@@ -113,6 +113,10 @@ in CI. A dependency with a `build.rs` needs an explicit review note.
 - `lotus-verify` — reads and decrypts segments with the audit key (or a bundle vault
   passphrase), recomputes the chain, and checks ML-DSA signatures. It never repairs. Without a
   key, encrypted bundles fail instead of being treated as valid plaintext.
+- `lotus-exec` — separate use-only SSH service. It receives an explicit authentication kind,
+  host, user and exact command from `lotusd`, pins `known_hosts`, never reads the vault, and
+  returns only status and capped output. A timeout kills the local process group; the remote
+  command may survive.
 
 ## 6. Storage schema
 

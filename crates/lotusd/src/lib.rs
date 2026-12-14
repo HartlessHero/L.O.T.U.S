@@ -3873,7 +3873,18 @@ struct ExecutorRequest<'a> {
     user: &'a str,
     command: &'a [String],
     secret: &'a str,
+    auth: &'a str,
     timeout_s: u64,
+}
+
+/// The executor must not guess key versus password from the secret bytes. The
+/// daemon knows the item type and passes an explicit authentication mode.
+fn exec_auth_kind(item_type: ItemType) -> Option<&'static str> {
+    match item_type {
+        ItemType::SshKey => Some("ssh_key"),
+        ItemType::Password => Some("password"),
+        _ => None,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -3890,6 +3901,7 @@ struct PreparedExec {
     user: String,
     command: Vec<String>,
     secret: String,
+    auth: &'static str,
     timeout_s: u64,
     grant_id: String,
 }
@@ -3906,6 +3918,7 @@ async fn agent_exec(
         user: &prepared.user,
         command: &prepared.command,
         secret: &prepared.secret,
+        auth: prepared.auth,
         timeout_s: prepared.timeout_s,
     };
     let response =
@@ -3960,6 +3973,19 @@ fn prepare_agent_exec(
     active_agent(&inner, &agent_id)?;
 
     let request = signed.request;
+    if let Err(reason) =
+        accept_agent_request(&mut inner, &agent_id, &request.nonce, request.issued_at)
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "exec.request",
+            Decision::Deny,
+            Some(reason),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
     if request.timeout_s == 0 || request.timeout_s > 300 {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -4013,6 +4039,10 @@ fn prepare_agent_exec(
         )?;
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
+    let auth = match exec_auth_kind(item.item_type) {
+        Some(auth) => auth,
+        None => return Err(api_error(StatusCode::FORBIDDEN, "request denied")),
+    };
     let Some(ssh_policy) = item.payload.ssh_policy.clone() else {
         audit_agent(
             &mut inner,
@@ -4084,12 +4114,7 @@ fn prepare_agent_exec(
         "exec.request",
         Decision::Allow,
         Some("grant"),
-        Some(format!(
-            "agent:{agent_id} item:{} host:{} user:{} cmd_sha256:{command_hash}",
-            item_id.to_hex(),
-            request.host,
-            request.user
-        )),
+        Some(format!("item:{}:cmd:{command_hash}", item_id.to_hex())),
     )?;
     let grant = inner
         .store
@@ -4103,6 +4128,7 @@ fn prepare_agent_exec(
         user: request.user,
         command: request.command,
         secret,
+        auth,
         timeout_s: request.timeout_s,
         grant_id: grant.id,
     })
@@ -4959,6 +4985,13 @@ mod tests {
     }
 
     #[test]
+    fn exec_auth_kind_is_explicit() {
+        assert_eq!(exec_auth_kind(ItemType::SshKey), Some("ssh_key"));
+        assert_eq!(exec_auth_kind(ItemType::Password), Some("password"));
+        assert_eq!(exec_auth_kind(ItemType::Note), None);
+    }
+
+    #[test]
     fn item_host_is_derived_without_exposing_the_url() {
         assert_eq!(
             item_host(Some("https://service.example:7878/path")).as_deref(),
@@ -5773,6 +5806,139 @@ mod tests {
         assert_eq!(
             accept_agent_request(&mut inner, "agent-a", "nonce-stale-1", now - 120),
             Err("stale")
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_request_replay_is_refused() {
+        use lotus_core::agent::{AgentRequest, ExecRequest, GrantMode};
+
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+
+        let create = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "password",
+                    "name": "Exec item",
+                    "secret": "exec-secret",
+                    "ssh_policy": {
+                        "allowed_hosts": ["service.example"],
+                        "allowed_users": ["admin"],
+                        "allowed_commands": ["id"]
+                    }
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(create).await.expect("create");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"].as_str().expect("id").to_owned();
+
+        let enroll = authed(
+            request(
+                Method::POST,
+                "/api/agents",
+                Some(json!({"name": "exec-agent"})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(enroll).await.expect("enroll");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let enrolled = body(response).await;
+        let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
+        let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
+        let agent_key = AgentKey::from_seed(&seed).unwrap();
+
+        let policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": item_id,
+                    "mode": "grant",
+                    "high_risk": false
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(policy).await.expect("policy");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Grant,
+            purpose: "exec replay test".into(),
+            ttl_s: 60,
+            nonce: "exec-grant-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_grant = SignedAgentRequest {
+            signature: agent_key.sign(&grant_request).unwrap(),
+            request: grant_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(add_header(
+                request(Method::POST, "/agent/request", Some(json!(signed_grant))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned();
+
+        let exec_request = ExecRequest {
+            agent_id: agent_id.clone(),
+            item_id,
+            grant_id,
+            host: "service.example".into(),
+            user: "admin".into(),
+            command: vec!["id".into()],
+            nonce: "exec-replay-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+            timeout_s: 5,
+        };
+        let signed_exec = SignedExecRequest {
+            signature: agent_key.sign(&exec_request).unwrap(),
+            request: exec_request,
+        };
+        let post_exec = |body: Value| {
+            add_header(
+                request(Method::POST, "/agent/exec", Some(body)),
+                "x-lotus-agent",
+                &agent_id,
+            )
+        };
+
+        let response = agent_api
+            .clone()
+            .oneshot(post_exec(json!(signed_exec)))
+            .await
+            .expect("first exec");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        let response = agent_api
+            .oneshot(post_exec(json!(signed_exec)))
+            .await
+            .expect("replayed exec");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "a replayed exec request must be refused before the grant check"
         );
     }
 
