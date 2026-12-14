@@ -21,7 +21,7 @@ operation; all credential access remains policy-scoped.
 | Vault key | Unwraps every item key | mlocked while unlocked, never on disk in clear |
 | Item secrets | The actual credentials | Encrypted blobs in SQLite |
 | Signing state | Reuse breaks stateful signatures | Monotonic counter, rollback-resistant storage |
-| Audit log | Proves what happened | Append-only segments, hash-chained, signed checkpoints |
+| Audit log | Proves what happened and hides event bodies from disk theft | Append-only, per-record XChaCha20-Poly1305 encrypted segments, hash-chained, signed checkpoints |
 | Policies | Decide who may do what | Encrypted at rest; loaded only while unlocked |
 
 ## 3. Adversaries
@@ -85,11 +85,12 @@ named test is missing; an open row is a known gap, not a passing guarantee.
 | INV-8 | Every ciphertext carries a suite identifier and parameters; no implicit algorithm. | `rejects_unknown_suite` |
 | INV-9 | Only audited crypto libraries are linked; no hand-rolled primitives. | dependency review + `cargo-deny` |
 | INV-10 | A stateful signer persists its counter before releasing a signature and refuses to sign when state is uncertain. | open: no stateful signer in v1 |
-| INV-11 | An exported audit log verifies offline, without the daemon or its keys. | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` |
+| INV-11 | An exported audit log verifies offline with the audit key derived from the bundle vault, without the running daemon. | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` |
 | INV-12 | Reproducible, signed releases are a goal, not a current guarantee. | open: no CI reproducible-build job |
 | INV-13 | A locked vault serves no secret and holds no key material. | `locked_daemon_refuses_item_paths` |
 | INV-14 | Backup and restore cannot roll back the signing counter or the audit head. | `restore_refuses_an_older_audit_head` |
 | INV-15 | Every authentication failure is logged, rate-limited, and indistinguishable to the caller. | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` |
+| INV-16 | Audit event bodies are encrypted at rest; a legacy plaintext segment is migrated on the next unlock. | `encrypted_segments_do_not_contain_event_text`, `legacy_plaintext_segments_are_migrated`, `encrypted_bundle_requires_the_audit_key` |
 
 ## 6. Cryptography
 
@@ -100,6 +101,8 @@ passphrase ──Argon2id(64–256 MiB, t=3, p=1)──► root key (32 B)
 root key ──XChaCha20-Poly1305 unwrap──► vault key (32 B, random)
 vault key ──HKDF-SHA-256(context=item id)──► item key (32 B)
 item key ──XChaCha20-Poly1305(AAD=id||version)──► item blob
+audit seed ──HKDF-SHA-256(audit-encryption)──► audit key (32 B)
+audit key ──XChaCha20-Poly1305(AAD=segment||seq)──► audit record
 ```
 
 - The vault key is random and wrapped, never derived from the passphrase. Changing the
@@ -168,6 +171,9 @@ The canonical schema is `docs/audit-event.schema.json`. Every record carries:
 
 Rules:
 
+- The JSON above is the canonical event before encryption. On disk, each event
+  is stored as an XChaCha20-Poly1305 record; only `seq`, `hash`, the nonce and
+  ciphertext are visible.
 - `hash = SHA-256(canonical_json(event without hash))`. Canonicalization is fixed and versioned;
   the verifier ships in the repo and in the release binary.
 - `prev_hash` is the previous event's `hash`; the first event uses 32 zero bytes.
@@ -194,7 +200,7 @@ Every event records a decision, including denials. A denial with no record is a 
 ### Write path (fail closed)
 
 1. Build the event, compute its hash.
-2. Append to the current segment; `fsync`.
+2. Encrypt the canonical event with XChaCha20-Poly1305 and append one framed record to the current segment; `fsync`.
 3. Only then perform the action.
 4. Append the outcome event (`*.complete`, `*.deny`) with the same `request_id`.
 
@@ -205,14 +211,26 @@ If step 2 fails, the request fails with a generic error and an operator alert. T
 
 - Segments roll at 64 MiB or 24 hours. Each segment ends with a checkpoint:
   `{segment, first_seq, last_seq, head_hash, ts}` signed with ML-DSA-65.
+- Every event is encrypted before it reaches disk. The record carries only the
+  sequence number, the event hash, a random nonce and the ciphertext; the AEAD
+  AAD binds the segment index and sequence number. The audit key is derived
+  from the audit signing seed, which is sealed under the vault key; locking the
+  vault drops both the signing key and the audit key.
+- A legacy plaintext segment is rewritten in place with encrypted records on
+  the next unlock. The replacement is fsynced and atomically renamed; existing
+  checkpoints remain valid because they cover the plaintext chain head, not the
+  file bytes.
 - The checkpoint head is anchored off-host daily: written to a second machine (or to Stacks)
   and optionally printed. An attacker with root on the vault host can rewrite the local log, but
   cannot rewrite the anchor without also compromising the second system.
-- Verification recomputes every hash, checks every checkpoint signature, and reports the first
-  divergence by sequence number. It never repairs automatically.
-- Implementation: `crates/lotus-core/src/audit` writes the chain; `lotus-verify <bundle-dir>`
-  verifies an exported bundle offline. The Python reference in `prototype/audit_chain.py` remains
-  the format cross-check.
+- Verification recomputes every hash, decrypts every record when given the audit
+  key, checks every checkpoint signature, and reports the first divergence by
+  sequence number. It never repairs automatically. Without the key, an encrypted
+  bundle fails verification rather than pretending the missing plaintext is valid.
+- Implementation: `crates/lotus-core/src/audit` writes the chain; `lotus-verify <bundle-dir>
+  --passphrase-file <file>` (or `--key-file <seed-hex>`) verifies an exported bundle offline. The
+  Python reference in `prototype/audit_chain.py` remains the format cross-check for the chain;
+  it does not implement the encrypted record format.
 - The off-host anchor is still open (§13). Until it exists, deleting a whole trailing segment and
   its checkpoint leaves a shorter chain that is internally consistent; the external head
   comparison is what closes that gap.
@@ -301,9 +319,12 @@ and asserts the verifier reports the correct first-bad sequence.
   sight. Proxy mode exists for that reason.
 - Audit records prove what the vault decided. There is no high-risk approval queue in v0.12.0;
   group membership is the access boundary, and the legacy `high_risk` field is metadata only.
-- The audit log contains sensitive metadata (who accessed what, when). It is stored as plaintext
-  JSONL under the `0700` data directory, and exported bundles contain that plaintext audit data.
-  Encryption of audit segments at rest is not implemented yet; treat every backup as sensitive.
+- The audit log contains sensitive metadata (who accessed what, when). Event bodies are encrypted
+  with XChaCha20-Poly1305 under the audit key; segments expose only sequence numbers, event hashes,
+  random nonces and signed checkpoint metadata. The key is sealed under the vault key and dropped
+  on lock, so exported bundles and backups contain ciphertext, not event text. They still reveal
+  access volume and timing and should be protected as sensitive. Backups created before migration
+  remain plaintext until replaced.
 
 ## 13. Open decisions
 

@@ -4,6 +4,15 @@
 
 MCP agent enrollment and ML-KEM-768 unlock groups.
 
+- Audit event bodies are now encrypted at rest with XChaCha20-Poly1305. Each
+  record exposes only its sequence, event hash, nonce and ciphertext; the AAD
+  binds the segment index and sequence. The audit key is derived from the audit
+  signing seed sealed under the vault key and is dropped on lock. Legacy
+  plaintext segments are migrated atomically on the next unlock.
+- `lotus-verify` accepts `--key-file` or `--passphrase-file`; `lotus restore`
+  accepts `--passphrase-file` to decrypt encrypted audit bundles. Verification
+  without the key refuses encrypted bundles instead of treating missing plaintext
+  as valid.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.

@@ -3,38 +3,65 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hkdf::Hkdf;
 use ml_dsa::{
-    EncodedSignature, Generate, KeyExport, KeyInit, Keypair, MlDsa65, Signature, SignatureEncoding,
-    Signer, SigningKey, Verifier, VerifyingKey,
+    EncodedSignature, KeyExport, KeyInit, Keypair, MlDsa65, Signature, SignatureEncoding, Signer,
+    SigningKey, Verifier, VerifyingKey,
 };
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
-use super::AuditError;
-use super::event::{AuditEvent, EventInput, ZERO_HASH, canonical_json, now_rfc3339};
-use super::verify::{BundleManifest, PublicKeyFile, checkpoint_path, segment_files, segment_path};
+use crate::aead;
+use crate::audit::AuditError;
+use crate::audit::event::{AuditEvent, EventInput, ZERO_HASH, canonical_json, now_rfc3339};
+use crate::audit::verify::{
+    BundleManifest, PublicKeyFile, checkpoint_path, segment_files, segment_path,
+};
 
 pub const CHECKPOINT_ALGORITHM: &str = "ml-dsa-65";
+const AUDIT_ENCRYPTION_INFO: &[u8] = b"lotus-bearer:audit-encryption:v1";
+const ENCRYPTED_RECORD_ALGORITHM: &str = "xchacha20poly1305";
+const ENCRYPTED_RECORD_AAD_PREFIX: &[u8] = b"lotus-bearer:audit-event:v1";
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_EVERY: u64 = 1_000;
 const SEGMENT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The ML-DSA-65 checkpoint signing key. It is held only by the daemon.
+/// The seed is also the domain-separated input for the audit segment AEAD key,
+/// so a locked daemon has neither the signing key nor the decryption key.
 pub struct AuditKey {
     signing: SigningKey<MlDsa65>,
+    encryption: Zeroizing<[u8; 32]>,
 }
 
 impl AuditKey {
     pub fn generate() -> Self {
-        Self {
-            signing: SigningKey::generate(),
-        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut()).expect("operating system randomness");
+        Self::from_seed(seed.as_ref()).expect("valid audit seed")
     }
 
     pub fn from_seed(seed: &[u8]) -> Result<Self, AuditError> {
+        if seed.len() != 32 {
+            return Err(AuditError::Signature("bad signing seed length".into()));
+        }
         let signing = SigningKey::<MlDsa65>::new_from_slice(seed)
             .map_err(|_| AuditError::Signature("bad signing seed".into()))?;
-        Ok(Self { signing })
+        let mut encryption = Zeroizing::new([0u8; 32]);
+        let hkdf = Hkdf::<Sha256>::new(None, seed);
+        hkdf.expand(AUDIT_ENCRYPTION_INFO, encryption.as_mut())
+            .map_err(|_| AuditError::Crypto("audit key derivation failed".into()))?;
+        Ok(Self {
+            signing,
+            encryption,
+        })
+    }
+
+    pub(crate) fn encryption_key(&self) -> &[u8; 32] {
+        &self.encryption
     }
 
     pub fn verifying_key(&self) -> Vec<u8> {
@@ -90,6 +117,99 @@ pub struct CheckpointFile {
     pub checkpoint: Checkpoint,
     pub public_key: String,
     pub signature: String,
+}
+
+/// The on-disk form of one encrypted audit event. The clear fields are
+/// metadata only: sequence, event hash and a random nonce. The event body is
+/// XChaCha20-Poly1305 ciphertext in `ct`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedRecord {
+    v: u8,
+    alg: String,
+    seq: u64,
+    hash: String,
+    nonce: String,
+    ct: String,
+}
+
+fn record_aad(segment: u64, seq: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(ENCRYPTED_RECORD_AAD_PREFIX.len() + 16);
+    aad.extend_from_slice(ENCRYPTED_RECORD_AAD_PREFIX);
+    aad.extend_from_slice(&segment.to_be_bytes());
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aad
+}
+
+fn encrypt_event_line(
+    key: &[u8; 32],
+    segment: u64,
+    event: &AuditEvent,
+) -> Result<Vec<u8>, AuditError> {
+    let mut nonce = [0u8; aead::NONCE_LEN];
+    getrandom::fill(&mut nonce)
+        .map_err(|_| AuditError::Crypto("audit nonce generation failed".into()))?;
+    let mut plaintext = event.to_line()?;
+    if plaintext.last() == Some(&b'\n') {
+        plaintext.pop();
+    }
+    let ciphertext = aead::seal(key, &nonce, &record_aad(segment, event.seq), &plaintext)
+        .map_err(|error| AuditError::Crypto(error.to_string()))?;
+    let record = EncryptedRecord {
+        v: 1,
+        alg: ENCRYPTED_RECORD_ALGORITHM.to_owned(),
+        seq: event.seq,
+        hash: event.hash.clone(),
+        nonce: URL_SAFE_NO_PAD.encode(nonce),
+        ct: URL_SAFE_NO_PAD.encode(ciphertext),
+    };
+    let mut line = serde_json::to_vec(&record)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn decrypt_event_line(key: &[u8; 32], segment: u64, line: &str) -> Result<AuditEvent, AuditError> {
+    let record: EncryptedRecord = serde_json::from_str(line)?;
+    if record.v != 1 || record.alg != ENCRYPTED_RECORD_ALGORITHM {
+        return Err(AuditError::Invalid("unsupported encrypted audit record"));
+    }
+    let nonce: [u8; aead::NONCE_LEN] = URL_SAFE_NO_PAD
+        .decode(record.nonce.as_bytes())
+        .map_err(|_| AuditError::Invalid("bad audit nonce"))?
+        .try_into()
+        .map_err(|_| AuditError::Invalid("bad audit nonce length"))?;
+    let ciphertext = URL_SAFE_NO_PAD
+        .decode(record.ct.as_bytes())
+        .map_err(|_| AuditError::Invalid("bad audit ciphertext"))?;
+    let plaintext = aead::open(key, &nonce, &record_aad(segment, record.seq), &ciphertext)
+        .map_err(|error| AuditError::Crypto(error.to_string()))?;
+    let plaintext = std::str::from_utf8(&plaintext)
+        .map_err(|_| AuditError::Invalid("audit plaintext is not UTF-8"))?;
+    let event = AuditEvent::parse_line(plaintext)?;
+    if event.seq != record.seq {
+        return Err(AuditError::Invalid("encrypted audit sequence mismatch"));
+    }
+    if event.hash != record.hash {
+        return Err(AuditError::Invalid("encrypted audit hash mismatch"));
+    }
+    Ok(event)
+}
+
+/// Parse either a legacy plaintext event line or an encrypted record.
+pub(crate) fn parse_segment_line(
+    key: Option<&[u8; 32]>,
+    segment: u64,
+    line: &str,
+) -> Result<AuditEvent, AuditError> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    if value.get("alg").is_some() {
+        let key = key.ok_or(AuditError::Invalid(
+            "encrypted audit segment requires the audit key",
+        ))?;
+        decrypt_event_line(key, segment, line)
+    } else {
+        AuditEvent::parse_line(line)
+    }
 }
 
 struct Segment {
@@ -165,9 +285,21 @@ impl AuditLog {
         let mut total_events = 0u64;
         let mut last = None;
         let public_key = key.verifying_key();
+        let public_key_path = dir.join("pubkey.json");
+        if !public_key_path.exists() {
+            return Err(AuditError::Bundle("audit public key is missing".into()));
+        }
+        let stored_public_key: PublicKeyFile =
+            serde_json::from_slice(&fs::read(&public_key_path)?)?;
+        if stored_public_key.public_key != hex::encode(&public_key) {
+            return Err(AuditError::Signature(
+                "audit key does not match the stored public key".into(),
+            ));
+        }
+        let encryption = key.encryption_key();
 
         for (position, path) in files.iter().enumerate() {
-            let summary = scan_segment(path, expected_seq, &prev_hash)?;
+            let mut summary = scan_segment(path, expected_seq, &prev_hash, Some(encryption))?;
             let checkpoint = checkpoint_path(&dir, summary.index);
             if checkpoint.exists() {
                 verify_checkpoint_against(&dir, &summary, &public_key)?;
@@ -176,6 +308,11 @@ impl AuditLog {
                     "segment {} has no checkpoint",
                     summary.index
                 )));
+            }
+            if summary.plaintext {
+                migrate_plaintext_segment(path, summary.index, encryption)?;
+                summary.plaintext = false;
+                summary.bytes = fs::metadata(path)?.len();
             }
             expected_seq = summary.last_seq + 1;
             prev_hash = summary.head_hash.clone();
@@ -227,6 +364,17 @@ impl AuditLog {
         (self.head_seq, self.head_hash.clone())
     }
 
+    /// Read and decrypt every event in this log without changing it. The
+    /// caller holds the unlocked `AuditKey`; a locked daemon has no key and
+    /// therefore cannot read event bodies.
+    pub fn read_events(&self) -> Result<Vec<AuditEvent>, AuditError> {
+        let mut events = Vec::new();
+        for path in segment_files(&self.dir)? {
+            events.extend(read_segment_events(&path, self.key.encryption_key())?);
+        }
+        Ok(events)
+    }
+
     /// Append one event. The write is fsynced before this returns.
     pub fn append(&mut self, input: EventInput) -> Result<AuditEvent, AuditError> {
         if self.poisoned {
@@ -253,7 +401,8 @@ impl AuditLog {
         };
 
         let event = AuditEvent::seal(input.clone(), seq, &prev_hash)?;
-        let mut line = event.to_line()?;
+        let current_index = self.current.as_ref().expect("segment checked").index;
+        let mut line = encrypt_event_line(self.key.encryption_key(), current_index, &event)?;
 
         // Roll before writing when the line fits in the current segment.
         let fits = {
@@ -264,7 +413,7 @@ impl AuditLog {
             event
         } else {
             self.roll()?;
-            let (seq, prev_hash) = {
+            let (seq, prev_hash, next_index) = {
                 let segment = self.current.as_ref().expect("new segment");
                 (
                     segment
@@ -272,10 +421,11 @@ impl AuditLog {
                         .map(|value| value + 1)
                         .unwrap_or(segment.first_seq),
                     segment.head_hash.clone(),
+                    segment.index,
                 )
             };
             let event = AuditEvent::seal(input, seq, &prev_hash)?;
-            line = event.to_line()?;
+            line = encrypt_event_line(self.key.encryption_key(), next_index, &event)?;
             event
         };
 
@@ -552,6 +702,9 @@ pub struct SegmentSummary {
     pub head_hash: String,
     pub events: u64,
     pub bytes: u64,
+    /// True when at least one legacy plaintext line was found. The segment is
+    /// migrated to encrypted records on open.
+    pub plaintext: bool,
 }
 
 fn verify_checkpoint_against(
@@ -583,6 +736,7 @@ fn scan_segment(
     path: &Path,
     expected_seq: u64,
     expected_prev: &str,
+    key: Option<&[u8; 32]>,
 ) -> Result<SegmentSummary, AuditError> {
     let data = fs::read_to_string(path)?;
     let index = segment_index(path).ok_or_else(|| AuditError::Bundle("bad segment name".into()))?;
@@ -590,6 +744,7 @@ fn scan_segment(
     let mut prev = expected_prev.to_owned();
     let mut first_seq = None;
     let mut events = 0u64;
+    let mut plaintext = false;
 
     for (line_number, line) in data.lines().enumerate() {
         if line.trim().is_empty() {
@@ -598,7 +753,21 @@ fn scan_segment(
                 reason: format!("blank line {}", line_number + 1),
             });
         }
-        let event = AuditEvent::parse_line(line).map_err(|error| AuditError::Chain {
+        if line.contains("\"alg\"") {
+            // The marker is only a fast path; the decryptor still checks the
+            // complete record and its AAD.
+        } else {
+            plaintext = true;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| AuditError::Chain {
+                seq,
+                reason: error.to_string(),
+            })?;
+        if value.get("alg").is_none() {
+            plaintext = true;
+        }
+        let event = parse_segment_line(key, index, line).map_err(|error| AuditError::Chain {
             seq,
             reason: error.to_string(),
         })?;
@@ -631,7 +800,56 @@ fn scan_segment(
         head_hash: prev,
         events,
         bytes: data.len() as u64,
+        plaintext,
     })
+}
+
+/// Rewrite a legacy plaintext segment as encrypted records. The original file
+/// is replaced atomically after the encrypted replacement is fsynced, so a
+/// crash leaves either the old plaintext file or the new encrypted file.
+fn migrate_plaintext_segment(path: &Path, index: u64, key: &[u8; 32]) -> Result<(), AuditError> {
+    let data = fs::read_to_string(path)?;
+    let mut encrypted = Vec::with_capacity(data.len() + data.len() / 4);
+    for (line_number, line) in data.lines().enumerate() {
+        if line.trim().is_empty() {
+            return Err(AuditError::Chain {
+                seq: 0,
+                reason: format!("blank line {}", line_number + 1),
+            });
+        }
+        let event = parse_segment_line(Some(key), index, line)?;
+        encrypted.extend_from_slice(&encrypt_event_line(key, index, &event)?);
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(&encrypted)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_segment_events(
+    path: &Path,
+    key: &[u8; 32],
+) -> Result<Vec<AuditEvent>, AuditError> {
+    let index = segment_index(path).ok_or_else(|| AuditError::Bundle("bad segment name".into()))?;
+    let data = fs::read_to_string(path)?;
+    let mut events = Vec::new();
+    for (line_number, line) in data.lines().enumerate() {
+        if line.trim().is_empty() {
+            return Err(AuditError::Chain {
+                seq: 0,
+                reason: format!("blank line {}", line_number + 1),
+            });
+        }
+        events.push(parse_segment_line(Some(key), index, line)?);
+    }
+    Ok(events)
 }
 
 pub(crate) fn read_checkpoint(dir: &Path, index: u64) -> Result<CheckpointFile, AuditError> {
@@ -760,5 +978,68 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
 
         assert!(AuditLog::open(dir.path(), AuditKey::from_seed(&seed).unwrap()).is_err());
+    }
+
+    #[test]
+    fn encrypted_segments_do_not_contain_event_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log =
+            AuditLog::create(dir.path(), AuditKey::from_seed(&[8u8; 32]).unwrap()).unwrap();
+        log.append(input(0)).unwrap();
+        log.close().unwrap();
+        let path = &segment_files(dir.path()).unwrap()[0];
+        let data = fs::read_to_string(path).unwrap();
+        assert!(!data.contains("item.reveal"), "{data}");
+        assert!(!data.contains("example-agent"), "{data}");
+        assert!(!data.contains("\"allow\""), "{data}");
+        assert!(data.contains("\"ct\":"));
+    }
+
+    #[test]
+    fn legacy_plaintext_segments_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = [6u8; 32];
+        let mut log = AuditLog::create(dir.path(), AuditKey::from_seed(&seed).unwrap()).unwrap();
+        log.append(input(0)).unwrap();
+        log.append(input(1)).unwrap();
+        let events = log.read_events().unwrap();
+        log.close().unwrap();
+
+        let path = segment_files(dir.path()).unwrap()[0].clone();
+        let mut plaintext = Vec::new();
+        for event in events {
+            plaintext.extend(event.to_line().unwrap());
+        }
+        fs::write(&path, &plaintext).unwrap();
+
+        let mut reopened = AuditLog::open(dir.path(), AuditKey::from_seed(&seed).unwrap()).unwrap();
+        assert_eq!(reopened.event_count(), 2);
+        assert_eq!(reopened.read_events().unwrap().len(), 2);
+        let data = fs::read_to_string(&path).unwrap();
+        assert!(!data.contains("item.reveal"), "{data}");
+        assert!(data.contains("\"ct\":"));
+        reopened.append(input(2)).unwrap();
+        assert_eq!(reopened.event_count(), 3);
+    }
+
+    #[test]
+    fn wrong_key_does_not_migrate_a_plaintext_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = [4u8; 32];
+        let mut log = AuditLog::create(dir.path(), AuditKey::from_seed(&seed).unwrap()).unwrap();
+        log.append(input(0)).unwrap();
+        let events = log.read_events().unwrap();
+        log.close().unwrap();
+        let path = segment_files(dir.path()).unwrap()[0].clone();
+        let mut plaintext = Vec::new();
+        for event in events {
+            plaintext.extend(event.to_line().unwrap());
+        }
+        fs::write(&path, &plaintext).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert!(AuditLog::open(dir.path(), AuditKey::generate()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(AuditLog::open(dir.path(), AuditKey::from_seed(&seed).unwrap()).is_ok());
     }
 }

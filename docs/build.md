@@ -110,9 +110,9 @@ in CI. A dependency with a `build.rs` needs an explicit review note.
 - `lotus` — bootstrap and operations: `init`, `status`, `doctor`, `backup`, `restore`,
   `export-audit`, `verify`. No secret reveal from the CLI.
 - `lotus-release` — offline release signing with SLH-DSA-SHA2-128s; no network, no vault.
-- `lotus-verify` — reads segments, checkpoints and an anchor, recomputes the chain, checks
-  ML-DSA signatures. Depends only on `sha2`, `serde_json`, `ml-dsa`, `time`. No database, no
-  daemon, no key material.
+- `lotus-verify` — reads and decrypts segments with the audit key (or a bundle vault
+  passphrase), recomputes the chain, and checks ML-DSA signatures. It never repairs. Without a
+  key, encrypted bundles fail instead of being treated as valid plaintext.
 
 ## 6. Storage schema
 
@@ -229,7 +229,7 @@ Audit lives in files, not SQLite:
 ```
 /var/lib/lotus-bearer/
 ├── vault.db
-├── audit/segments/000001.jsonl
+├── audit/segments/000001.jsonl      # encrypted audit records
 ├── audit/checkpoints/000001.json
 └── audit/anchor.json          # local hint; the real anchor is off-host
 ```
@@ -243,7 +243,7 @@ Audit lives in files, not SQLite:
 | `envelope` | `v1:argon2id:...` and `v2:hybrid-x25519-mlkem768:...`; strict parser | round-trip, wrong AAD, unknown version rejected, truncated input rejected |
 | `item` | HKDF(context=item id) → item key; XChaCha20-Poly1305 AAD=`id||version` | decrypt with wrong id/version fails; metadata is inside the blob |
 | `agent` | ML-KEM-768 + X25519 encapsulate; ML-DSA-65 verify; proof of possession | KEM KAT, tampered ciphertext, wrong agent key, revoked agent |
-| `audit` | canonical JSON, SHA-256, `prev_hash`, append + `fsync`, checkpoints | tamper, reorder, truncation, first-bad-seq reporting |
+| `audit` | canonical JSON, SHA-256, `prev_hash`, per-record XChaCha20-Poly1305, append + `fsync`, checkpoints | tamper, reorder, truncation, first-bad-seq reporting, plaintext-migration |
 | `recovery` | 256-bit recovery key, checksummed encoding, second wrap of the vault key | wrong checksum rejected, recovery unwraps, passphrase change does not touch items |
 
 Rules: no hand-rolled primitives; entropy only from the OS; comparisons via `subtle`; keys never
@@ -357,11 +357,12 @@ denials raise an alert. Authentication failures return one uniform body and are 
 | INV-8 explicit suites | `rejects_unknown_suite` | parser tests |
 | INV-9 reviewed crypto | dependency review | `cargo-deny`, `cargo-audit` |
 | INV-10 signer state | open: no stateful signer in v1 | — |
-| INV-11 offline verify | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` | `lotus-verify` bundle test |
+| INV-11 offline verify | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` | `lotus-verify` bundle test with audit key |
 | INV-12 reproducible release | open: no CI reproducible-build job | — |
 | INV-13 locked serves nothing | `locked_daemon_refuses_item_paths` | integration with a locked daemon |
 | INV-14 restore monotonic | `restore_refuses_an_older_audit_head` | backup/restore drill |
 | INV-15 uniform auth failure | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` | integration |
+| INV-16 encrypted audit at rest | `encrypted_segments_do_not_contain_event_text`, `legacy_plaintext_segments_are_migrated`, `encrypted_bundle_requires_the_audit_key` | audit format + migration |
 
 Rows marked **open** are known gaps, not passing guarantees.
 

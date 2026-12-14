@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Standalone offline verifier for Lotus Bearer audit bundles"
 
 [dependencies]
+hex = "0.4.3"
 lotus-core = { path = "../lotus-core" }
 
 [dev-dependencies]

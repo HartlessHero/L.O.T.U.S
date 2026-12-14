@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::AuditError;
-use super::chain::{CHECKPOINT_ALGORITHM, read_checkpoint, verify_signature};
-use super::event::{AuditEvent, ZERO_HASH, canonical_json};
+use super::chain::{
+    AuditKey, CHECKPOINT_ALGORITHM, parse_segment_line, read_checkpoint, verify_signature,
+};
+use super::event::{ZERO_HASH, canonical_json};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,10 +59,23 @@ impl VerifyReport {
     }
 }
 
-/// Verify a bundle offline. It recomputes every hash, checks every checkpoint
-/// signature and reports the first divergent sequence number. It never repairs.
+/// Verify a bundle offline using legacy plaintext segments. New bundles carry
+/// encrypted segments and require [`verify_bundle_with_key`].
 pub fn verify_bundle(dir: impl AsRef<Path>) -> Result<VerifyReport, AuditError> {
-    let dir = dir.as_ref();
+    verify_bundle_inner(dir.as_ref(), None)
+}
+
+/// Verify a bundle offline, decrypting encrypted segments with the audit key.
+/// Every hash, checkpoint signature and the manifest head are checked; the
+/// function never repairs.
+pub fn verify_bundle_with_key(
+    dir: impl AsRef<Path>,
+    key: &AuditKey,
+) -> Result<VerifyReport, AuditError> {
+    verify_bundle_inner(dir.as_ref(), Some(key))
+}
+
+fn verify_bundle_inner(dir: &Path, key: Option<&AuditKey>) -> Result<VerifyReport, AuditError> {
     let manifest: BundleManifest = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
     if manifest.v != 1 || manifest.format != "lotus-audit-bundle" {
         return Ok(VerifyReport::fail(0, 0, 0, "unsupported bundle manifest"));
@@ -136,7 +151,7 @@ pub fn verify_bundle(dir: impl AsRef<Path>) -> Result<VerifyReport, AuditError> 
                     format!("blank line {} in segment {index}", line_number + 1),
                 ));
             }
-            let event = match AuditEvent::parse_line(line) {
+            let event = match parse_segment_line(key.map(|key| key.encryption_key()), index, line) {
                 Ok(event) => event,
                 Err(error) => {
                     return Ok(VerifyReport::fail(
@@ -352,10 +367,23 @@ mod tests {
         data.lines().map(ToOwned::to_owned).collect()
     }
 
+    fn flip_ciphertext(line: &str) -> String {
+        let marker = "\"ct\":\"";
+        let start = line.find(marker).expect("ct field") + marker.len();
+        let rest = &line[start..];
+        let first = rest.chars().next().expect("ciphertext");
+        let replacement = if first == 'A' { 'B' } else { 'A' };
+        let mut changed = String::with_capacity(line.len());
+        changed.push_str(&line[..start]);
+        changed.push(replacement);
+        changed.push_str(&rest[first.len_utf8()..]);
+        changed
+    }
+
     #[test]
     fn bundle_verifies_offline() {
         let (_dir, bundle) = build(100, 64 * 1024 * 1024, 1_000);
-        let report = verify_bundle(&bundle).unwrap();
+        let report = verify_bundle_with_key(&bundle, &key()).unwrap();
         assert!(report.ok, "{report:?}");
         assert_eq!(report.events, 100);
         assert_eq!(report.segments, 1);
@@ -365,11 +393,11 @@ mod tests {
     fn detects_a_one_byte_edit() {
         let (_dir, bundle) = build(100, 64 * 1024 * 1024, 1_000);
         let mut lines = segment_lines(&bundle);
-        lines[42] = lines[42].replace("\"allow\"", "\"deny\"");
+        lines[42] = flip_ciphertext(&lines[42]);
         let segments = segment_files(&bundle).unwrap();
         fs::write(&segments[0], lines.join("\n") + "\n").unwrap();
 
-        let report = verify_bundle(&bundle).unwrap();
+        let report = verify_bundle_with_key(&bundle, &key()).unwrap();
         assert!(!report.ok);
         assert_eq!(report.first_bad_seq, Some(42));
     }
@@ -382,7 +410,7 @@ mod tests {
         let segments = segment_files(&bundle).unwrap();
         fs::write(&segments[0], lines.join("\n") + "\n").unwrap();
 
-        let report = verify_bundle(&bundle).unwrap();
+        let report = verify_bundle_with_key(&bundle, &key()).unwrap();
         assert!(!report.ok);
         assert_eq!(report.first_bad_seq, Some(10));
     }
@@ -395,7 +423,7 @@ mod tests {
         let segments = segment_files(&bundle).unwrap();
         fs::write(&segments[0], lines.join("\n") + "\n").unwrap();
 
-        let report = verify_bundle(&bundle).unwrap();
+        let report = verify_bundle_with_key(&bundle, &key()).unwrap();
         assert!(!report.ok);
         assert_eq!(report.first_bad_seq, Some(99));
         assert!(report.error.unwrap().contains("truncated"));
@@ -412,7 +440,7 @@ mod tests {
         checkpoint.signature = String::from_utf8(signature).unwrap();
         fs::write(&checkpoint_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
 
-        let report = verify_bundle(&bundle).unwrap();
+        let report = verify_bundle_with_key(&bundle, &key()).unwrap();
         assert!(!report.ok);
         assert_eq!(report.first_bad_seq, Some(0));
     }
@@ -420,7 +448,7 @@ mod tests {
     #[test]
     fn ten_thousand_events_verify_offline() {
         let (_dir, bundle) = build(10_000, 64 * 1024 * 1024, 1_000);
-        let report = verify_bundle(&bundle).unwrap();
+        let report = verify_bundle_with_key(&bundle, &key()).unwrap();
         assert!(report.ok, "{report:?}");
         assert_eq!(report.events, 10_000);
         assert_eq!(report.segments, 10);
@@ -429,10 +457,18 @@ mod tests {
     #[test]
     fn multiple_segments_verify() {
         let (_dir, bundle) = build(30, 900, 5);
-        let report = verify_bundle(&bundle).unwrap();
+        let report = verify_bundle_with_key(&bundle, &key()).unwrap();
         assert!(report.ok, "{report:?}");
         assert_eq!(report.events, 30);
         assert!(report.segments > 1);
+    }
+
+    #[test]
+    fn encrypted_bundle_requires_the_audit_key() {
+        let (_dir, bundle) = build(10, 64 * 1024 * 1024, 1_000);
+        let report = verify_bundle(&bundle).unwrap();
+        assert!(!report.ok);
+        assert!(report.error.unwrap().contains("requires the audit key"));
     }
 
     #[test]

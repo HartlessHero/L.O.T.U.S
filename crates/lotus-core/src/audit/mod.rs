@@ -10,7 +10,7 @@ pub use event::{
     ActorType, AuditEvent, Decision, DetailValue, EventInput, Source, Surface, ZERO_HASH,
     canonical_json, hash_value,
 };
-pub use verify::{VerifyReport, verify_bundle};
+pub use verify::{VerifyReport, verify_bundle, verify_bundle_with_key};
 
 use thiserror::Error;
 
@@ -33,6 +33,9 @@ pub enum AuditError {
 
     #[error("signature: {0}")]
     Signature(String),
+
+    #[error("crypto: {0}")]
+    Crypto(String),
 
     #[error("bundle: {0}")]
     Bundle(String),

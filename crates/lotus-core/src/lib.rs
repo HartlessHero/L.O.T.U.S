@@ -29,11 +29,12 @@ pub use agent::{
 };
 pub use audit::{
     ActorType, AuditEvent, AuditKey, AuditLog, Decision, DetailValue, EventInput, Source, Surface,
-    VerifyReport, verify_bundle,
+    VerifyReport, verify_bundle, verify_bundle_with_key,
 };
 pub use backup::{
     BackupConfig, BackupDestination, BackupDestinationKind, BackupError, BackupFrequency,
-    BackupManifest, BackupSchedule, BackupStatus, create_bundle, restore_bundle, verify_backup,
+    BackupManifest, BackupSchedule, BackupStatus, create_bundle, restore_bundle,
+    restore_bundle_with_key, verify_backup, verify_backup_with_key,
 };
 pub use envelope::Envelope;
 pub use error::Error;

@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::agent::verify as verify_signature;
-use crate::audit::{AuditError, AuditKey, AuditLog, canonical_json, verify_bundle};
+use crate::audit::{
+    AuditError, AuditKey, AuditLog, canonical_json, verify_bundle, verify_bundle_with_key,
+};
 use crate::store::{Store, StoreError};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +240,24 @@ pub fn create_bundle(
     Ok(manifest)
 }
 
+/// Verify a backup bundle using legacy plaintext audit segments.
 pub fn verify_backup(bundle: &Path) -> Result<BackupManifest, BackupError> {
+    verify_backup_inner(bundle, None)
+}
+
+/// Verify a backup bundle and decrypt its encrypted audit segments with the
+/// audit key derived from the bundle's vault.
+pub fn verify_backup_with_key(
+    bundle: &Path,
+    audit_key: &AuditKey,
+) -> Result<BackupManifest, BackupError> {
+    verify_backup_inner(bundle, Some(audit_key))
+}
+
+fn verify_backup_inner(
+    bundle: &Path,
+    audit_key: Option<&AuditKey>,
+) -> Result<BackupManifest, BackupError> {
     let manifest: BackupManifest =
         serde_json::from_slice(&fs::read(bundle.join("manifest.json"))?)?;
     if manifest.v != 1 || manifest.format != "lotus-bearer-backup-v1" {
@@ -249,7 +268,11 @@ pub fn verify_backup(bundle: &Path) -> Result<BackupManifest, BackupError> {
         return Err(BackupError::Signature);
     }
 
-    let report = verify_bundle(bundle.join("audit"))?;
+    let audit_dir = bundle.join("audit");
+    let report = match audit_key {
+        Some(key) => verify_bundle_with_key(&audit_dir, key)?,
+        None => verify_bundle(&audit_dir)?,
+    };
     if !report.ok {
         return Err(BackupError::Invalid("audit bundle failed verification"));
     }
@@ -279,15 +302,34 @@ pub fn verify_backup(bundle: &Path) -> Result<BackupManifest, BackupError> {
     Ok(manifest)
 }
 
-/// Restore a verified bundle into `data_dir`. The daemon must be stopped; an
-/// existing `agent.sock` is a hard stop. The audit head and vault id are
-/// compared before anything is copied.
+/// Restore a verified legacy plaintext bundle into `data_dir`. The daemon must
+/// be stopped; an existing `agent.sock` is a hard stop. The audit head and
+/// vault id are compared before anything is copied.
 pub fn restore_bundle(
     bundle: &Path,
     data_dir: &Path,
     allow_rollback: bool,
 ) -> Result<BackupManifest, BackupError> {
-    let manifest = verify_backup(bundle)?;
+    restore_bundle_inner(bundle, data_dir, allow_rollback, None)
+}
+
+/// Restore a verified bundle whose audit segments are encrypted.
+pub fn restore_bundle_with_key(
+    bundle: &Path,
+    data_dir: &Path,
+    allow_rollback: bool,
+    audit_key: &AuditKey,
+) -> Result<BackupManifest, BackupError> {
+    restore_bundle_inner(bundle, data_dir, allow_rollback, Some(audit_key))
+}
+
+fn restore_bundle_inner(
+    bundle: &Path,
+    data_dir: &Path,
+    allow_rollback: bool,
+    audit_key: Option<&AuditKey>,
+) -> Result<BackupManifest, BackupError> {
+    let manifest = verify_backup_inner(bundle, audit_key)?;
     if data_dir.join("agent.sock").exists() {
         return Err(BackupError::DaemonRunning);
     }
@@ -488,12 +530,14 @@ mod tests {
         let bundle = dir.path().join("bundle");
         create_bundle(&store, &mut audit, &bundle, &signing_key).expect("backup");
         assert_eq!(
-            verify_backup(&bundle).expect("verify").vault_id,
+            verify_backup_with_key(&bundle, &signing_key)
+                .expect("verify")
+                .vault_id,
             store.vault_id().unwrap()
         );
 
         let restored = dir.path().join("restored");
-        restore_bundle(&bundle, &restored, false).expect("restore");
+        restore_bundle_with_key(&bundle, &restored, false, &signing_key).expect("restore");
         let restored_store = Store::open(restored.join("vault.db")).expect("open restored");
         let restored_vault = restored_store
             .unlock(b"passphrase")
@@ -532,7 +576,7 @@ mod tests {
         let mut audit = AuditLog::open(data.join("audit"), audit_key).expect("reopen");
         audit.append(event("item.update")).expect("newer event");
         assert!(matches!(
-            restore_bundle(&bundle, &data, false),
+            restore_bundle_with_key(&bundle, &data, false, &signing_key),
             Err(BackupError::Rollback)
         ));
     }

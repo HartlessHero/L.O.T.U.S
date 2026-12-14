@@ -2198,57 +2198,41 @@ async fn list_events(
     let mut inner = state.lock_inner();
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, false)?;
-    let audit_dir = inner.data_dir.join("audit").join("segments");
     inner.last_activity = Instant::now();
+    let events_snapshot = inner
+        .audit
+        .as_ref()
+        .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?
+        .read_events()
+        .map_err(|error| internal(&error))?;
     drop(inner);
 
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let before = query.before;
     let mut matched = 0usize;
     let mut events: VecDeque<Value> = VecDeque::new();
-    let mut paths = Vec::new();
-    if let Ok(entries) = fs::read_dir(&audit_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
-                paths.push(path);
-            }
-        }
-    }
-    paths.sort();
-    for path in paths {
-        let Ok(contents) = fs::read_to_string(&path) else {
+    for event in events_snapshot {
+        if let Some(before) = before
+            && event.seq >= before
+        {
             continue;
-        };
-        for line in contents.lines() {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if let Some(before) = before
-                && value
-                    .get("seq")
-                    .and_then(Value::as_u64)
-                    .is_none_or(|seq| seq >= before)
-            {
-                continue;
-            }
-            let event = json!({
-                "seq": value.get("seq"),
-                "ts": value.get("ts"),
-                "actor_type": value.get("actor_type"),
-                "actor_id": value.get("actor_id"),
-                "action": value.get("action"),
-                "target": value.get("target"),
-                "decision": value.get("decision"),
-                "reason": value.get("reason"),
-                "grant_id": value.get("grant_id"),
-                "source": value.get("source"),
-            });
-            events.push_back(event);
-            matched += 1;
-            if events.len() > limit {
-                events.pop_front();
-            }
+        }
+        let value = json!({
+            "seq": event.seq,
+            "ts": event.ts,
+            "actor_type": event.actor_type,
+            "actor_id": event.actor_id,
+            "action": event.action,
+            "target": event.target,
+            "decision": event.decision,
+            "reason": event.reason,
+            "grant_id": event.grant_id,
+            "source": event.source,
+        });
+        events.push_back(value);
+        matched += 1;
+        if events.len() > limit {
+            events.pop_front();
         }
     }
     let next_before = if matched > limit {
@@ -3204,47 +3188,34 @@ async fn agent_events(
     if inner.vault.is_none() {
         return Err(api_error(StatusCode::LOCKED, "locked"));
     }
-    let audit_dir = inner.data_dir.join("audit").join("segments");
+    let events_snapshot = inner
+        .audit
+        .as_ref()
+        .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?
+        .read_events()
+        .map_err(|error| internal(&error))?;
     drop(inner);
 
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let actor = format!("agent:{agent_id}");
     let mut events: VecDeque<Value> = VecDeque::new();
-    let mut paths = Vec::new();
-    if let Ok(entries) = fs::read_dir(&audit_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
-                paths.push(path);
-            }
-        }
-    }
-    paths.sort();
-    for path in paths {
-        let Ok(contents) = fs::read_to_string(&path) else {
+    for event in events_snapshot {
+        if event.actor_id != actor {
             continue;
-        };
-        for line in contents.lines() {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if value.get("actor_id").and_then(Value::as_str) != Some(actor.as_str()) {
-                continue;
-            }
-            let event = json!({
-                "seq": value.get("seq"),
-                "ts": value.get("ts"),
-                "actor": value.get("actor_id"),
-                "action": value.get("action"),
-                "target": value.get("target"),
-                "decision": value.get("decision"),
-                "reason": value.get("reason"),
-                "grant_id": value.get("grant_id"),
-            });
-            events.push_back(event);
-            if events.len() > limit {
-                events.pop_front();
-            }
+        }
+        let value = json!({
+            "seq": event.seq,
+            "ts": event.ts,
+            "actor": event.actor_id,
+            "action": event.action,
+            "target": event.target,
+            "decision": event.decision,
+            "reason": event.reason,
+            "grant_id": event.grant_id,
+        });
+        events.push_back(value);
+        if events.len() > limit {
+            events.pop_front();
         }
     }
     Ok(Json(json!({ "events": events })).into_response())
@@ -6930,7 +6901,13 @@ mod tests {
         let backup = body(response).await;
         let path = backup["path"].as_str().expect("backup path");
         assert!(std::path::Path::new(path).starts_with(dir.path()));
-        let manifest = lotus_core::verify_backup(std::path::Path::new(path)).expect("verify");
+        let audit_key = {
+            let inner = state.lock_inner();
+            let vault = inner.vault.as_ref().expect("unlocked vault");
+            inner.store.audit_key(vault).expect("audit key")
+        };
+        let manifest = lotus_core::verify_backup_with_key(std::path::Path::new(path), &audit_key)
+            .expect("verify");
         assert_eq!(
             manifest.vault_id,
             state.lock_inner().store.vault_id().unwrap()

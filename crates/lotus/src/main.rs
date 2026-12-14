@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use lotus_core::{AuditLog, Store, create_bundle, restore_bundle};
+use lotus_core::{AuditLog, Store, create_bundle, restore_bundle, restore_bundle_with_key};
 use zeroize::Zeroizing;
 
 fn main() {
@@ -57,7 +57,7 @@ fn usage() {
         "  lotus mcp-stdio --agent <id> [--socket <path>] [--url https://host:port --ca <pem>]"
     );
     println!("  lotus backup --data-dir <path> --out <bundle> --passphrase-file <file>");
-    println!("  lotus restore --data-dir <path> --bundle <bundle>");
+    println!("  lotus restore --data-dir <path> --bundle <bundle> [--passphrase-file <file>]");
     println!("  lotus doctor [--data-dir <path>] [--socket <path>]");
     println!("  lotus agent-keygen --out <seed-file>");
     println!();
@@ -184,15 +184,40 @@ fn restore(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/lotus-bearer"));
     let mut bundle: Option<PathBuf> = None;
+    let mut passphrase_file: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = PathBuf::from(args.next().ok_or("--data-dir needs a path")?),
             "--bundle" => bundle = Some(PathBuf::from(args.next().ok_or("--bundle needs a path")?)),
+            "--passphrase-file" => {
+                passphrase_file = Some(PathBuf::from(
+                    args.next().ok_or("--passphrase-file needs a path")?,
+                ))
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
     let bundle = bundle.ok_or("--bundle is required")?;
-    let manifest = restore_bundle(&bundle, &data_dir, false).map_err(|error| error.to_string())?;
+    let audit_key = match passphrase_file {
+        Some(passphrase_file) => {
+            let passphrase = Zeroizing::new(
+                std::fs::read_to_string(&passphrase_file).map_err(|error| error.to_string())?,
+            );
+            let passphrase = passphrase.trim_end_matches(['\n', '\r']).as_bytes();
+            let store = Store::open(bundle.join("vault.db"))
+                .map_err(|error| format!("open bundle vault: {error}"))?;
+            let vault = store
+                .unlock(passphrase)
+                .map_err(|_| "authentication failed".to_owned())?;
+            Some(store.audit_key(&vault).map_err(|error| error.to_string())?)
+        }
+        None => None,
+    };
+    let manifest = match audit_key.as_ref() {
+        Some(audit_key) => restore_bundle_with_key(&bundle, &data_dir, false, audit_key)
+            .map_err(|error| error.to_string())?,
+        None => restore_bundle(&bundle, &data_dir, false).map_err(|error| error.to_string())?,
+    };
     println!(
         "restored vault {} at audit head {:?} {}",
         manifest.vault_id, manifest.audit_head_seq, manifest.audit_head_hash

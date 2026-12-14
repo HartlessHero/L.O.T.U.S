@@ -28,7 +28,7 @@ It is built for the case where one person runs several agents and needs to give
 them access to real systems without putting passwords in prompts, environment
 files, or an agent framework's memory.
 
-**Status: v0.12.0.** The suite contains 110 tests; formatting and clippy are
+**Status: v0.12.0.** The suite contains 119 tests; formatting and clippy are
 clean. The daemon is a source build; the last
 signed release was 0.10.7. This code has not had an external security audit, and
 the off-host audit anchor is still an open design decision.
@@ -57,9 +57,9 @@ the off-host audit anchor is still an open design decision.
   `list_credentials`, `request_credential`, and `redeem_credential`; key
   material stays inside the broker process.
 - **A tamper-evident local audit trail.** Every request, denial, issue, redeem,
-  enrollment, and revocation is appended to a hash-chained, signed audit log
-  before the action takes effect. The local chain is not a substitute for an
-  off-host anchor; that work is still open.
+  enrollment, and revocation is appended to a hash-chained, signed, encrypted
+  audit log before the action takes effect. The local chain is not a substitute
+  for an off-host anchor; that work is still open.
 
 ## How it works
 
@@ -182,6 +182,11 @@ enrollment and unlock flow.
 - A disabled or revoked agent is refused by every agent route. Removing an
   agent from a group prevents future unlocks, but does not retroactively revoke
   an already-issued grant.
+- Audit event bodies are encrypted per record at rest. The audit key is sealed
+  under the vault key and dropped on lock; new backups and exported bundles
+  contain ciphertext, while sequence numbers, hashes and checkpoint metadata
+  remain visible. Older plaintext backups remain sensitive. The verifier needs
+  the audit key or the vault passphrase.
 - This is not a hardware-backed vault. A compromised host with the vault
   unlocked can read what the daemon can read. The off-host audit anchor is not
   implemented, so a whole trailing audit segment deletion is not detected by a
