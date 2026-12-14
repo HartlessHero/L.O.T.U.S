@@ -32,9 +32,9 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   it no longer changes an arbitrary directory such as `/tmp`.
 - New access rules are brokered by default: group apply, direct grants and
   enrollment create `allow_redeem = false` policies. Plaintext requires an
-  explicit **Allow plaintext redemption** setting; existing legacy policies
-  remain plaintext until changed. Agents whose rules have no brokered path show
-  a key badge in the client list.
+  explicit **Allow plaintext redemption** setting; legacy policies are migrated
+  on the next unlock. Agents whose rules have no brokered path show a key badge
+  in the client list.
 - On unlock, legacy policy bodies that predate `allow_redeem` are rewritten to
   brokered access in one transaction. The migration is idempotent, leaves an
   explicit plaintext opt-in untouched, bumps the policy version, and writes a
