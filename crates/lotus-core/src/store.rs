@@ -45,6 +45,13 @@ fn allow_redeem_for_legacy_policy() -> bool {
     true
 }
 
+#[derive(Debug)]
+struct LegacyPolicyMigration {
+    id: String,
+    version: u32,
+    blob: Vec<u8>,
+}
+
 /// A named bundle of credentials and the agents it is applied to.
 #[derive(Debug, Clone, Serialize)]
 pub struct Group {
@@ -1970,6 +1977,97 @@ impl Store {
         Ok(policies)
     }
 
+    /// Count policy bodies that predate the `allow_redeem` field. The count is
+    /// used to audit the migration before any row changes; a legacy body is
+    /// identified by the field's absence, not by its defaulted value.
+    pub fn legacy_policy_count(&self, vault: &VaultKey) -> Result<usize, StoreError> {
+        Ok(self.legacy_policy_migrations(vault)?.len())
+    }
+
+    /// Rewrite legacy policy bodies so their stored `allow_redeem` is false.
+    /// The migration is idempotent: bodies that already carry the field are
+    /// left untouched, including an explicit plaintext opt-in.
+    pub fn migrate_legacy_policies(&mut self, vault: &VaultKey) -> Result<usize, StoreError> {
+        let migrations = self.legacy_policy_migrations(vault)?;
+        if migrations.is_empty() {
+            return Ok(0);
+        }
+        let now = now_rfc3339()?;
+        let transaction = self.conn.transaction()?;
+        for migration in &migrations {
+            transaction.execute(
+                "UPDATE policies SET version = ?1, updated_at = ?2, blob = ?3 WHERE id = ?4",
+                params![
+                    i64::from(migration.version),
+                    now,
+                    migration.blob,
+                    migration.id
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(migrations.len())
+    }
+
+    fn legacy_policy_migrations(
+        &self,
+        vault: &VaultKey,
+    ) -> Result<Vec<LegacyPolicyMigration>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, mode, high_risk, version, blob FROM policies")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+            ))
+        })?;
+        let mut migrations = Vec::new();
+        for row in rows {
+            let (id, mode, high_risk, version, blob) = row?;
+            let clear_mode =
+                GrantMode::parse(&mode).map_err(|_| StoreError::Corrupt("policy mode"))?;
+            let clear_high_risk = high_risk != 0;
+            let text =
+                std::str::from_utf8(&blob).map_err(|_| StoreError::Corrupt("policy blob"))?;
+            let envelope = Envelope::parse(text)?;
+            let envelope = match envelope {
+                Envelope::Aead(envelope) => envelope,
+                _ => return Err(StoreError::Corrupt("wrong policy envelope")),
+            };
+            let plaintext = open_secret(vault, POLICY_AAD, &envelope)?;
+            let value: serde_json::Value = serde_json::from_slice(&plaintext)?;
+            let Some(object) = value.as_object() else {
+                return Err(StoreError::Corrupt("policy body"));
+            };
+            if object.contains_key("allow_redeem") {
+                continue;
+            }
+            let body: PolicyBody = serde_json::from_value(value)?;
+            if body.mode != clear_mode || body.high_risk != clear_high_risk {
+                return Err(StoreError::Corrupt("policy mode mismatch"));
+            }
+            let body = PolicyBody {
+                allow_redeem: false,
+                ..body
+            };
+            let plaintext = serde_json::to_vec(&body)?;
+            let envelope = seal_secret(vault, POLICY_AAD, &plaintext)?;
+            let version = u32::try_from(version)
+                .map_err(|_| StoreError::Corrupt("policy version"))?
+                .saturating_add(1);
+            migrations.push(LegacyPolicyMigration {
+                id,
+                version,
+                blob: Envelope::Aead(envelope).encode().into_bytes(),
+            });
+        }
+        Ok(migrations)
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn policy_for(
         &self,
@@ -2746,6 +2844,73 @@ mod tests {
         );
         store.delete_agent(&agent.id).unwrap();
         assert_eq!(store.get_agent_season(&agent.id).unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_policy_bodies_migrate_to_brokered() {
+        let (mut store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let key = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("legacy-agent", &key.verifying_key_hex())
+            .expect("agent");
+        let policy = store
+            .set_policy(
+                &vault,
+                &agent.id,
+                &item,
+                GrantMode::Grant,
+                false,
+                true,
+                None,
+            )
+            .expect("policy");
+        let legacy_body = serde_json::json!({"mode": "grant", "high_risk": false});
+        let plaintext = serde_json::to_vec(&legacy_body).expect("legacy body");
+        let envelope = seal_secret(&vault, POLICY_AAD, &plaintext).expect("seal legacy");
+        store
+            .conn
+            .execute(
+                "UPDATE policies SET version = 1, blob = ?1 WHERE id = ?2",
+                params![
+                    Envelope::Aead(envelope).encode().as_bytes(),
+                    policy.id.as_str()
+                ],
+            )
+            .expect("write legacy body");
+
+        assert_eq!(store.legacy_policy_count(&vault).expect("count"), 1);
+        assert_eq!(store.migrate_legacy_policies(&vault).expect("migrate"), 1);
+        let migrated = store
+            .policy_for(&vault, &agent.id, &item)
+            .expect("policy")
+            .expect("present");
+        assert!(!migrated.allow_redeem);
+        assert_eq!(migrated.version, 2);
+        assert_eq!(store.legacy_policy_count(&vault).expect("count"), 0);
+        assert_eq!(
+            store.migrate_legacy_policies(&vault).expect("idempotent"),
+            0
+        );
+
+        let explicit_item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("explicit item");
+        store
+            .set_policy(
+                &vault,
+                &agent.id,
+                &explicit_item,
+                GrantMode::Grant,
+                false,
+                true,
+                None,
+            )
+            .expect("explicit policy");
+        assert_eq!(store.legacy_policy_count(&vault).expect("count"), 0);
+        assert_eq!(store.migrate_legacy_policies(&vault).expect("no-op"), 0);
     }
 
     #[test]

@@ -670,6 +670,7 @@ async fn unlock(
         .map_err(|error| internal(&error))?;
     let mut audit = open_audit(&inner.data_dir, audit_key)?;
     audit_event(&mut audit, "vault.unlock", Decision::Allow, None, None)?;
+    migrate_legacy_policies_at_unlock(&mut audit, &mut inner.store, &vault)?;
 
     let token = random_token(32);
     let csrf = random_token(32);
@@ -753,6 +754,7 @@ async fn recover(
         Some("recovery_phrase"),
         None,
     )?;
+    migrate_legacy_policies_at_unlock(&mut audit, &mut inner.store, &vault)?;
 
     let token = random_token(32);
     let csrf = random_token(32);
@@ -3164,6 +3166,12 @@ async fn agent_unlock(
             .map_err(|error| internal(&error))?;
         inner.audit = Some(open_audit(&inner.data_dir, audit_key)?);
     }
+    let mut audit = inner
+        .audit
+        .take()
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit unavailable"))?;
+    migrate_legacy_policies_at_unlock(&mut audit, &mut inner.store, &vault)?;
+    inner.audit = Some(audit);
     inner.signing_key = Some(signing_key);
     inner.vault = Some(vault);
     inner.last_activity = Instant::now();
@@ -4903,6 +4911,38 @@ fn audit_event(
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit failed")
     })?;
     Ok(())
+}
+
+fn migrate_legacy_policies_at_unlock(
+    audit: &mut AuditLog,
+    store: &mut Store,
+    vault: &VaultKey,
+) -> Result<usize, ApiError> {
+    let count = store
+        .legacy_policy_count(vault)
+        .map_err(|error| internal(&error))?;
+    if count == 0 {
+        return Ok(0);
+    }
+    // Audit the intent before rewriting policy bodies. The mutex is held for
+    // the count and the migration, so the audit count and the effect match.
+    let event = EventInput::new(
+        ActorType::System,
+        "system:policy-migration",
+        "policy.migrate",
+        Decision::Allow,
+        format!("req:{}", random_token(8)),
+    )
+    .source(Surface::System, None::<String>)
+    .reason("legacy_plaintext")
+    .target(format!("policies:{count}"));
+    audit.append(event).map_err(|error| {
+        eprintln!("audit append failed: {error}");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit failed")
+    })?;
+    store
+        .migrate_legacy_policies(vault)
+        .map_err(|error| internal(&error))
 }
 
 fn open_audit(data_dir: &Path, key: lotus_core::AuditKey) -> Result<AuditLog, ApiError> {

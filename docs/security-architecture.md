@@ -265,7 +265,9 @@ Supporting controls:
 - Policies are deny-by-default **and brokered-by-default**, versioned, and audited. New policies
   created by group apply, direct grants or enrollment set `allow_redeem = false`; plaintext access
   requires an explicit `allow_redeem = true`. A legacy policy without the field remains plaintext
-  for compatibility. The redeem route re-checks the policy, so a grant cannot return a secret for
+  for compatibility until an unlock runs the idempotent migration, which rewrites the body to
+  brokered access, bumps its version and records `policy.migrate`; an explicit plaintext opt-in is
+  left untouched. The redeem route re-checks the policy, so a grant cannot return a secret for
   a brokered policy. Changing policy access requires the GUI.
 - Group membership grants access. The legacy `high_risk` field is metadata only; there is no
   approval queue in v0.12.0.

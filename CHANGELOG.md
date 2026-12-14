@@ -35,6 +35,10 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   explicit **Allow plaintext redemption** setting; existing legacy policies
   remain plaintext until changed. Agents whose rules have no brokered path show
   a key badge in the client list.
+- On unlock, legacy policy bodies that predate `allow_redeem` are rewritten to
+  brokered access in one transaction. The migration is idempotent, leaves an
+  explicit plaintext opt-in untouched, bumps the policy version, and writes a
+  `policy.migrate` audit event before changing the rows.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
   keys, the GUI shows a short verification code and fingerprints, and the Bearer
   approves or denies it. Private keys never leave the agent.
