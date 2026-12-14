@@ -814,6 +814,43 @@
             </div>
             <p class="field-hint">Turning this on generates a private CA and a server certificate automatically. Give the CA to each agent; it pins that CA and connects to the endpoint. The GUI stays on loopback.</p>
           </section>
+          <section class="card">
+            <div class="section-head">
+              <h3>Web GUI access</h3>
+              <span id="gui-pill" class="status-pill">local</span>
+            </div>
+            <p id="gui-summary" class="muted">The GUI is available on this machine only. Enable network access to reach it from another device.</p>
+            <form id="gui-form" class="form-grid">
+              <div class="span-2">
+                <label class="inline" for="gui-enabled">
+                  <input id="gui-enabled" type="checkbox">
+                  Allow the GUI on a network interface
+                </label>
+                <p class="field-hint">Network access requires TLS and a source-IP allowlist. The loopback listener stays available as the recovery path.</p>
+              </div>
+              <div>
+                <label for="gui-bind">Listen address</label>
+                <input id="gui-bind" type="text" placeholder="192.168.3.129">
+                <p class="field-hint">Use a concrete interface address, not 0.0.0.0.</p>
+              </div>
+              <div>
+                <label for="gui-port">Port</label>
+                <input id="gui-port" type="number" min="1" max="65535" value="8710">
+              </div>
+              <div class="span-2">
+                <label for="gui-allowed">Allowed source IPs / CIDRs</label>
+                <textarea id="gui-allowed" rows="3" placeholder="192.168.2.0/24&#10;192.168.3.10"></textarea>
+                <p class="field-hint">One IP or CIDR per line. Loopback is always allowed; a whole-internet CIDR is rejected.</p>
+              </div>
+              <div class="span-2" id="gui-endpoint-row" hidden>
+                <p class="muted">Network endpoint: <code id="gui-endpoint"></code> · <a id="gui-ca-link" href="/api/tls/ca.pem" download="lotus-ca.pem">Download CA certificate</a></p>
+              </div>
+              <div class="form-actions">
+                <button id="gui-save" type="submit">Save GUI access</button>
+                <button id="gui-disable" type="button" class="quiet" hidden>Local only</button>
+              </div>
+            </form>
+          </section>
         </section>
       </div>
     </section>

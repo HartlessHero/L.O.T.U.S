@@ -14,6 +14,7 @@ chrono-tz = "0.10.4"
 getrandom = "0.4.4"
 get_if_addrs = "0.5.3"
 hex = "0.4.3"
+ipnet = "2.11"
 lotus-core = { path = "../lotus-core" }
 nfs = "0.1.0"
 nix = { version = "0.32.0", features = ["mman", "resource", "process"] }

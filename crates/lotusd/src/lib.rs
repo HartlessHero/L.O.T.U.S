@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod backup_target;
+mod gui_access;
 pub mod harden;
 mod tls;
 
@@ -8,11 +9,11 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -300,14 +301,17 @@ struct Inner {
     canary_alerts: u64,
     tls_bind: Option<SocketAddr>,
     tls_handle: Option<axum_server::Handle>,
+    gui_network_handle: Option<axum_server::Handle>,
     backup_running: bool,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Mutex<Inner>>,
-    allowed_hosts: Arc<Vec<String>>,
-    allowed_origins: Arc<Vec<String>>,
+    allowed_hosts: Arc<RwLock<Vec<String>>>,
+    allowed_origins: Arc<RwLock<Vec<String>>>,
+    gui_access: Arc<RwLock<gui_access::GuiAccess>>,
+    local_bind: SocketAddr,
     exec_socket: Arc<PathBuf>,
     internal_token: Arc<String>,
 }
@@ -315,7 +319,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config) -> Result<Self, String> {
         if !config.bind.ip().is_loopback() {
-            return Err("the GUI listener must bind to loopback".into());
+            return Err("the local GUI listener must bind to loopback".into());
         }
         std::fs::create_dir_all(&config.data_dir).map_err(|error| error.to_string())?;
         #[cfg(unix)]
@@ -327,19 +331,8 @@ impl AppState {
         let store =
             Store::open(config.data_dir.join("vault.db")).map_err(|error| error.to_string())?;
         let initialized = store.is_initialized().map_err(|error| error.to_string())?;
-        let port = config.bind.port();
-        let allowed_hosts = vec![
-            format!("127.0.0.1:{port}"),
-            format!("localhost:{port}"),
-            format!("[::1]:{port}"),
-            "127.0.0.1".to_owned(),
-            "localhost".to_owned(),
-            "[::1]".to_owned(),
-        ];
-        let allowed_origins = vec![
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-        ];
+        let gui = gui_access::load(&config.data_dir, config.bind);
+        let (allowed_hosts, allowed_origins) = gui_host_lists(&gui, config.bind);
         let exec_socket = config.exec_socket.clone();
 
         Ok(Self {
@@ -360,13 +353,47 @@ impl AppState {
                 canary_alerts: 0,
                 tls_bind: None,
                 tls_handle: None,
+                gui_network_handle: None,
                 backup_running: false,
             })),
-            allowed_hosts: Arc::new(allowed_hosts),
-            allowed_origins: Arc::new(allowed_origins),
+            allowed_hosts: Arc::new(RwLock::new(allowed_hosts)),
+            allowed_origins: Arc::new(RwLock::new(allowed_origins)),
+            gui_access: Arc::new(RwLock::new(gui)),
+            local_bind: config.bind,
             exec_socket: Arc::new(exec_socket),
             internal_token: Arc::new(random_token(32)),
         })
+    }
+
+    pub fn gui_access(&self) -> gui_access::GuiAccess {
+        self.gui_access
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_gui_access(&self, access: gui_access::GuiAccess) {
+        let (hosts, origins) = gui_host_lists(&access, self.local_bind);
+        *self
+            .allowed_hosts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hosts;
+        *self
+            .allowed_origins
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = origins;
+        *self
+            .gui_access
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = access;
+    }
+
+    pub fn local_bind(&self) -> SocketAddr {
+        self.local_bind
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.lock_inner().data_dir.clone()
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
@@ -378,6 +405,73 @@ impl AppState {
     pub fn idle_seconds(&self) -> u64 {
         self.lock_inner().idle.as_secs()
     }
+}
+
+fn gui_host_lists(
+    access: &gui_access::GuiAccess,
+    local_bind: SocketAddr,
+) -> (Vec<String>, Vec<String>) {
+    use std::net::IpAddr;
+
+    let mut names: Vec<String> = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "[::1]".to_owned(),
+    ];
+    let mut addresses: Vec<IpAddr> = vec![
+        "127.0.0.1".parse().expect("loopback IPv4"),
+        "::1".parse().expect("loopback IPv6"),
+    ];
+    if let Ok(interfaces) = get_if_addrs::get_if_addrs() {
+        addresses.extend(interfaces.into_iter().map(|interface| interface.addr.ip()));
+    }
+    if !access.bind.ip().is_unspecified() {
+        addresses.push(access.bind.ip());
+    }
+    addresses.sort();
+    addresses.dedup();
+    for address in addresses {
+        names.push(address.to_string());
+    }
+    if let Ok(hostname) = fs::read_to_string("/etc/hostname")
+        && !hostname.trim().is_empty()
+    {
+        names.push(hostname.trim().to_owned());
+    }
+    if let Ok(extra) = std::env::var("LOTUS_TLS_NAMES") {
+        names.extend(
+            extra
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    names.sort();
+    names.dedup();
+
+    let mut ports = vec![local_bind.port()];
+    if access.enabled {
+        ports.push(access.bind.port());
+    }
+    ports.sort_unstable();
+    ports.dedup();
+
+    let mut hosts = Vec::new();
+    let mut origins = Vec::new();
+    for port in ports {
+        for name in &names {
+            hosts.push(format!("{name}:{port}"));
+            origins.push(format!("http://{name}:{port}"));
+            origins.push(format!("https://{name}:{port}"));
+        }
+        hosts.extend(names.iter().cloned());
+    }
+    hosts.sort();
+    hosts.dedup();
+    origins.sort();
+    origins.dedup();
+    (hosts, origins)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -400,6 +494,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tls/enable", post(enable_tls))
         .route("/api/tls/disable", post(disable_tls))
         .route("/api/tls/ca.pem", get(tls_ca))
+        .route("/api/gui", get(gui_status).post(update_gui))
         .route("/api/items", get(list_items).post(create_item))
         .route("/api/items/{id}", post(update_item))
         .route("/api/items/{id}/delete", post(delete_item))
@@ -453,12 +548,32 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn security_headers(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if let Some(peer) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
+        let access = state
+            .gui_access
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !access.permits(peer.0.ip()) {
+            return (StatusCode::FORBIDDEN, "source address not allowed").into_response();
+        }
+    }
+    // HTTP/2 carries :authority rather than a Host header. Accept either so
+    // the TLS network GUI and the loopback HTTP GUI use the same host gate.
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| request.uri().authority().map(ToString::to_string))
         .unwrap_or_default();
-    if !state.allowed_hosts.iter().any(|allowed| allowed == host) {
+    if !state
+        .allowed_hosts
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|allowed| allowed == &host)
+    {
         return (StatusCode::BAD_REQUEST, "bad host").into_response();
     }
 
@@ -1331,6 +1446,171 @@ async fn tls_ca(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
         HeaderValue::from_static("attachment; filename=\"lotus-ca.pem\""),
     );
     Ok(response)
+}
+
+#[derive(Deserialize)]
+struct GuiRequest {
+    enabled: bool,
+    #[serde(default)]
+    bind: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    allowed_ips: Vec<String>,
+}
+
+async fn gui_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let inner = state.lock_inner();
+    check_session(&inner, &headers, &state, false)?;
+    let ca_available = inner.data_dir.join("tls").join("ca.pem").exists();
+    drop(inner);
+    let access = state.gui_access();
+    Ok(Json(json!({
+        "enabled": access.enabled,
+        "bind": access.bind.to_string(),
+        "allowed_ips": access.allowed_strings(),
+        "endpoint": access.endpoint(),
+        "ca_available": ca_available,
+        "ca_url": "/api/tls/ca.pem",
+        "local_bind": state.local_bind().to_string(),
+    }))
+    .into_response())
+}
+
+async fn update_gui(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GuiRequest>,
+) -> Result<Response, ApiError> {
+    {
+        let mut inner = state.lock_inner();
+        maybe_autolock(&mut inner);
+        check_session(&inner, &headers, &state, true)?;
+        inner.last_activity = Instant::now();
+    }
+
+    let previous = state.gui_access();
+    let data_dir = state.data_dir();
+    let port = request.port.unwrap_or_else(|| state.local_bind().port());
+
+    if !request.enabled {
+        if let Some(handle) = state.lock_inner().gui_network_handle.take() {
+            handle.graceful_shutdown(Some(Duration::from_secs(2)));
+        }
+        let access = gui_access::GuiAccess {
+            enabled: false,
+            bind: previous.bind,
+            allowed: gui_access::parse_allowed(&[])
+                .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?,
+        };
+        state.set_gui_access(access.clone());
+        gui_access::save(&data_dir, &access)
+            .map_err(|error| api_error_owned(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        let mut inner = state.lock_inner();
+        audit_optional(
+            &mut inner,
+            "config.change",
+            Decision::Allow,
+            Some("gui"),
+            Some("gui:local-only".to_owned()),
+        )?;
+        return Ok(Json(json!({
+            "enabled": false,
+            "bind": access.bind.to_string(),
+            "allowed_ips": access.allowed_strings(),
+            "endpoint": Value::Null,
+        }))
+        .into_response());
+    }
+
+    let bind = gui_access::parse_bind(request.bind.as_deref().unwrap_or(""), port)
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    let allowed = gui_access::parse_allowed(&request.allowed_ips)
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    gui_access::validate(true, bind, &allowed)
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+
+    if let Some(handle) = state.lock_inner().gui_network_handle.take() {
+        handle.graceful_shutdown(Some(Duration::from_secs(2)));
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let next = gui_access::GuiAccess {
+        enabled: true,
+        bind,
+        allowed,
+    };
+    state.set_gui_access(next.clone());
+    let handle = match start_network_gui(&state, bind).await {
+        Ok(handle) => handle,
+        Err(error) => {
+            state.set_gui_access(previous.clone());
+            if previous.enabled
+                && let Ok(handle) = start_network_gui(&state, previous.bind).await
+            {
+                state.lock_inner().gui_network_handle = Some(handle);
+            }
+            return Err(internal(&error));
+        }
+    };
+    state.lock_inner().gui_network_handle = Some(handle);
+    if let Err(error) = gui_access::save(&data_dir, &next) {
+        if let Some(handle) = state.lock_inner().gui_network_handle.take() {
+            handle.graceful_shutdown(Some(Duration::from_secs(2)));
+        }
+        state.set_gui_access(previous.clone());
+        return Err(internal(&error));
+    }
+    let mut inner = state.lock_inner();
+    audit_optional(
+        &mut inner,
+        "config.change",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("gui:{bind}")),
+    )?;
+    Ok(Json(json!({
+        "enabled": true,
+        "bind": bind.to_string(),
+        "allowed_ips": next.allowed_strings(),
+        "endpoint": next.endpoint(),
+        "ca_url": "/api/tls/ca.pem",
+    }))
+    .into_response())
+}
+
+async fn start_network_gui(
+    state: &AppState,
+    bind: SocketAddr,
+) -> Result<axum_server::Handle, String> {
+    if bind.ip().is_loopback() || bind.ip().is_unspecified() {
+        return Err("network GUI requires a concrete, non-loopback address".to_owned());
+    }
+    let material = tls::ensure_material(&state.data_dir(), true)?;
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+        &material.cert_path,
+        &material.key_path,
+    )
+    .await
+    .map_err(|error| format!("GUI TLS config: {error}"))?;
+    let listener =
+        std::net::TcpListener::bind(bind).map_err(|error| format!("GUI bind {bind}: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("GUI listener: {error}"))?;
+    let handle = axum_server::Handle::new();
+    let server = axum_server::from_tcp_rustls(listener, tls)
+        .handle(handle.clone())
+        .serve(router(state.clone()).into_make_service_with_connect_info::<SocketAddr>());
+    tokio::spawn(async move {
+        if let Err(error) = server.await {
+            eprintln!("network GUI listener stopped: {error}");
+        }
+    });
+    Ok(handle)
 }
 
 async fn start_tls_listener(
@@ -5728,6 +6008,8 @@ fn origin_allowed(headers: &HeaderMap, state: &AppState, required: bool) -> bool
     {
         Some(origin) => state
             .allowed_origins
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .any(|allowed| allowed == origin),
         None => !required,
@@ -5981,6 +6263,17 @@ pub async fn run(config: Config) -> Result<(), String> {
         }
     }
 
+    let initial_gui = state.gui_access();
+    if initial_gui.enabled {
+        match start_network_gui(&state, initial_gui.bind).await {
+            Ok(handle) => {
+                state.lock_inner().gui_network_handle = Some(handle);
+                eprintln!("network GUI listening on https://{}", initial_gui.bind);
+            }
+            Err(error) => eprintln!("network GUI listener failed to start: {error}"),
+        }
+    }
+
     let signal_state = state.clone();
     tokio::spawn(async move {
         let Ok(mut signal) =
@@ -5994,9 +6287,12 @@ pub async fn run(config: Config) -> Result<(), String> {
         }
     });
 
-    axum::serve(listener, app)
-        .await
-        .map_err(|error| error.to_string())
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -9030,5 +9326,30 @@ mod tests {
         assert!(private_key.ends_with("-----END OPENSSH PRIVATE KEY-----\n"));
         assert!(public_key.starts_with("ssh-ed25519 "));
         assert!(public_key.ends_with(" lotus-bearer"));
+    }
+}
+
+#[cfg(test)]
+mod gui_host_tests {
+    use super::*;
+
+    #[test]
+    fn network_bind_is_in_the_host_and_origin_allowlists() {
+        let access = gui_access::GuiAccess {
+            enabled: true,
+            bind: "192.168.2.153:8901".parse().expect("bind"),
+            allowed: gui_access::parse_allowed(&["192.168.2.0/24".to_owned()]).expect("acl"),
+        };
+        let (hosts, origins) = gui_host_lists(&access, "127.0.0.1:8901".parse().expect("local"));
+        assert!(
+            hosts.iter().any(|host| host == "192.168.2.153:8901"),
+            "{hosts:?}"
+        );
+        assert!(
+            origins
+                .iter()
+                .any(|origin| origin == "https://192.168.2.153:8901"),
+            "{origins:?}"
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Lotus Bearer build plan
 
-Status: plan, 2026-12-14. M0–M9 are implemented. The contract is
+Status: plan, 2026-12-14. M0–M10 are implemented. The contract is
 [`security-architecture.md`](security-architecture.md). Code that cannot satisfy an invariant
 there does not ship. This document is the order of work, the crate boundaries, the schema, and
 the gates that prove each step.
@@ -24,6 +24,7 @@ scoped, time-bound grants that are written to a tamper-evident audit log before 
 | M7 | Backup, restore, recovery key | Counter and audit-head rollback refused |
 | M8 | Hardening and signed release | Sandbox, mlock, static binary, reproducible build, SBOM |
 | M9 | Assets and target-based authorization | Host, network and URL assets; many-to-many alignment; environment asset intersection; Brokered SSH and HTTP by `asset_id` |
+| M10 | TLS network GUI and audit bloom | Optional non-loopback GUI listener with source-IP allowlist, runtime start/stop, Activity bloom |
 
 Each step lands on `main` with its tests and a CHANGELOG entry. No step starts before the
 previous gate is green.

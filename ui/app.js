@@ -18,6 +18,7 @@ const state = {
   eventNextBefore: null,
   eventView: localStorage.getItem("lotus.eventView") === "list" ? "list" : "bloom",
   tls: null,
+  gui: null,
   selected: null,
   selectedEnvironment: null,
   status: null,
@@ -318,6 +319,7 @@ async function refreshStatus() {
     await loadItems();
     await loadManagement();
     await loadTlsStatus();
+    await loadGuiStatus();
   }
   return status;
 }
@@ -880,6 +882,97 @@ async function setTls(enabled) {
     await api(enabled ? "/api/tls/enable" : "/api/tls/disable", { method: "POST" });
     await loadTlsStatus();
     message(enabled ? "Remote access is on. Download the CA for each agent." : "Remote access is off.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+}
+
+async function loadGuiStatus() {
+  try {
+    state.gui = await api("/api/gui");
+    renderGui();
+  } catch (error) {
+    state.gui = null;
+    renderGui();
+  }
+}
+
+function guiHostOnly(value) {
+  const text = String(value || "").trim();
+  if (text.startsWith("[")) {
+    const close = text.indexOf("]");
+    return close > 0 ? text.slice(0, close + 1) : text;
+  }
+  const match = /^(.*):(\d+)$/.exec(text);
+  return match ? match[1] : text;
+}
+
+function guiPortOf(value) {
+  const text = String(value || "").trim();
+  const match = /:(\d+)$/.exec(text);
+  return match ? Number(match[1]) : 8710;
+}
+
+function renderGui() {
+  const gui = state.gui || { enabled: false, bind: "127.0.0.1:8710", allowed_ips: [] };
+  const enabled = Boolean(gui.enabled);
+  const pill = el("gui-pill");
+  if (pill) {
+    pill.textContent = enabled ? "network" : "local";
+    pill.className = `status-pill ${enabled ? "active" : "disabled"}`;
+  }
+  const summary = el("gui-summary");
+  if (summary) {
+    summary.textContent = enabled
+      ? "The GUI is available on the network endpoint below. Only sources in the IP allowlist can connect."
+      : "The GUI is available on this machine only. Enable network access to reach it from another device.";
+  }
+  const checkbox = el("gui-enabled");
+  if (checkbox) checkbox.checked = enabled;
+  const bind = el("gui-bind");
+  if (bind) {
+    const host = guiHostOnly(gui.bind || gui.local_bind || "127.0.0.1:8710");
+    bind.value = host === "127.0.0.1" || host === "[::1]" ? "" : host;
+  }
+  const port = el("gui-port");
+  if (port) port.value = String(guiPortOf(gui.bind || gui.local_bind || "127.0.0.1:8710"));
+  const allowed = el("gui-allowed");
+  if (allowed) {
+    allowed.value = (gui.allowed_ips || [])
+      .filter((entry) => entry !== "127.0.0.1/32" && entry !== "::1/128")
+      .join("\n");
+  }
+  const endpointRow = el("gui-endpoint-row");
+  if (endpointRow) endpointRow.hidden = !enabled;
+  const endpoint = el("gui-endpoint");
+  if (endpoint) endpoint.textContent = gui.endpoint || "";
+  const disable = el("gui-disable");
+  if (disable) disable.hidden = !enabled;
+}
+
+async function saveGui(enabled) {
+  const allowedIps = el("gui-allowed")
+    .value.split(/[\n,]/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const payload = {
+    enabled: Boolean(enabled),
+    bind: el("gui-bind").value.trim(),
+    port: Number(el("gui-port").value) || 8710,
+    allowed_ips: allowedIps,
+  };
+  try {
+    const result = await api("/api/gui", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.gui = result;
+    renderGui();
+    message(
+      result.enabled
+        ? `Network GUI enabled at ${result.endpoint}. Install the CA certificate on the device you use.`
+        : "Web GUI is local only.",
+    );
   } catch (error) {
     message(error.message, "error");
   }
@@ -4344,6 +4437,14 @@ el("enrollment-done").addEventListener("click", () => {
 
 el("tls-enable").addEventListener("click", () => setTls(true));
 el("tls-disable").addEventListener("click", () => setTls(false));
+el("gui-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveGui(el("gui-enabled").checked);
+});
+el("gui-disable").addEventListener("click", () => {
+  el("gui-enabled").checked = false;
+  saveGui(false);
+});
 
 el("backup-kind").addEventListener("change", toggleBackupFields);
 el("backup-frequency").addEventListener("change", toggleBackupFields);

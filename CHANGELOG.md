@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.16.0 — 2026-12-14
+
+Network GUI access and audit bloom.
+
+- **Optional TLS network GUI.** Settings can now start a second GUI listener on
+  one concrete, non-loopback interface address. It always uses the generated
+  Lotus CA and TLS leaf; the existing loopback listener remains available as
+  the recovery path.
+- **Source-IP allowlist.** Every request to the network GUI is checked against
+  an IP/CIDR allowlist at the HTTP middleware, before host, origin, CSRF or
+  session checks. Loopback is always allowed; whole-internet CIDRs are
+  rejected.
+- **Runtime lifecycle.** Enabling, changing or disabling the network GUI
+  starts or stops the second listener without restarting `lotusd` or locking
+  the vault. Settings persist in `gui.json` under the data directory.
+- **Activity bloom.** The Activity tab defaults to a canvas bloom: one petal
+  per agent or host path, longer gold host petals, red denied paths, a slowly
+  turning field, and an admin stem to `localhost`. The full event list remains
+  one toggle away and retains paging and hover details.
+- 144 tests pass; formatting and clippy are clean.
+
 ## 0.15.0 — 2026-12-14
 
 Target-based authorization: assets, asset groups and brokered HTTP targets.
