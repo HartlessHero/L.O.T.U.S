@@ -1,13 +1,11 @@
 <p align="center">
-  <img src="docs/assets/logo-lockup-v2.png" alt="Lotus Bearer" width="280">
+  <img src="docs/banner.png" alt="Lotus Bearer — let only the user see" width="100%">
 </p>
 
-<h1 align="center">Lotus Bearer</h1>
-
-<p align="center"><strong>Let only the user see.</strong></p>
-
 <p align="center">
-  A quantum-resistant password broker and vault for agents.
+  A quantum-resistant password vault and broker for AI agents. Credentials stay
+  encrypted on a host you control; agents receive scoped, one-use grants and
+  brokered access to the assets you authorize — never the secrets themselves.
 </p>
 
 > **Pre-release — not for production.** Lotus Bearer is under active development
