@@ -276,8 +276,14 @@ Supporting controls:
   selects `brokered`, `plaintext` or `inherit`; an agent selects `inherit`, `brokered` or
   `plaintext`. An explicit agent override wins; otherwise any brokered group wins over a
   plaintext one. The policy's `allow_redeem` must still permit redemption, so these modes can
-  restrict plaintext but never grant it. An agent may also set `unlock_mode = denied`; group
-  membership remains the only way to grant the ML-KEM unlock wrap.
+  restrict plaintext but never grant it. An agent may also set `unlock_mode = allowed` for a
+  direct per-agent ML-KEM wrap, `inherit` for group unlock wraps, or `denied`; group membership
+  is no longer required for an allowed agent.
+- **Group schedules gate group-derived access.** A group may carry the same recurring window,
+  expiry and auto-delete fields as an agent. The schedule gates credentials granted through that
+  group and the group's unlock path; direct agent grants are unaffected. An item reachable through
+  multiple groups is open when any of those groups is open. Group auto-delete removes the group
+  and audits `group.autoprune`; it does not revoke existing policies.
 - Rate limits per agent and per item; repeated denials raise an alert.
 - Canary items: fake credentials that no legitimate workflow needs. Any read is an incident.
 

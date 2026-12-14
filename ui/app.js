@@ -10,6 +10,7 @@ const state = {
   groups: [],
   enrollments: [],
   seasons: [],
+  groupSeasons: [],
   backups: null,
   events: [],
   eventNextBefore: null,
@@ -348,20 +349,23 @@ function renderItems() {
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, seasons, backups, enrollments] = await Promise.all([
-    api("/api/agents"),
-    api("/api/policies"),
-    api("/api/grants"),
-    api("/api/groups"),
-    api("/api/seasons"),
-    api("/api/backups"),
-    api("/api/enrollments"),
-  ]);
+  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments] =
+    await Promise.all([
+      api("/api/agents"),
+      api("/api/policies"),
+      api("/api/grants"),
+      api("/api/groups"),
+      api("/api/seasons"),
+      api("/api/group-seasons"),
+      api("/api/backups"),
+      api("/api/enrollments"),
+    ]);
   state.agents = agents.agents || [];
   state.policies = policies.policies || [];
   state.grants = grants.grants || [];
   state.groups = groups.groups || [];
   state.seasons = seasons.seasons || [];
+  state.groupSeasons = groupSeasons.seasons || [];
   state.backups = backups;
   state.enrollments = enrollments.enrollments || [];
   renderAgents();
@@ -491,12 +495,7 @@ function renderAgents() {
     id.textContent = agent.id.length > 16 ? `${agent.id.slice(0, 16)}…` : agent.id;
     id.title = agent.id;
     identity.append(name, id);
-    if (agentNeedsKeyIcon(agent.id)) {
-      name.append(" ", keyBadgeIcon(agentBrokerProblem(agent.id)));
-    }
-    if (agentHasTimeLock(agent.id)) {
-      name.append(" ", timeLockBadgeIcon(`Time-locked: ${agentSchedule(agent.id)?.summary || "access schedule"}`));
-    }
+    name.append(" ", badgeStrip(agentBadgeStates(agent)));
     const status = document.createElement("span");
     status.className = `status-pill ${agent.status}`;
     status.textContent = agent.status;
@@ -761,8 +760,9 @@ function groupsForAgent(agentId) {
 function agentCanUnlock(agentId) {
   const agent = agentById(agentId);
   return (
-    agent?.unlock_mode !== "denied" &&
-    groupsForAgent(agentId).some((group) => group.can_unlock)
+    agent?.unlock_mode === "allowed" ||
+    (agent?.unlock_mode !== "denied" &&
+      groupsForAgent(agentId).some((group) => group.can_unlock))
   );
 }
 
@@ -770,12 +770,41 @@ function agentSchedule(agentId) {
   return state.seasons.find((entry) => entry.agent_id === agentId) || null;
 }
 
-function agentHasTimeLock(agentId) {
-  const season = agentSchedule(agentId);
+function groupSchedule(groupId) {
+  return state.groupSeasons.find((entry) => entry.group_id === groupId) || null;
+}
+
+function groupHasTimeLock(groupId) {
+  const season = groupSchedule(groupId);
   return Boolean(
     season &&
       (season.mode === "window" || season.expires_at || season.auto_delete_at),
   );
+}
+
+function agentHasTimeLock(agentId) {
+  const season = agentSchedule(agentId);
+  if (
+    season &&
+    (season.mode === "window" || season.expires_at || season.auto_delete_at)
+  ) {
+    return true;
+  }
+  return groupsForAgent(agentId).some((group) => groupHasTimeLock(group.id));
+}
+
+function agentTimeLockTitle(agentId) {
+  const season = agentSchedule(agentId);
+  if (
+    season &&
+    (season.mode === "window" || season.expires_at || season.auto_delete_at)
+  ) {
+    return `Time-locked: ${season.summary}`;
+  }
+  const group = groupsForAgent(agentId).find((entry) => groupHasTimeLock(entry.id));
+  return group
+    ? `Time-locked by group ${group.name}: ${groupSchedule(group.id)?.summary || "access schedule"}`
+    : "Time-locked";
 }
 
 function directItemsForAgent(agentId) {
@@ -845,6 +874,97 @@ function timeLockBadgeIcon(titleText = "Time-locked") {
   title.textContent = titleText;
   svg.append(title, shackle, face, hands);
   return svg;
+}
+
+function plaintextBadgeIcon(titleText = "Plaintext reveal") {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "tree-icon plaintext-icon");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", titleText);
+  const outline = document.createElementNS(namespace, "path");
+  outline.setAttribute("d", "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z");
+  const pupil = document.createElementNS(namespace, "circle");
+  pupil.setAttribute("cx", "12");
+  pupil.setAttribute("cy", "12");
+  pupil.setAttribute("r", "3");
+  const title = document.createElementNS(namespace, "title");
+  title.textContent = titleText;
+  svg.append(title, outline, pupil);
+  return svg;
+}
+
+function stateBadge(kind, active, label) {
+  const badge = document.createElement("span");
+  badge.className = `state-badge ${kind}${active ? " active" : ""}`;
+  badge.title = `${label}: ${active ? "active" : "inactive"}`;
+  let icon;
+  if (kind === "time") icon = timeLockBadgeIcon(label);
+  else if (kind === "unlock") icon = unlockBadgeIcon();
+  else if (kind === "brokered") icon = keyBadgeIcon(label);
+  else icon = plaintextBadgeIcon(label);
+  icon.setAttribute("aria-label", `${label}: ${active ? "active" : "inactive"}`);
+  badge.append(icon);
+  return badge;
+}
+
+function badgeStrip(states) {
+  const strip = document.createElement("span");
+  strip.className = "state-badges";
+  for (const state of states) {
+    strip.append(stateBadge(state.kind, state.active, state.label));
+  }
+  return strip;
+}
+
+function agentDisclosureState(agent) {
+  if (agent.access_mode === "brokered" || agent.access_mode === "plaintext") {
+    return agent.access_mode;
+  }
+  const modes = groupsForAgent(agent.id)
+    .map((group) => groupAccessModeValue(group))
+    .filter((mode) => mode === "brokered" || mode === "plaintext");
+  if (modes.includes("brokered")) return "brokered";
+  return modes.includes("plaintext") ? "plaintext" : "inherit";
+}
+
+function agentBadgeStates(agent) {
+  const disclosure = agentDisclosureState(agent);
+  return [
+    {
+      kind: "time",
+      active: agentHasTimeLock(agent.id),
+      label: agentHasTimeLock(agent.id) ? agentTimeLockTitle(agent.id) : "Time lock",
+    },
+    {
+      kind: "unlock",
+      active: agentCanUnlock(agent.id),
+      label: "Vault unlock",
+    },
+    { kind: "brokered", active: disclosure === "brokered", label: "Brokered use" },
+    { kind: "plaintext", active: disclosure === "plaintext", label: "Plaintext reveal" },
+  ];
+}
+
+function groupBadgeStates(group) {
+  const disclosure = groupAccessModeValue(group);
+  return [
+    {
+      kind: "time",
+      active: groupHasTimeLock(group.id),
+      label: groupHasTimeLock(group.id)
+        ? `Time-locked: ${groupSchedule(group.id)?.summary || "access schedule"}`
+        : "Time lock",
+    },
+    {
+      kind: "unlock",
+      active: Boolean(group.can_unlock),
+      label: "Vault unlock",
+    },
+    { kind: "brokered", active: disclosure === "brokered", label: "Brokered use" },
+    { kind: "plaintext", active: disclosure === "plaintext", label: "Plaintext reveal" },
+  ];
 }
 
 function itemHasUsePolicy(itemId) {
@@ -1154,9 +1274,15 @@ function renderAgentSheet(agentId) {
   const scheduleSummary = el("agent-schedule-summary");
   if (scheduleSummary) {
     const season = agentSchedule(agentId);
-    scheduleSummary.textContent = season
-      ? `${season.summary} · ${season.active_now ? "open now" : "closed now"}`
-      : "No schedule — always open.";
+    const group = groupsForAgent(agentId).find((entry) => groupHasTimeLock(entry.id));
+    if (season) {
+      scheduleSummary.textContent = `${season.summary} · ${season.active_now ? "open now" : "closed now"}`;
+    } else if (group) {
+      const groupSeason = groupSchedule(group.id);
+      scheduleSummary.textContent = `Group ${group.name}: ${groupSeason?.summary || "access schedule"} · ${groupSeason?.active_now ? "open now" : "closed now"}`;
+    } else {
+      scheduleSummary.textContent = "No schedule — always open.";
+    }
   }
   container.textContent = "";
   container.append(treeList(root));
@@ -1436,14 +1562,7 @@ function renderEnvironment() {
     const direct = directItemsForAgent(agent.id);
     const meta = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
     const card = envCard("agent", agent.id, agent.name, meta, "Drop a credential for direct access");
-    if (agentNeedsKeyIcon(agent.id)) {
-      card.querySelector(".env-card-title")?.append(keyBadgeIcon(agentBrokerProblem(agent.id)));
-    }
-    if (agentHasTimeLock(agent.id)) {
-      card
-        .querySelector(".env-card-title")
-        ?.append(timeLockBadgeIcon(`Time-locked: ${agentSchedule(agent.id)?.summary || "access schedule"}`));
-    }
+    card.querySelector(".env-card-title")?.append(" ", badgeStrip(agentBadgeStates(agent)));
     const editAccess = document.createElement("button");
     editAccess.type = "button";
     editAccess.className = "quiet env-card-action";
@@ -2087,6 +2206,7 @@ function renderGroups() {
     const name = document.createElement("span");
     name.className = "group-name";
     name.textContent = group.name;
+    name.append(" ", badgeStrip(groupBadgeStates(group)));
     top.append(name);
     const meta = document.createElement("span");
     meta.className = "group-meta";
@@ -2208,24 +2328,53 @@ function toggleBackupFields() {
 function renderSeasons() {
   const select = el("season-agent");
   const current = select.value;
-  fillSelect(
-    select,
-    state.agents.filter((agent) => agent.status !== "revoked"),
-    (agent) => `${agent.name} (${agent.status})`,
-  );
+  select.textContent = "";
+  const agents = document.createElement("optgroup");
+  agents.label = "Agents";
+  for (const agent of state.agents.filter((entry) => entry.status !== "revoked")) {
+    const option = document.createElement("option");
+    option.value = `agent:${agent.id}`;
+    option.textContent = `${agent.name} (${agent.status})`;
+    agents.append(option);
+  }
+  select.append(agents);
+  const groups = document.createElement("optgroup");
+  groups.label = "Groups";
+  for (const group of state.groups) {
+    const option = document.createElement("option");
+    option.value = `group:${group.id}`;
+    option.textContent = `${group.name} (group)`;
+    groups.append(option);
+  }
+  select.append(groups);
   if ([...select.options].some((option) => option.value === current)) {
     select.value = current;
   }
 
   const list = el("season-list");
   list.textContent = "";
-  for (const season of state.seasons) {
+  const rows = [
+    ...state.seasons.map((season) => ({
+      scope: "agent",
+      id: season.agent_id,
+      name: season.agent_name,
+      season,
+    })),
+    ...state.groupSeasons.map((season) => ({
+      scope: "group",
+      id: season.group_id,
+      name: `Group · ${season.group_name}`,
+      season,
+    })),
+  ];
+  for (const entry of rows) {
+    const { season } = entry;
     const row = document.createElement("li");
     row.className = "group-row";
     const body = document.createElement("div");
     const name = document.createElement("span");
     name.className = "group-name";
-    name.textContent = season.agent_name;
+    name.textContent = entry.name;
     const meta = document.createElement("span");
     meta.className = "group-meta";
     const stateLabel = season.active_now ? "open now" : "closed now";
@@ -2244,17 +2393,17 @@ function renderSeasons() {
     edit.type = "button";
     edit.className = "quiet";
     edit.textContent = "Edit";
-    edit.addEventListener("click", () => beginSeasonEdit(season.agent_id));
+    edit.addEventListener("click", () => beginSeasonEdit(entry.scope, entry.id));
     const clear = document.createElement("button");
     clear.type = "button";
     clear.className = "danger";
     clear.textContent = "Clear schedule";
-    clear.addEventListener("click", () => clearSeason(season.agent_id, season.agent_name));
+    clear.addEventListener("click", () => clearSeason(entry.scope, entry.id, entry.name));
     actions.append(edit, clear);
     row.append(body, actions);
     list.append(row);
   }
-  el("season-empty").hidden = state.seasons.length > 0;
+  el("season-empty").hidden = rows.length > 0;
 }
 
 function applySeasonToForm(season) {
@@ -2271,10 +2420,13 @@ function applySeasonToForm(season) {
   toggleSeasonWindow();
 }
 
-function beginSeasonEdit(agentId) {
-  const season = state.seasons.find((entry) => entry.agent_id === agentId);
+function beginSeasonEdit(scope, id) {
+  const season =
+    scope === "group"
+      ? state.groupSeasons.find((entry) => entry.group_id === id)
+      : state.seasons.find((entry) => entry.agent_id === id);
   if (!season) return;
-  el("season-agent").value = agentId;
+  el("season-agent").value = `${scope}:${id}`;
   applySeasonToForm(season);
   activateTab("schedules");
   el("season-mode").focus();
@@ -2284,8 +2436,19 @@ function beginAgentSchedule(agentId) {
   if (!agentById(agentId)) return;
   closeAgentSheet();
   resetSeasonForm();
-  el("season-agent").value = agentId;
+  el("season-agent").value = `agent:${agentId}`;
   const season = state.seasons.find((entry) => entry.agent_id === agentId);
+  if (season) applySeasonToForm(season);
+  activateTab("schedules");
+  el("season-mode").focus();
+}
+
+function beginGroupSchedule(groupId) {
+  if (!state.groups.some((group) => group.id === groupId)) return;
+  closeGroupSheet();
+  resetSeasonForm();
+  el("season-agent").value = `group:${groupId}`;
+  const season = state.groupSeasons.find((entry) => entry.group_id === groupId);
   if (season) applySeasonToForm(season);
   activateTab("schedules");
   el("season-mode").focus();
@@ -2328,15 +2491,16 @@ function localInputToIso(value) {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
-async function clearSeason(agentId, agentName) {
-  if (!confirm(`Clear the access schedule for ${agentName}? Access becomes always open.`)) {
+async function clearSeason(scope, id, name) {
+  if (!confirm(`Clear the access schedule for ${name}? Access becomes always open.`)) {
     return;
   }
   try {
-    await api(`/api/agents/${agentId}/season/delete`, { method: "POST" });
+    const path = scope === "group" ? "groups" : "agents";
+    await api(`/api/${path}/${id}/season/delete`, { method: "POST" });
     resetSeasonForm();
     await loadManagement();
-    message("Schedule cleared; the agent is always open.");
+    message(`Schedule cleared; the ${scope} is always open.`);
   } catch (error) {
     message(error.message, "error");
   }
@@ -2377,6 +2541,10 @@ function beginGroupEdit(id, opener = null) {
   el("group-name").value = group.name;
   el("group-unlock").checked = Boolean(group.can_unlock);
   el("group-access-mode").value = groupAccessModeValue(group);
+  const groupSeason = groupSchedule(group.id);
+  el("group-schedule-summary").textContent = groupSeason
+    ? `${groupSeason.summary} · ${groupSeason.active_now ? "open now" : "closed now"}`
+    : "No schedule — always open.";
   el("group-form-title").textContent = "Access group";
   el("group-submit").textContent = "Save and apply access";
   renderGroups();
@@ -2400,6 +2568,7 @@ function resetGroupForm() {
   if (tree) tree.hidden = true;
   const summary = el("group-tree-summary");
   if (summary) summary.textContent = "";
+  el("group-schedule-summary").textContent = "No schedule — always open.";
   renderGroups();
 }
 
@@ -3312,6 +3481,10 @@ document.addEventListener("keydown", (event) => {
 el("group-item-search").addEventListener("input", renderGroups);
 el("group-agent-search").addEventListener("input", renderGroups);
 
+el("group-schedule-edit").addEventListener("click", () => {
+  if (editingGroup) beginGroupSchedule(editingGroup);
+});
+
 el("refresh-events").addEventListener("click", () => {
   loadEvents().catch((error) => message(error.message));
 });
@@ -3363,11 +3536,12 @@ el("season-mode").addEventListener("change", toggleSeasonWindow);
 el("season-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
-  const agentId = el("season-agent").value;
-  if (!agentId) {
-    message("Choose an agent first.");
+  const target = el("season-agent").value;
+  if (!target || !target.includes(":")) {
+    message("Choose an agent or group first.");
     return;
   }
+  const [scope, id] = target.split(":", 2);
   const mode = el("season-mode").value;
   const days = [...document.querySelectorAll("#season-days input:checked")].map(
     (input) => Number(input.value),
@@ -3377,7 +3551,8 @@ el("season-form").addEventListener("submit", async (event) => {
     return;
   }
   try {
-    await api(`/api/agents/${agentId}/season`, {
+    const path = scope === "group" ? "groups" : "agents";
+    await api(`/api/${path}/${id}/season`, {
       method: "POST",
       body: JSON.stringify({
         mode,
@@ -3398,9 +3573,14 @@ el("season-form").addEventListener("submit", async (event) => {
 });
 
 el("season-clear").addEventListener("click", () => {
-  const agentId = el("season-agent").value;
-  const agent = state.agents.find((entry) => entry.id === agentId);
-  if (agentId) clearSeason(agentId, agent ? agent.name : agentId);
+  const target = el("season-agent").value;
+  if (!target || !target.includes(":")) return;
+  const [scope, id] = target.split(":", 2);
+  const name =
+    scope === "group"
+      ? state.groups.find((entry) => entry.id === id)?.name || id
+      : state.agents.find((entry) => entry.id === id)?.name || id;
+  clearSeason(scope, id, name);
 });
 
 el("quick-add-credential").addEventListener("click", () => {

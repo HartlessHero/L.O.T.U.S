@@ -220,6 +220,32 @@ impl Broker {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if group_id.is_none()
+            && let Some(wrap) = groups.get("agent").filter(|wrap| !wrap.is_null())
+        {
+            let ciphertext = hex::decode(wrap["kem_ciphertext"].as_str().ok_or("bad wrap")?)
+                .map_err(|_| "bad KEM ciphertext".to_owned())?;
+            let shared = self
+                .kem_key()?
+                .decapsulate(&ciphertext)
+                .map_err(|error| error.to_string())?;
+            let nonce: [u8; aead::NONCE_LEN] =
+                hex::decode(wrap["nonce"].as_str().ok_or("bad nonce")?)
+                    .map_err(|_| "bad nonce".to_owned())?
+                    .try_into()
+                    .map_err(|_| "bad nonce length".to_owned())?;
+            let wrapped = hex::decode(wrap["ciphertext"].as_str().ok_or("bad ciphertext")?)
+                .map_err(|_| "bad ciphertext".to_owned())?;
+            let aad = format!("lotus-bearer:agent-unlock-wrap:v1:{agent_id}");
+            let agent_key = aead::open(&shared, &nonce, aad.as_bytes(), &wrapped)
+                .map_err(|_| "could not unwrap agent key".to_owned())?;
+            return self.request(
+                "POST",
+                "/agent/unlock",
+                Some(json!({"agent_key": hex::encode(agent_key)})),
+                true,
+            );
+        }
         let chosen = match group_id {
             Some(group_id) => wraps.iter().find(|wrap| wrap["group_id"] == group_id),
             None => wraps.first(),

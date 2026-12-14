@@ -22,7 +22,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "7";
+const SCHEMA_VERSION: &str = "9";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -108,6 +108,13 @@ pub struct AgentUnlockWrap {
     pub ciphertext: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDirectUnlockWrap {
+    pub kem_ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
+
 type AgentRow = (
     String,
     String,
@@ -176,40 +183,16 @@ pub struct Season {
 
 impl Season {
     pub fn allows(&self, now: DateTime<Utc>) -> bool {
-        if let Some(value) = self.expires_at.as_deref() {
-            let Ok(expires) = DateTime::parse_from_rfc3339(value) else {
-                return false;
-            };
-            if now >= expires.with_timezone(&Utc) {
-                return false;
-            }
-        }
-        if let Some(value) = self.auto_delete_at.as_deref() {
-            let Ok(delete_at) = DateTime::parse_from_rfc3339(value) else {
-                return false;
-            };
-            if now >= delete_at.with_timezone(&Utc) {
-                return false;
-            }
-        }
-        if self.mode == SeasonMode::Always {
-            return true;
-        }
-        let Ok(tz) = self.timezone.parse::<Tz>() else {
-            return false;
-        };
-        let local = now.with_timezone(&tz);
-        let weekday = local.format("%u").to_string().parse::<u8>().unwrap_or(0);
-        if weekday == 0 || self.days & (1 << (weekday - 1)) == 0 {
-            return false;
-        }
-        let minute = local.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
-            + local.format("%M").to_string().parse::<u32>().unwrap_or(0);
-        if self.start_minute <= self.end_minute {
-            minute >= self.start_minute && minute <= self.end_minute
-        } else {
-            minute >= self.start_minute || minute <= self.end_minute
-        }
+        schedule_allows(
+            self.mode,
+            self.days,
+            self.start_minute,
+            self.end_minute,
+            &self.timezone,
+            self.expires_at.as_deref(),
+            self.auto_delete_at.as_deref(),
+            now,
+        )
     }
 
     pub fn allows_now(&self) -> bool {
@@ -218,6 +201,91 @@ impl Season {
 
     pub fn valid_timezone(value: &str) -> bool {
         value.parse::<Tz>().is_ok()
+    }
+}
+
+/// A group-scoped access window. It gates credentials granted through this
+/// group and group unlock; direct agent grants are unaffected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSeason {
+    pub group_id: String,
+    pub mode: SeasonMode,
+    pub days: u8,
+    pub start_minute: u32,
+    pub end_minute: u32,
+    pub timezone: String,
+    pub expires_at: Option<String>,
+    pub auto_delete_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl GroupSeason {
+    pub fn allows(&self, now: DateTime<Utc>) -> bool {
+        schedule_allows(
+            self.mode,
+            self.days,
+            self.start_minute,
+            self.end_minute,
+            &self.timezone,
+            self.expires_at.as_deref(),
+            self.auto_delete_at.as_deref(),
+            now,
+        )
+    }
+
+    pub fn allows_now(&self) -> bool {
+        self.allows(Utc::now())
+    }
+
+    pub fn valid_timezone(value: &str) -> bool {
+        value.parse::<Tz>().is_ok()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_allows(
+    mode: SeasonMode,
+    days: u8,
+    start_minute: u32,
+    end_minute: u32,
+    timezone: &str,
+    expires_at: Option<&str>,
+    auto_delete_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    if let Some(value) = expires_at {
+        let Ok(expires) = DateTime::parse_from_rfc3339(value) else {
+            return false;
+        };
+        if now >= expires.with_timezone(&Utc) {
+            return false;
+        }
+    }
+    if let Some(value) = auto_delete_at {
+        let Ok(delete_at) = DateTime::parse_from_rfc3339(value) else {
+            return false;
+        };
+        if now >= delete_at.with_timezone(&Utc) {
+            return false;
+        }
+    }
+    if mode == SeasonMode::Always {
+        return true;
+    }
+    let Ok(tz) = timezone.parse::<Tz>() else {
+        return false;
+    };
+    let local = now.with_timezone(&tz);
+    let weekday = local.format("%u").to_string().parse::<u8>().unwrap_or(0);
+    if weekday == 0 || days & (1 << (weekday - 1)) == 0 {
+        return false;
+    }
+    let minute = local.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
+        + local.format("%M").to_string().parse::<u32>().unwrap_or(0);
+    if start_minute <= end_minute {
+        minute >= start_minute && minute <= end_minute
+    } else {
+        minute >= start_minute || minute <= end_minute
     }
 }
 
@@ -324,6 +392,28 @@ CREATE TABLE IF NOT EXISTS group_agent_wraps (
     PRIMARY KEY(group_id, agent_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS agent_unlock_keys (
+    agent_id   TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    key_nonce  BLOB NOT NULL,
+    key_cipher BLOB NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_unlock_vault (
+    agent_id   TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    nonce      BLOB NOT NULL,
+    ciphertext BLOB NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_unlock_wraps (
+    agent_id       TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    kem_ciphertext BLOB NOT NULL,
+    nonce          BLOB NOT NULL,
+    ciphertext     BLOB NOT NULL,
+    created_at     TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS agent_seeds (
     agent_id   TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
     blob       BLOB,
@@ -363,6 +453,18 @@ CREATE TABLE IF NOT EXISTS agent_seasons (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS agent_seasons_auto_delete ON agent_seasons(auto_delete_at);
+
+CREATE TABLE IF NOT EXISTS group_seasons (
+    group_id      TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+    mode          TEXT NOT NULL,
+    days          INTEGER NOT NULL,
+    start_minute  INTEGER NOT NULL,
+    end_minute    INTEGER NOT NULL,
+    timezone      TEXT NOT NULL,
+    expires_at    TEXT,
+    auto_delete_at TEXT,
+    updated_at    TEXT NOT NULL
+) STRICT;
 
 CREATE INDEX IF NOT EXISTS grants_agent ON grants(agent_id);
 "#;
@@ -592,7 +694,13 @@ impl Store {
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "7" => {}
+                "9" => {}
+                "8" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
+                "7" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "6" => {
                     ensure_v7_columns(&conn)?;
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
@@ -1486,6 +1594,136 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_group_season(&self, season: &GroupSeason) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO group_seasons
+                (group_id, mode, days, start_minute, end_minute, timezone, expires_at, auto_delete_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(group_id) DO UPDATE SET
+                mode = excluded.mode,
+                days = excluded.days,
+                start_minute = excluded.start_minute,
+                end_minute = excluded.end_minute,
+                timezone = excluded.timezone,
+                expires_at = excluded.expires_at,
+                auto_delete_at = excluded.auto_delete_at,
+                updated_at = excluded.updated_at",
+            params![
+                season.group_id,
+                season.mode.as_str(),
+                season.days,
+                season.start_minute,
+                season.end_minute,
+                season.timezone,
+                season.expires_at,
+                season.auto_delete_at,
+                season.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_group_season(&self, group_id: &str) -> Result<Option<GroupSeason>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT group_id, mode, days, start_minute, end_minute, timezone,
+                        expires_at, auto_delete_at, updated_at
+                 FROM group_seasons WHERE group_id = ?1",
+                params![group_id],
+                |row| {
+                    let mode: String = row.get(1)?;
+                    Ok(GroupSeason {
+                        group_id: row.get(0)?,
+                        mode: SeasonMode::parse(&mode).map_err(|_| {
+                            rusqlite::Error::InvalidColumnType(1, mode, rusqlite::types::Type::Text)
+                        })?,
+                        days: row.get::<_, i64>(2)? as u8,
+                        start_minute: row.get::<_, i64>(3)? as u32,
+                        end_minute: row.get::<_, i64>(4)? as u32,
+                        timezone: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        auto_delete_at: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_group_seasons(&self) -> Result<Vec<GroupSeason>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT group_id, mode, days, start_minute, end_minute, timezone,
+                    expires_at, auto_delete_at, updated_at
+             FROM group_seasons ORDER BY updated_at DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let mode: String = row.get(1)?;
+            Ok(GroupSeason {
+                group_id: row.get(0)?,
+                mode: SeasonMode::parse(&mode).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(1, mode, rusqlite::types::Type::Text)
+                })?,
+                days: row.get::<_, i64>(2)? as u8,
+                start_minute: row.get::<_, i64>(3)? as u32,
+                end_minute: row.get::<_, i64>(4)? as u32,
+                timezone: row.get(5)?,
+                expires_at: row.get(6)?,
+                auto_delete_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_group_season(&self, group_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM group_seasons WHERE group_id = ?1",
+            params![group_id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether at least one group path for this agent and credential is open.
+    /// A credential that is not granted through any group is a direct grant and
+    /// is not gated by group schedules.
+    pub fn group_schedule_allows(
+        &self,
+        agent_id: &str,
+        item_id: &ItemId,
+    ) -> Result<bool, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT g.id
+             FROM groups g
+             JOIN group_agents ga ON ga.group_id = g.id
+             JOIN group_items gi ON gi.group_id = g.id
+             WHERE ga.agent_id = ?1 AND gi.item_id = ?2
+             ORDER BY g.id",
+        )?;
+        let rows = statement.query_map(params![agent_id, &item_id.0[..]], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut any_group = false;
+        for row in rows {
+            any_group = true;
+            let group_id = row?;
+            if self
+                .get_group_season(&group_id)?
+                .is_none_or(|season| season.allows_now())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(!any_group)
+    }
+
+    pub fn group_allows_now(&self, group_id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .get_group_season(group_id)?
+            .is_none_or(|season| season.allows_now()))
+    }
+
     pub fn agents_due_for_deletion(&self, now: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT s.agent_id FROM agent_seasons s
@@ -1493,6 +1731,16 @@ impl Store {
              WHERE s.auto_delete_at IS NOT NULL
                AND s.auto_delete_at <= ?1
                AND a.status != 'revoked'",
+        )?;
+        let rows = statement.query_map(params![now], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn groups_due_for_deletion(&self, now: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT group_id FROM group_seasons
+             WHERE auto_delete_at IS NOT NULL AND auto_delete_at <= ?1",
         )?;
         let rows = statement.query_map(params![now], |row| row.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1916,6 +2164,174 @@ impl Store {
             params![now_rfc3339()?, group_id],
         )?;
         Ok(wrapped)
+    }
+
+    /// Remove the direct agent unlock key, vault wrap and ML-KEM wrap. The
+    /// group wraps are separate and are not touched.
+    pub fn clear_agent_unlock(&self, agent_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM agent_unlock_keys WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM agent_unlock_vault WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM agent_unlock_wraps WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        Ok(())
+    }
+
+    /// Enable or disable direct agent unlock and issue one ML-KEM-768 wrap for
+    /// this agent. This is the per-agent analogue of `set_group_unlock`: the
+    /// agent key is sealed under the vault key, the vault key is sealed under
+    /// the agent key, and the agent key is wrapped to the agent's KEM key.
+    pub fn set_agent_unlock(
+        &self,
+        vault: &VaultKey,
+        agent_id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        if !enabled {
+            self.clear_agent_unlock(agent_id)?;
+            return Ok(false);
+        }
+
+        let agent = self.get_agent(agent_id)?;
+        if agent.status != AgentStatus::Active {
+            return Err(StoreError::Conflict);
+        }
+        let Some(kem_public_key) = agent.kem_public_key.as_deref() else {
+            return Err(StoreError::Conflict);
+        };
+
+        let key_aad = format!("lotus-bearer:agent-unlock-key:v1:{agent_id}");
+        let existing: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT key_nonce, key_cipher FROM agent_unlock_keys WHERE agent_id = ?1",
+                params![agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let agent_key: [u8; aead::KEY_LEN] = if let Some((nonce, ciphertext)) = existing {
+            let nonce: [u8; aead::NONCE_LEN] = nonce
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("agent unlock key nonce"))?;
+            let plaintext = open_secret(
+                vault,
+                key_aad.as_bytes(),
+                &crate::envelope::AeadEnvelope { nonce, ciphertext },
+            )
+            .map_err(StoreError::Core)?;
+            plaintext
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("agent unlock key length"))?
+        } else {
+            let mut key = [0u8; aead::KEY_LEN];
+            getrandom::fill(&mut key).map_err(|_| StoreError::Core(Error::Randomness))?;
+            let sealed = seal_secret(vault, key_aad.as_bytes(), &key).map_err(StoreError::Core)?;
+            self.conn.execute(
+                "INSERT INTO agent_unlock_keys (agent_id, key_nonce, key_cipher, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    agent_id,
+                    sealed.nonce.as_slice(),
+                    sealed.ciphertext,
+                    now_rfc3339()?
+                ],
+            )?;
+            key
+        };
+
+        let mut vault_nonce = [0u8; aead::NONCE_LEN];
+        getrandom::fill(&mut vault_nonce).map_err(|_| StoreError::Core(Error::Randomness))?;
+        let vault_aad = format!("lotus-bearer:agent-unlock-vault:v1:{agent_id}");
+        let vault_cipher = aead::seal(
+            &agent_key,
+            &vault_nonce,
+            vault_aad.as_bytes(),
+            vault.expose(),
+        )
+        .map_err(StoreError::Core)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO agent_unlock_vault (agent_id, nonce, ciphertext, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                agent_id,
+                vault_nonce.as_slice(),
+                vault_cipher,
+                now_rfc3339()?
+            ],
+        )?;
+
+        let (kem_ciphertext, shared) =
+            kem::encapsulate(kem_public_key).map_err(StoreError::Core)?;
+        let mut wrap_nonce = [0u8; aead::NONCE_LEN];
+        getrandom::fill(&mut wrap_nonce).map_err(|_| StoreError::Core(Error::Randomness))?;
+        let wrap_aad = format!("lotus-bearer:agent-unlock-wrap:v1:{agent_id}");
+        let ciphertext = aead::seal(&shared[..], &wrap_nonce, wrap_aad.as_bytes(), &agent_key)
+            .map_err(StoreError::Core)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO agent_unlock_wraps
+             (agent_id, kem_ciphertext, nonce, ciphertext, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                agent_id,
+                hex::decode(kem_ciphertext)
+                    .map_err(|_| StoreError::Corrupt("agent kem ciphertext"))?,
+                wrap_nonce.as_slice(),
+                ciphertext,
+                now_rfc3339()?
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn agent_direct_unlock_wrap(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<AgentDirectUnlockWrap>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT kem_ciphertext, nonce, ciphertext FROM agent_unlock_wraps
+                 WHERE agent_id = ?1",
+                params![agent_id],
+                |row| {
+                    Ok(AgentDirectUnlockWrap {
+                        kem_ciphertext: row.get(0)?,
+                        nonce: row.get(1)?,
+                        ciphertext: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn open_agent_vault(
+        &self,
+        agent_id: &str,
+        agent_key: &[u8],
+    ) -> Result<VaultKey, StoreError> {
+        let (nonce, ciphertext): (Vec<u8>, Vec<u8>) = self
+            .conn
+            .query_row(
+                "SELECT nonce, ciphertext FROM agent_unlock_vault WHERE agent_id = ?1",
+                params![agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        let nonce: [u8; aead::NONCE_LEN] = nonce
+            .try_into()
+            .map_err(|_| StoreError::Corrupt("agent vault nonce"))?;
+        let aad = format!("lotus-bearer:agent-unlock-vault:v1:{agent_id}");
+        let plaintext =
+            aead::open(agent_key, &nonce, aad.as_bytes(), &ciphertext).map_err(StoreError::Core)?;
+        VaultKey::from_slice(&plaintext).map_err(StoreError::Core)
     }
 
     pub fn list_agent_unlock_wraps(
@@ -2860,6 +3276,102 @@ mod tests {
     }
 
     #[test]
+    fn agent_unlock_wrap_round_trip() {
+        let (store, vault) = initialized();
+        let signing = crate::AgentKey::generate();
+        let kem = crate::kem::AgentKemKey::generate();
+        let agent = store
+            .create_agent_with_kem(
+                "direct-unlock-agent",
+                &signing.verifying_key_hex(),
+                Some(&kem.public_key_hex()),
+            )
+            .expect("agent");
+        assert!(
+            store
+                .set_agent_unlock(&vault, &agent.id, true)
+                .expect("enable")
+        );
+        let wrap = store
+            .agent_direct_unlock_wrap(&agent.id)
+            .expect("wrap")
+            .expect("direct wrap");
+        let shared = kem.decapsulate(&wrap.kem_ciphertext).expect("decap");
+        let nonce: [u8; aead::NONCE_LEN] = wrap.nonce[..].try_into().expect("nonce");
+        let aad = format!("lotus-bearer:agent-unlock-wrap:v1:{}", agent.id);
+        let agent_key =
+            aead::open(&shared, &nonce, aad.as_bytes(), &wrap.ciphertext).expect("agent key");
+        let opened = store
+            .open_agent_vault(&agent.id, &agent_key)
+            .expect("vault wrap");
+        assert_eq!(opened.expose(), vault.expose());
+
+        store.clear_agent_unlock(&agent.id).expect("clear");
+        assert!(
+            store
+                .agent_direct_unlock_wrap(&agent.id)
+                .expect("wrap")
+                .is_none()
+        );
+        assert!(store.open_agent_vault(&agent.id, &agent_key).is_err());
+    }
+
+    #[test]
+    fn group_schedule_gates_group_credentials_not_direct() {
+        let (store, vault) = initialized();
+        let group_item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("group item");
+        let direct_item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("direct item");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("scheduled-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Scheduled",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&group_item),
+                std::slice::from_ref(&agent.id),
+            )
+            .expect("group");
+        let now = now_rfc3339().expect("now");
+        let season = GroupSeason {
+            group_id: group.id.clone(),
+            mode: SeasonMode::Always,
+            days: 0,
+            start_minute: 0,
+            end_minute: 1439,
+            timezone: "UTC".into(),
+            expires_at: Some("2000-01-01T00:00:00Z".into()),
+            auto_delete_at: None,
+            updated_at: now,
+        };
+        store.set_group_season(&season).expect("season");
+        assert!(
+            !store
+                .group_schedule_allows(&agent.id, &group_item)
+                .expect("group schedule")
+        );
+        assert!(
+            store
+                .group_schedule_allows(&agent.id, &direct_item)
+                .expect("direct schedule")
+        );
+
+        store.delete_group_season(&group.id).expect("clear");
+        assert!(
+            store
+                .group_schedule_allows(&agent.id, &group_item)
+                .expect("open schedule")
+        );
+    }
+
+    #[test]
     fn backup_config_is_sealed_and_status_round_trips() {
         let (store, vault) = initialized();
         let config = crate::BackupConfig {
@@ -2906,7 +3418,7 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"7");
+        assert_eq!(version, b"9");
         assert!(store.list_agents().expect("agents").is_empty());
     }
 

@@ -44,8 +44,8 @@ pub use kdf::KdfParams;
 pub use recovery::{RecoveryEnvelope, RecoveryKey};
 pub use secret::{ItemKey, RootKey, VaultKey};
 pub use store::{
-    AgentEnrollment, AgentUnlockWrap, Group, GroupAccessMode, ItemId, ItemPayload, ItemSummary,
-    ItemType, Season, SeasonMode, Store, StoreError, StoredItem, UseMode,
+    AgentEnrollment, AgentUnlockWrap, Group, GroupAccessMode, GroupSeason, ItemId, ItemPayload,
+    ItemSummary, ItemType, Season, SeasonMode, Store, StoreError, StoredItem, UseMode,
 };
 pub use vault::{create_vault, unlock_vault, wrap_vault_key};
 

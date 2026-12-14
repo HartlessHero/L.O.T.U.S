@@ -35,9 +35,10 @@ use tower::ServiceExt;
 use lotus_core::{
     ActorType, AgentAccessMode, AgentAuthProof, AgentKey, AgentStatus, AgentUnlockMode, AuditLog,
     BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, Grant, GrantMode,
-    GrantStatus, GroupAccessMode, ItemId, ItemPayload, ItemType, KdfParams, ProxyPolicy, Season,
-    SeasonMode, SignedAgentRequest, SignedExecRequest, SignedProxyRequest, SignedRedeemRequest,
-    Store, StoreError, Surface, UseMode, VaultKey, create_bundle, verify_agent_signature,
+    GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
+    ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
+    SignedRedeemRequest, Store, StoreError, Surface, UseMode, VaultKey, create_bundle,
+    verify_agent_signature,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -421,6 +422,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/groups/{id}", post(update_group))
         .route("/api/groups/{id}/delete", post(delete_group))
         .route("/api/groups/{id}/apply", post(apply_group))
+        .route("/api/groups/{id}/season", post(set_group_season))
+        .route("/api/groups/{id}/season/delete", post(delete_group_season))
+        .route("/api/group-seasons", get(list_group_seasons))
         .route("/api/policies", get(list_policies).post(set_policy))
         .route("/api/policies/delete", post(delete_policy))
         .route("/api/grants", get(list_grants))
@@ -1678,8 +1682,12 @@ struct EnrollmentDecision {
 
 #[derive(Deserialize)]
 struct AgentUnlockRequest {
-    group_id: String,
-    group_key: String,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    group_key: Option<String>,
+    #[serde(default)]
+    agent_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1845,15 +1853,21 @@ fn parse_optional_timestamp(value: Option<String>) -> Result<Option<String>, Api
     Ok(Some(normalized))
 }
 
-fn season_summary(season: &Season) -> String {
-    if season.mode == SeasonMode::Always {
+fn schedule_summary(
+    mode: SeasonMode,
+    days_mask: u8,
+    start_minute: u32,
+    end_minute: u32,
+    timezone: &str,
+) -> String {
+    if mode == SeasonMode::Always {
         return "always open".to_owned();
     }
     const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let days = NAMES
         .iter()
         .enumerate()
-        .filter(|(index, _)| season.days & (1 << index) != 0)
+        .filter(|(index, _)| days_mask & (1 << index) != 0)
         .map(|(_, name)| *name)
         .collect::<Vec<_>>()
         .join(", ");
@@ -1861,9 +1875,29 @@ fn season_summary(season: &Season) -> String {
     format!(
         "{} {}–{} {}",
         days,
-        clock(season.start_minute),
-        clock(season.end_minute),
-        season.timezone
+        clock(start_minute),
+        clock(end_minute),
+        timezone
+    )
+}
+
+fn season_summary(season: &Season) -> String {
+    schedule_summary(
+        season.mode,
+        season.days,
+        season.start_minute,
+        season.end_minute,
+        &season.timezone,
+    )
+}
+
+fn group_season_summary(season: &GroupSeason) -> String {
+    schedule_summary(
+        season.mode,
+        season.days,
+        season.start_minute,
+        season.end_minute,
+        &season.timezone,
     )
 }
 
@@ -2020,6 +2054,153 @@ async fn delete_agent_season(
     Ok(Json(json!({"deleted": true})).into_response())
 }
 
+async fn list_group_seasons(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let groups = inner
+        .store
+        .list_groups()
+        .map_err(|error| internal(&error))?;
+    let seasons = inner
+        .store
+        .list_group_seasons()
+        .map_err(|error| internal(&error))?;
+    let rows: Vec<Value> = seasons
+        .iter()
+        .map(|season| {
+            let name = groups
+                .iter()
+                .find(|group| group.id == season.group_id)
+                .map(|group| group.name.clone())
+                .unwrap_or_else(|| season.group_id.clone());
+            json!({
+                "group_id": season.group_id,
+                "group_name": name,
+                "mode": season.mode,
+                "days": season.days,
+                "start_minute": season.start_minute,
+                "end_minute": season.end_minute,
+                "timezone": season.timezone,
+                "expires_at": season.expires_at,
+                "auto_delete_at": season.auto_delete_at,
+                "updated_at": season.updated_at,
+                "summary": group_season_summary(season),
+                "active_now": season.allows_now(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({"seasons": rows})).into_response())
+}
+
+async fn set_group_season(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(group_id): AxumPath<String>,
+    Json(request): Json<SeasonRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .get_group(&group_id)
+        .map_err(|error| match error {
+            StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "group not found"),
+            other => internal(&other),
+        })?;
+    let mode = SeasonMode::parse(&request.mode)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "mode must be always or window"))?;
+    let timezone = request
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("America/New_York")
+        .to_owned();
+    if !GroupSeason::valid_timezone(&timezone) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "unknown timezone"));
+    }
+    let mut days = 0u8;
+    if mode == SeasonMode::Window {
+        for day in &request.days {
+            if !(1..=7).contains(day) {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "days must be numbers 1 (Monday) through 7 (Sunday)",
+                ));
+            }
+            days |= 1 << (day - 1);
+        }
+        if days == 0 {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "choose at least one day",
+            ));
+        }
+    } else {
+        days = 0b0111_1111;
+    }
+    let start_minute = parse_clock(&request.start, 0)?;
+    let end_minute = parse_clock(&request.end, 23 * 60 + 59)?;
+    let season = GroupSeason {
+        group_id: group_id.clone(),
+        mode,
+        days,
+        start_minute,
+        end_minute,
+        timezone,
+        expires_at: parse_optional_timestamp(request.expires_at)?,
+        auto_delete_at: parse_optional_timestamp(request.auto_delete_at)?,
+        updated_at: now_rfc3339()?,
+    };
+    inner
+        .store
+        .set_group_season(&season)
+        .map_err(|error| internal(&error))?;
+    audit_optional(
+        &mut inner,
+        "group.season.set",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("group:{group_id}")),
+    )?;
+    Ok(Json(json!({
+        "group_id": season.group_id,
+        "summary": group_season_summary(&season),
+        "active_now": season.allows_now(),
+    }))
+    .into_response())
+}
+
+async fn delete_group_season(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(group_id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .delete_group_season(&group_id)
+        .map_err(|error| internal(&error))?;
+    audit_optional(
+        &mut inner,
+        "group.season.delete",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("group:{group_id}")),
+    )?;
+    Ok(Json(json!({"deleted": true})).into_response())
+}
+
 async fn enroll_agent(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2140,6 +2321,19 @@ async fn set_agent_access(
     if current.status == AgentStatus::Revoked {
         return Err(api_error(StatusCode::FORBIDDEN, "agent is revoked"));
     }
+    let enable_direct = unlock_mode == AgentUnlockMode::Allowed;
+    if enable_direct && current.kem_public_key.is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "agent has no ML-KEM-768 public key",
+        ));
+    }
+    if enable_direct && inner.vault.is_none() {
+        return Err(api_error(
+            StatusCode::LOCKED,
+            "unlock the vault to enable agent unlock",
+        ));
+    }
     audit_optional(
         &mut inner,
         "agent.access",
@@ -2147,6 +2341,29 @@ async fn set_agent_access(
         Some("gui"),
         Some(format!("agent:{id}")),
     )?;
+    if enable_direct {
+        let vault = inner.vault.as_ref().ok_or_else(|| {
+            api_error(
+                StatusCode::LOCKED,
+                "unlock the vault to enable agent unlock",
+            )
+        })?;
+        inner
+            .store
+            .set_agent_unlock(vault, &id, true)
+            .map_err(|error| match error {
+                StoreError::Conflict => api_error(
+                    StatusCode::BAD_REQUEST,
+                    "agent has no ML-KEM-768 public key",
+                ),
+                other => internal(&other),
+            })?;
+    } else if current.unlock_mode == AgentUnlockMode::Allowed {
+        inner
+            .store
+            .clear_agent_unlock(&id)
+            .map_err(|error| internal(&error))?;
+    }
     let agent = inner
         .store
         .set_agent_access(&id, access_mode, unlock_mode)
@@ -2921,6 +3138,20 @@ fn active_agent(inner: &Inner, agent_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn group_access_allowed(inner: &Inner, agent_id: &str, item_id: &ItemId) -> Result<(), ApiError> {
+    if inner
+        .store
+        .group_schedule_allows(agent_id, item_id)
+        .map_err(|error| internal(&error))?
+    {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::FORBIDDEN,
+        "credential is outside its group schedule",
+    ))
+}
+
 fn enrollment_code(name: &str, public_key: &str, kem_public_key: &str, nonce: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"lotus-enroll-v1");
@@ -3154,10 +3385,6 @@ async fn agent_unlock_groups(
 ) -> Result<Response, ApiError> {
     let inner = state.lock_inner();
     let agent_id = signed_agent(&state, &inner, &headers, "GET", "/agent/unlock/groups")?;
-    let wraps = inner
-        .store
-        .list_agent_unlock_wraps(&agent_id)
-        .map_err(|error| internal(&error))?;
     let agent = inner
         .store
         .get_agent(&agent_id)
@@ -3168,8 +3395,18 @@ async fn agent_unlock_groups(
             "agent vault unlock is denied",
         ));
     }
+    let wraps = inner
+        .store
+        .list_agent_unlock_wraps(&agent_id)
+        .map_err(|error| internal(&error))?;
     let rows: Vec<Value> = wraps
         .into_iter()
+        .filter(|wrap| {
+            inner
+                .store
+                .group_allows_now(&wrap.group_id)
+                .unwrap_or(false)
+        })
         .map(|wrap| {
             json!({
                 "group_id": wrap.group_id,
@@ -3180,7 +3417,22 @@ async fn agent_unlock_groups(
             })
         })
         .collect();
-    Ok(Json(json!({"groups": rows})).into_response())
+    let direct = if agent.unlock_mode == AgentUnlockMode::Allowed {
+        inner
+            .store
+            .agent_direct_unlock_wrap(&agent_id)
+            .map_err(|error| internal(&error))?
+            .map(|wrap| {
+                json!({
+                    "kem_ciphertext": hex::encode(wrap.kem_ciphertext),
+                    "nonce": hex::encode(wrap.nonce),
+                    "ciphertext": hex::encode(wrap.ciphertext),
+                })
+            })
+    } else {
+        None
+    };
+    Ok(Json(json!({"groups": rows, "agent": direct})).into_response())
 }
 
 async fn agent_unlock_group(
@@ -3209,6 +3461,16 @@ async fn agent_unlock_group(
         .into_iter()
         .find(|wrap| wrap.group_id == group_id)
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "not in an unlock group"))?;
+    if !inner
+        .store
+        .group_allows_now(&wrap.group_id)
+        .map_err(|error| internal(&error))?
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "unlock group is outside its season",
+        ));
+    }
     Ok(Json(json!({
         "group_id": wrap.group_id,
         "group_name": wrap.group_name,
@@ -3227,15 +3489,6 @@ async fn agent_unlock(
     let mut inner = state.lock_inner();
     maybe_autolock(&mut inner);
     let agent_id = signed_agent(&state, &inner, &headers, "POST", "/agent/unlock")?;
-    let group_key = hex::decode(&request.group_key)
-        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid group key"))?;
-    if group_key.len() != lotus_core::aead::KEY_LEN {
-        return Err(api_error(StatusCode::BAD_REQUEST, "invalid group key"));
-    }
-    let wraps = inner
-        .store
-        .list_agent_unlock_wraps(&agent_id)
-        .map_err(|error| internal(&error))?;
     let agent = inner
         .store
         .get_agent(&agent_id)
@@ -3246,13 +3499,81 @@ async fn agent_unlock(
             "agent vault unlock is denied",
         ));
     }
-    if !wraps.iter().any(|wrap| wrap.group_id == request.group_id) {
-        return Err(api_error(StatusCode::FORBIDDEN, "not in this unlock group"));
-    }
-    let vault = inner
-        .store
-        .open_group_vault(&request.group_id, &group_key)
-        .map_err(|_| api_error(StatusCode::FORBIDDEN, "invalid group key"))?;
+
+    let (vault, audit_target, response) = if let Some(agent_key_hex) = request.agent_key {
+        if agent.unlock_mode != AgentUnlockMode::Allowed {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "agent direct unlock is not enabled",
+            ));
+        }
+        let agent_key = hex::decode(&agent_key_hex)
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid agent key"))?;
+        if agent_key.len() != lotus_core::aead::KEY_LEN {
+            return Err(api_error(StatusCode::BAD_REQUEST, "invalid agent key"));
+        }
+        if inner
+            .store
+            .agent_direct_unlock_wrap(&agent_id)
+            .map_err(|error| internal(&error))?
+            .is_none()
+        {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "agent has no direct unlock wrap",
+            ));
+        }
+        let vault = inner
+            .store
+            .open_agent_vault(&agent_id, &agent_key)
+            .map_err(|_| api_error(StatusCode::FORBIDDEN, "invalid agent key"))?;
+        (
+            vault,
+            format!("agent:{agent_id}"),
+            json!({"unlocked": true, "agent_id": agent_id.clone()}),
+        )
+    } else {
+        let group_id = request
+            .group_id
+            .as_deref()
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "group_id is required"))?;
+        let group_key_hex = request
+            .group_key
+            .as_deref()
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "group_key is required"))?;
+        let group_key = hex::decode(group_key_hex)
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid group key"))?;
+        if group_key.len() != lotus_core::aead::KEY_LEN {
+            return Err(api_error(StatusCode::BAD_REQUEST, "invalid group key"));
+        }
+        let wraps = inner
+            .store
+            .list_agent_unlock_wraps(&agent_id)
+            .map_err(|error| internal(&error))?;
+        if !wraps.iter().any(|wrap| wrap.group_id == group_id) {
+            return Err(api_error(StatusCode::FORBIDDEN, "not in this unlock group"));
+        }
+        if !inner
+            .store
+            .group_allows_now(group_id)
+            .map_err(|error| internal(&error))?
+        {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "unlock group is outside its season",
+            ));
+        }
+        let vault = inner
+            .store
+            .open_group_vault(group_id, &group_key)
+            .map_err(|_| api_error(StatusCode::FORBIDDEN, "invalid group key"))?;
+        (
+            vault,
+            format!("group:{group_id}"),
+            json!({"unlocked": true, "group_id": group_id}),
+        )
+    };
+
     let signing_key = inner
         .store
         .audit_key(&vault)
@@ -3279,9 +3600,9 @@ async fn agent_unlock(
         "vault.unlock",
         Decision::Allow,
         Some("agent_unlock"),
-        Some(format!("group:{}", request.group_id)),
+        Some(audit_target),
     )?;
-    Ok(Json(json!({"unlocked": true, "group_id": request.group_id})).into_response())
+    Ok(Json(response).into_response())
 }
 
 async fn agent_items(
@@ -3312,6 +3633,13 @@ async fn agent_items(
             let Some(item) = items.iter().find(|item| item.id == id) else {
                 continue;
             };
+            if !inner
+                .store
+                .group_schedule_allows(&agent_id, &id)
+                .map_err(|error| internal(&error))?
+            {
+                continue;
+            }
             rows.push(json!({
                 "id": item.id.to_hex(),
                 "type": item.item_type.as_str(),
@@ -3786,6 +4114,7 @@ async fn agent_request(
         )?;
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
+    group_access_allowed(&inner, &agent_id, &item_id)?;
 
     let policy = inner
         .store
@@ -4004,6 +4333,7 @@ async fn agent_redeem(
     }
 
     let item_id = ItemId::from_hex(&grant.item_id).map_err(|_| internal(&"grant item"))?;
+    group_access_allowed(&inner, &agent_id, &item_id)?;
     let allow_redeem = {
         let vault = inner
             .vault
@@ -4206,6 +4536,7 @@ fn prepare_agent_exec(
     }
     let item_id = ItemId::from_hex(&request.item_id)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad item id"))?;
+    group_access_allowed(&inner, &agent_id, &item_id)?;
     let vault = inner
         .vault
         .as_ref()
@@ -4237,6 +4568,7 @@ fn prepare_agent_exec(
         )?;
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
+    group_access_allowed(&inner, &agent_id, &item_id)?;
     if !matches!(item.item_type, ItemType::SshKey | ItemType::Password) {
         audit_agent(
             &mut inner,
@@ -4481,6 +4813,7 @@ async fn agent_proxy(
         }
 
         let item_id = ItemId::from_hex(&grant.item_id).map_err(|_| internal(&"grant item"))?;
+        group_access_allowed(&inner, &agent_id, &item_id)?;
         let policy = {
             let vault = inner
                 .vault
@@ -4878,6 +5211,20 @@ fn sweep_due_agents(inner: &mut Inner) {
                 Decision::Allow,
                 Some("auto"),
                 Some(format!("agent:{agent_id}")),
+            );
+        }
+    }
+    let Ok(groups) = inner.store.groups_due_for_deletion(&now) else {
+        return;
+    };
+    for group_id in groups {
+        if inner.store.delete_group(&group_id).is_ok() {
+            let _ = audit_optional(
+                inner,
+                "group.autoprune",
+                Decision::Allow,
+                Some("auto"),
+                Some(format!("group:{group_id}")),
             );
         }
     }
@@ -5666,6 +6013,91 @@ mod tests {
                 .any(|event| event["action"] == "agent.access"),
             "access settings must be audited"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_access_allows_direct_unlock_with_one_wrap() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+        let signing = AgentKey::generate();
+        let kem = lotus_core::kem::AgentKemKey::generate();
+        let agent = {
+            let inner = state.lock_inner();
+            inner
+                .store
+                .create_agent_with_kem(
+                    "direct-agent",
+                    &signing.verifying_key_hex(),
+                    Some(&kem.public_key_hex()),
+                )
+                .expect("agent")
+        };
+        let access = authed(
+            request(
+                Method::POST,
+                &format!("/api/agents/{}/access", agent.id),
+                Some(json!({"access_mode":"inherit","unlock_mode":"allowed"})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(access).await.expect("access");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["agent"]["unlock_mode"], "allowed");
+
+        let lock = authed(request(Method::POST, "/api/lock", None), &cookie, &csrf);
+        let response = gui.clone().oneshot(lock).await.expect("lock");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let wraps = with_agent_auth(
+            request(Method::GET, "/agent/unlock/groups", None),
+            &agent.id,
+            &signing,
+            "GET",
+            "/agent/unlock/groups",
+        );
+        let response = agent_api.clone().oneshot(wraps).await.expect("wraps");
+        assert_eq!(response.status(), StatusCode::OK);
+        let wraps = body(response).await;
+        let wrap = &wraps["agent"];
+        assert!(!wrap.is_null(), "direct wrap must be returned");
+        let shared = kem
+            .decapsulate(&hex::decode(wrap["kem_ciphertext"].as_str().expect("kem")).expect("hex"))
+            .expect("decap");
+        let nonce: [u8; lotus_core::aead::NONCE_LEN] =
+            hex::decode(wrap["nonce"].as_str().expect("nonce"))
+                .expect("hex")
+                .try_into()
+                .expect("nonce");
+        let aad = format!("lotus-bearer:agent-unlock-wrap:v1:{}", agent.id);
+        let agent_key = lotus_core::aead::open(
+            &shared,
+            &nonce,
+            aad.as_bytes(),
+            &hex::decode(wrap["ciphertext"].as_str().expect("ciphertext")).expect("hex"),
+        )
+        .expect("agent key");
+
+        let unlock = with_agent_auth(
+            request(
+                Method::POST,
+                "/agent/unlock",
+                Some(json!({"agent_key": hex::encode(agent_key)})),
+            ),
+            &agent.id,
+            &signing,
+            "POST",
+            "/agent/unlock",
+        );
+        let response = agent_api.oneshot(unlock).await.expect("unlock");
+        assert_eq!(response.status(), StatusCode::OK);
+        let status = gui
+            .oneshot(request(Method::GET, "/api/status", None))
+            .await
+            .expect("status");
+        assert_eq!(body(status).await["locked"], false);
     }
 
     #[tokio::test]

@@ -128,6 +128,7 @@ impl AgentAccessMode {
 pub enum AgentUnlockMode {
     #[default]
     Inherit,
+    Allowed,
     Denied,
 }
 
@@ -135,6 +136,7 @@ impl AgentUnlockMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inherit => "inherit",
+            Self::Allowed => "allowed",
             Self::Denied => "denied",
         }
     }
@@ -142,6 +144,7 @@ impl AgentUnlockMode {
     pub fn parse(value: &str) -> Result<Self, Error> {
         match value {
             "inherit" => Ok(Self::Inherit),
+            "allowed" => Ok(Self::Allowed),
             "denied" => Ok(Self::Denied),
             _ => Err(Error::UnsupportedSuite("unknown agent unlock mode".into())),
         }

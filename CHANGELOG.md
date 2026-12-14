@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.14.0 — 2026-12-14
+
+Per-agent vault unlock, group access schedules and the four-state badge strip.
+
+- **Direct per-agent vault unlock.** Schema 9 adds `agent_unlock_keys`,
+  `agent_unlock_vault` and `agent_unlock_wraps`. An agent set to
+  `unlock_mode: allowed` gets its own ML-KEM-768 wrap, so it can unlock without
+  joining a group; `inherit` still uses group wraps and `denied` refuses both.
+  Enabling requires an unlocked vault and an agent with a KEM key.
+- **Group access schedules.** Groups now have the same recurring window,
+  expiry and auto-delete fields as agents. A group schedule gates credentials
+  granted through that group and the group's unlock path; direct agent grants
+  are unaffected. Group schedules are audited as `group.season.set`,
+  `group.season.delete` and `group.autoprune`.
+- **Schedules tab** now edits agents and groups in one form; the group sheet
+  shows its schedule summary with an **Edit schedule** action.
+- **Four badges on every agent and group card:** time lock, vault unlock,
+  brokered use and plaintext reveal. Inactive badges stay subdued; the active
+  disclosure badge is mutually exclusive, and `inherit` leaves both muted.
+- 141 tests pass; formatting and clippy are clean.
+
 ## 0.13.0 — 2026-12-14
 
 Agent access inheritance, time-locked badges and an in-sheet schedule link.

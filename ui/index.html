@@ -454,10 +454,10 @@
         </section>
 
         <section id="tab-schedules" class="tab-panel" role="tabpanel" aria-label="Schedules" hidden>
-          <p class="muted">An access schedule controls when an agent may act. Outside its window the vault refuses every request; an expiry stops access without deleting the agent, and an auto-delete date removes it.</p>
+          <p class="muted">An access schedule controls when an agent or group may act. Outside its window the vault refuses every request; an expiry stops access without deleting the agent or group, and an auto-delete date removes it.</p>
           <form id="season-form" class="card form-grid">
             <div>
-              <label for="season-agent">Agent</label>
+              <label for="season-agent">Agent or group</label>
               <select id="season-agent" required></select>
             </div>
             <div>
@@ -748,6 +748,16 @@
       </select>
       <p class="field-hint">Brokered is the default. Plaintext is an explicit exception and is still limited to credentials whose rule permits redemption. Inherit preserves each existing rule and is used by legacy groups.</p>
       <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group; removing a member does not revoke access already granted.</p>
+      <div class="agent-schedule-editor">
+        <div class="section-head">
+          <div>
+            <h3>Access schedule</h3>
+            <p id="group-schedule-summary" class="muted">No schedule — always open.</p>
+          </div>
+          <button id="group-schedule-edit" type="button" class="quiet">Edit schedule</button>
+        </div>
+        <p class="field-hint">A group schedule gates credentials granted through this group and group vault unlock. Direct agent grants are not affected.</p>
+      </div>
     </form>
     <div class="sheet-actions">
       <button id="group-submit" type="submit" form="group-form">Save and apply access</button>
@@ -780,9 +790,10 @@
       <label for="agent-unlock-mode">Vault unlock</label>
       <select id="agent-unlock-mode">
         <option value="inherit">Inherit from groups</option>
+        <option value="allowed">Allow with a per-agent wrap</option>
         <option value="denied">Deny</option>
       </select>
-      <p class="field-hint">To grant unlock, add the agent to an access group with Vault Unlock enabled.</p>
+      <p class="field-hint">Allow creates a separate ML-KEM-768 wrap for this agent; Inherit uses its unlock groups; Deny blocks both. Enabling needs the vault unlocked.</p>
       <div class="button-row">
         <button id="agent-access-save" type="button">Save access settings</button>
       </div>

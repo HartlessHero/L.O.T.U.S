@@ -481,9 +481,19 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .tree-host { color: var(--muted); font-size: 0.78rem; }
 .tree-badge { color: var(--teal); font-size: 0.68rem; }
 .tree-icon { width: 0.85rem; height: 0.85rem; flex: none; fill: none; stroke: var(--gold); stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.state-badges { display: inline-flex; align-items: center; gap: 0.12rem; margin-left: 0.3rem; vertical-align: -0.08em; }
+.state-badge { display: inline-flex; opacity: 0.3; filter: grayscale(1); }
+.state-badge.active { opacity: 1; filter: none; }
+.state-badge .tree-icon { width: 0.78rem; height: 0.78rem; stroke: var(--muted); margin: 0; }
+.agent-name .state-badges, .env-card-title .state-badges { margin-left: 0.25rem; }
+.state-badge.time.active .tree-icon { stroke: var(--gold); }
+.state-badge.unlock.active .tree-icon { stroke: var(--green); }
+.state-badge.brokered.active .tree-icon { stroke: #6fb3e8; }
+.state-badge.plaintext.active .tree-icon { stroke: var(--danger); }
 .agent-name .tree-icon { margin-left: 0.25rem; vertical-align: -0.1em; }
 .env-card-title .tree-icon { margin-left: auto; }
 .env-card-title .time-icon { margin-left: 0.25rem; }
+.agent-name .state-badge .tree-icon, .env-card-title .state-badge .tree-icon { margin: 0; }
 .tree-empty { color: var(--muted); font-size: 0.8rem; }
 
 /* Transfer lists */

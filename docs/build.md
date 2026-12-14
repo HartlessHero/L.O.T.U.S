@@ -240,10 +240,11 @@ The clear index holds ids, coarse type, versions and timestamps only. Names, use
 notes and secrets live inside the encrypted `blob`. Policies are encrypted at rest and loaded
 only while unlocked; a locked vault evaluates nothing.
 
-M2 creates `meta` and `items`. The agent, policy and grant tables arrive with M5. Schema version 7
-adds `agents.access_mode`, `agents.unlock_mode`, `agent_seeds`, `agent_seasons` and the group
-bundle tables; opening an older database adds the missing columns and tables and rewrites the
-version. Existing agents and groups migrate to `inherit` so their policy behavior is preserved.
+M2 creates `meta` and `items`. The agent, policy and grant tables arrive with M5. Schema version 9
+adds direct per-agent unlock wraps and group access schedules; the earlier v6/v7 migration also
+adds the KEM, enrollment, unlock and access-mode columns and tables. Opening an older database adds
+the missing columns and tables and rewrites the version. Existing agents and groups migrate to
+`inherit` so their policy behavior is preserved.
 
 Audit lives in files, not SQLite:
 
