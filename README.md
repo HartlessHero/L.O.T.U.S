@@ -10,6 +10,12 @@
   A quantum-resistant password broker and vault for agents.
 </p>
 
+> **Pre-release — not for production.** Lotus Bearer is under active development
+> and has not had an external security audit. Do not use it with production
+> credentials or in a production environment. The schema, APIs and storage
+> format may change without notice. See [License and legal](#license-and-legal)
+> and [`LEGAL.md`](LEGAL.md).
+
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#how-it-works">How it works</a> ·
@@ -19,19 +25,15 @@
 
 ---
 
-Lotus Bearer is a quantum-resistant password broker and vault for agents.
+Lotus Bearer keeps credentials encrypted on a host you control. Agents
+authenticate with their own post-quantum keys and receive scoped, one-use
+grants; the vault key never leaves the daemon. A loopback GUI handles unlock and
+administration.
 
-Credentials stay encrypted on a host you control. Agents authenticate with their
-own post-quantum keys, receive scoped, one-use grants, and never hold the vault
-key. A local GUI handles vault unlock and administration.
-
-It lets agents reach real systems without putting passwords in prompts,
-environment files, or an agent framework's memory.
-
-**Status: v0.14.0.** The suite contains 141 tests; formatting and clippy are
-clean. The daemon is a source build; the last
-signed release was 0.10.7. This code has not had an external security audit, and
-the off-host audit anchor is still an open design decision.
+**Status: v0.14.0, pre-release.** The suite contains 141 tests; formatting and
+clippy are clean. This is a source build; the last signed release was 0.10.7.
+There has been no external security audit, and the off-host audit anchor is
+still an open design decision.
 
 ## What it gives you
 
@@ -41,18 +43,17 @@ the off-host audit anchor is still an open design decision.
 - **A local unlock gate.** The GUI binds to `127.0.0.1`; the vault serves nothing
   until it is unlocked. Locking is one click, and the daemon auto-locks after
   15 minutes idle.
-- **Group-scoped access, not a policy editor.** A group bundles credentials and
-  agents. Membership is the access boundary. There is no approval queue and no
-  per-agent policy form.
+- **Group-scoped access, not a policy editor.** An environment bundles
+  credentials, agents and target assets. Membership is the access boundary;
+  there is no approval queue and no per-agent policy form.
 - **Editable agent access.** Selecting an agent in Environment opens its access
   sheet, where direct credentials can be granted or removed in place.
 - **One-use grants.** An authorized agent asks for a credential, receives a
-  short-lived grant, redeems it once, and gets only that secret. The model never
-  sees the vault key.
-- **Use-only SSH.** An SSH or password credential can carry a policy that
-  confines agents to exact hosts, users and argument lists. The agent receives
-  only command output; `lotus-exec` holds the key or password and enforces the
-  policy. It is opt-in per credential and requires the separate executor service.
+  short-lived grant, redeems it once, and gets only that secret.
+- **Brokered SSH.** An SSH or password credential is aligned to target assets.
+  The agent receives command output only; `lotus-exec` holds the key or password
+  and opens the connection. It is opt-in per credential and requires the separate
+  executor service.
 - **Agent-owned identity.** ML-DSA-65 signs requests. ML-KEM-768 wraps the
   unlock key for agents in an **unlock group**, so an agent can wake the vault
   without ever receiving the passphrase.
@@ -165,8 +166,8 @@ The broker exposes nine tools:
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
 | `request_credential` | Ask for a one-use grant for an item |
 | `redeem_credential` | Redeem the grant and return the secret once |
-| `ssh_exec` | Use an SSH item without receiving its key or password; exact host, user and argv policy |
-| `proxy_request` | Make an HTTP request without receiving the token; host, path and method policy apply |
+| `ssh_exec` | Use an SSH item against an authorized asset without receiving its key or password |
+| `proxy_request` | Make an HTTP request without receiving the token; the URL asset and method policy apply |
 
 Enrollment is approved in the local GUI. The agent prints a six-digit code; the
 GUI shows the same code, and approving the request adds the agent to an access
@@ -184,9 +185,9 @@ enrollment and unlock flow.
 - The GUI is loopback-only. Remote agents use the TLS listener with a
   server-authenticated certificate; the listener exposes no admin routes.
 - Grants are one-use, TTL-bounded, rate-limited, and signed by the daemon.
-- Use-only SSH items refuse redemption and require an exact host, user and argv
-  policy. Command arguments are validated, `known_hosts` is pinned, and the
-  executor never reads the vault.
+- Brokered SSH and HTTP use run through the daemon or executor; the agent
+  receives output or the response, not the secret. Access is limited by the
+  assets authorized for the agent and credential. `known_hosts` is pinned.
 - A disabled or revoked agent is refused by every agent route. Removing an
   agent from a group prevents future unlocks, but does not retroactively revoke
   an already-issued grant.
@@ -200,6 +201,21 @@ enrollment and unlock flow.
   implemented, so a whole trailing audit segment deletion is not detected by a
   remote witness.
 
+## License and legal
+
+Lotus Bearer is **proprietary software**. Copyright © 2026 the Lotus Bearer
+authors. All rights reserved. No license is granted to use, copy, modify,
+distribute, sublicense or sell the software except under a separate written
+agreement. See [`LICENSE`](LICENSE).
+
+**Legal review is pending.** This repository is a pre-release engineering
+artifact, not legal advice, and it has not been reviewed for export-control,
+privacy, employment, or sector-specific compliance. Cryptography is subject to
+export and import laws in many jurisdictions. Third-party dependencies remain
+under their own licenses; see `Cargo.lock` and `deny.toml`. Do not deploy this
+software with real credentials, regulated data, or in a production environment
+until the legal and security reviews are complete. See [`LEGAL.md`](LEGAL.md).
+
 ## Documentation
 
 - [Security architecture](docs/security-architecture.md) — threat model,
@@ -209,6 +225,7 @@ enrollment and unlock flow.
   unlock groups, credential use.
 - [Audit event schema](docs/audit-event.schema.json) — hash-chain record format.
 - [Naming](docs/naming.md) — product vocabulary and the LOTUS acronym.
+- [Legal notice](LEGAL.md) — pre-release status, licensing and review notes.
 
 ## Repository layout
 
