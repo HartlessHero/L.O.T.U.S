@@ -687,7 +687,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn broker_exposes_the_use_only_modes() {
+    fn broker_exposes_the_brokered_modes() {
         let names: Vec<String> = super::tools()
             .as_array()
             .expect("tools")

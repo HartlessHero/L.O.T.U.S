@@ -1,5 +1,5 @@
 [Unit]
-Description=Lotus Bearer use-only SSH executor
+Description=Lotus Bearer brokered SSH executor
 After=network-online.target
 Wants=network-online.target
 
