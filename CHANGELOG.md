@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.17.1 — 2026-12-14
+
+Page template and sheet polish.
+
+- Asset create/edit now opens in the same right-side sheet pattern as
+  Environment. The inline add-asset and add-asset-group cards are gone.
+- Agents and Credentials use the same page template: the page shows its
+  records, and one primary create action sits in the shared page header.
+  Their inline add forms moved into sheets.
+- Asset groups and credential alignment each have their own sheet; the tree
+  and inspector remain the only content on the page.
+- The audit pond blooms are larger, with a taller pond stage and correct
+  singular labels.
+- 149 tests pass; formatting and clippy are clean.
+
 ## 0.17.0 — 2026-12-14
 
 Web authentication modes and the audit pond.

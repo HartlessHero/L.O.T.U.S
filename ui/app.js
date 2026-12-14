@@ -169,16 +169,21 @@ function activateTab(name) {
   el("tab-title").textContent = TAB_TITLES[title];
   const subtitle = el("tab-subtitle");
   if (subtitle) subtitle.textContent = TAB_SUBTITLES[title] || "";
+  const pageActions = {
+    environment: ["env-focus-new-group", "env-focus-add-credential"],
+    credentials: ["credential-add"],
+    agents: ["agent-add"],
+    assets: ["asset-focus-new-group", "asset-focus-new-asset"],
+  };
+  const visibleActions = new Set(pageActions[title] || []);
+  for (const button of document.querySelectorAll("#page-actions button")) {
+    button.hidden = !visibleActions.has(button.id);
+  }
   if (title === "activity") {
     loadEvents().catch((error) => message(error.message, "error"));
   } else {
     bloomStop();
   }
-  const quickCredential = el("quick-add-credential");
-  const quickAgent = el("quick-add-agent");
-  const showQuick = ["environment", "credentials", "agents"].includes(title);
-  if (quickCredential) quickCredential.hidden = !showQuick;
-  if (quickAgent) quickAgent.hidden = !showQuick;
 }
 
 for (const button of document.querySelectorAll("[data-tab]")) {
@@ -342,7 +347,7 @@ function renderItems() {
   el("empty-state").hidden = visible.length !== 0;
   el("empty-state").textContent = state.items.length
     ? "No credentials match that filter."
-    : "No credentials yet. Add your first one below.";
+    : "No credentials yet. Use + Add credential to create your first one.";
   el("item-count").textContent = `${state.items.length} total`;
 
   for (const item of visible) {
@@ -703,20 +708,32 @@ function renderAssetFocusInspector() {
 
   if (group) {
     const members = group.asset_ids.map((id) => assetById(id)).filter(Boolean);
-    const ungrouped = state.assets.filter(
-      (entry) => !state.assetGroups.some((candidate) => candidate.asset_ids.includes(entry.id)),
-    );
     el("asset-focus-meta").textContent = `${plural(members.length, "asset", "assets")} · ${plural(state.items.filter((entry) => members.some((member) => credentialUsesAsset(entry, member.id))).length, "credential", "credentials")}`;
     el("asset-focus-note").textContent = "A reusable bundle of targets. Membership is a view over the assets, not a copy.";
     renderAssetFocusRelated(members.map((entry) => entry.name));
     addAssetFocusAction("Edit asset group", "", () => beginAssetGroupEdit(group.id));
     addAssetFocusAction("Delete asset group", "danger", () => deleteAssetGroupFromTree(group.id));
-    if (ungrouped.length) {
+    const ungroupedCount = state.assets.filter(
+      (entry) => !state.assetGroups.some((candidate) => candidate.asset_ids.includes(entry.id)),
+    ).length;
+    if (ungroupedCount) {
       addAssetFocusAction("Show ungrouped", "quiet", () => {
         state.selectedAsset = { kind: "assetgroup", id: "ungrouped" };
         renderAssetFocus();
       });
     }
+  } else if (kind === "assetgroup" && selected?.id === "ungrouped") {
+    const ungrouped = state.assets.filter(
+      (entry) => !state.assetGroups.some((candidate) => candidate.asset_ids.includes(entry.id)),
+    );
+    el("asset-focus-meta").textContent = plural(ungrouped.length, "asset", "assets");
+    el("asset-focus-note").textContent = "Assets that do not belong to an asset group yet. They are still available to credentials and Environment.";
+    renderAssetFocusRelated(ungrouped.map((entry) => entry.name));
+    addAssetFocusAction("New asset", "", () => {
+      resetAssetForm();
+      openAssetSheet(el("asset-focus-actions"));
+    });
+    addAssetFocusAction("Align credential", "quiet", () => openAlignmentSheet(el("asset-focus-actions")));
   } else if (asset) {
     const users = state.items.filter((entry) => credentialUsesAsset(entry, asset.id));
     el("asset-focus-meta").textContent = `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)}`;
@@ -725,6 +742,7 @@ function renderAssetFocusInspector() {
       : "A target credential. Environment membership and credential alignment decide whether an agent can reach it.";
     renderAssetFocusRelated(users.map((entry) => entry.name || entry.id));
     addAssetFocusAction("Edit asset", "", () => beginAssetEdit(asset.id));
+    addAssetFocusAction("Align credential", "quiet", () => openAlignmentSheet(el("asset-focus-actions")));
     addAssetFocusAction("Delete asset", "danger", () => deleteAssetFromTree(asset.id));
   } else if (item) {
     el("asset-focus-meta").textContent = `${item.type} · ${plural((item.asset_ids || []).length + (item.asset_group_ids || []).length, "target", "targets")}`;
@@ -734,16 +752,20 @@ function renderAssetFocusInspector() {
       selectItem(item.id).catch((error) => message(error.message));
     });
   } else if (kind === "root") {
-    el("asset-focus-meta").textContent = `${plural(state.assets.length, "asset", "assets")} · ${plural(state.assetGroups.length, "asset group", "asset groups")}`;
+    const ungroupedCount = state.assets.filter(
+      (entry) => !state.assetGroups.some((candidate) => candidate.asset_ids.includes(entry.id)),
+    ).length;
+    el("asset-focus-meta").textContent = `${plural(state.assets.length, "asset", "assets")} · ${plural(state.assetGroups.length, "asset group", "asset groups")} · ${plural(ungroupedCount, "ungrouped", "ungrouped")}`;
     el("asset-focus-note").textContent = "Hosts, networks and URLs credentials can open, grouped the way you think about them. Environment decides which targets are authorized.";
     addAssetFocusAction("New asset group", "", () => {
       resetAssetGroupForm();
-      el("asset-group-form").scrollIntoView({ behavior: "smooth", block: "center" });
+      openAssetGroupSheet(el("asset-focus-actions"));
     });
     addAssetFocusAction("New asset", "quiet", () => {
       resetAssetForm();
-      el("asset-form").scrollIntoView({ behavior: "smooth", block: "center" });
+      openAssetSheet(el("asset-focus-actions"));
     });
+    addAssetFocusAction("Align credential", "quiet", () => openAlignmentSheet(el("asset-focus-actions")));
   }
 }
 
@@ -950,6 +972,82 @@ function syncAssetFields() {
       : "A URL is an HTTP origin with an optional path prefix. It is used by proxy routes.";
 }
 
+let assetSheetReturnFocus = null;
+let assetGroupSheetReturnFocus = null;
+let alignmentSheetReturnFocus = null;
+
+function anySheetOpen() {
+  return ["group-sheet", "agent-sheet", "asset-sheet", "asset-group-sheet", "alignment-sheet", "credential-sheet", "agent-enroll-sheet"]
+    .some((id) => el(id) && !el(id).hidden);
+}
+
+function closeSheetScrim() {
+  if (anySheetOpen()) return;
+  el("sheet-scrim").hidden = true;
+  document.body.classList.remove("sheet-open");
+}
+
+function openAssetSheet(opener = null) {
+  assetSheetReturnFocus = opener || document.activeElement;
+  closeAssetGroupSheet();
+  closeAlignmentSheet();
+  closeCredentialSheet();
+  closeAgentEnrollSheet();
+  el("sheet-scrim").hidden = false;
+  el("asset-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("asset-name").focus();
+}
+
+function closeAssetSheet() {
+  if (!el("asset-sheet") || el("asset-sheet").hidden) return;
+  el("asset-sheet").hidden = true;
+  closeSheetScrim();
+  if (assetSheetReturnFocus && !assetSheetReturnFocus.hidden) assetSheetReturnFocus.focus();
+  assetSheetReturnFocus = null;
+}
+
+function openAssetGroupSheet(opener = null) {
+  assetGroupSheetReturnFocus = opener || document.activeElement;
+  closeAssetSheet();
+  closeAlignmentSheet();
+  closeCredentialSheet();
+  closeAgentEnrollSheet();
+  el("sheet-scrim").hidden = false;
+  el("asset-group-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("asset-group-name").focus();
+}
+
+function closeAssetGroupSheet() {
+  if (!el("asset-group-sheet") || el("asset-group-sheet").hidden) return;
+  el("asset-group-sheet").hidden = true;
+  closeSheetScrim();
+  if (assetGroupSheetReturnFocus && !assetGroupSheetReturnFocus.hidden) assetGroupSheetReturnFocus.focus();
+  assetGroupSheetReturnFocus = null;
+}
+
+function openAlignmentSheet(opener = null) {
+  alignmentSheetReturnFocus = opener || document.activeElement;
+  closeAssetSheet();
+  closeAssetGroupSheet();
+  closeCredentialSheet();
+  closeAgentEnrollSheet();
+  renderAlignments();
+  el("sheet-scrim").hidden = false;
+  el("alignment-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("alignment-item").focus();
+}
+
+function closeAlignmentSheet() {
+  if (!el("alignment-sheet") || el("alignment-sheet").hidden) return;
+  el("alignment-sheet").hidden = true;
+  closeSheetScrim();
+  if (alignmentSheetReturnFocus && !alignmentSheetReturnFocus.hidden) alignmentSheetReturnFocus.focus();
+  alignmentSheetReturnFocus = null;
+}
+
 function resetAssetForm() {
   editingAsset = null;
   el("asset-form").reset();
@@ -957,8 +1055,7 @@ function resetAssetForm() {
   el("asset-port").value = "22";
   el("asset-form-title").textContent = "Add asset";
   el("asset-submit").textContent = "Add asset";
-  el("asset-cancel").hidden = true;
-  el("asset-delete").hidden = true;
+  if (el("asset-delete")) el("asset-delete").hidden = true;
   syncAssetFields();
 }
 
@@ -973,9 +1070,9 @@ function beginAssetEdit(id) {
   el("asset-notes").value = asset.notes || "";
   el("asset-form-title").textContent = "Edit asset";
   el("asset-submit").textContent = "Save asset";
-  el("asset-cancel").hidden = false;
-  el("asset-delete").hidden = false;
+  if (el("asset-delete")) el("asset-delete").hidden = false;
   syncAssetFields();
+  openAssetSheet();
 }
 
 function resetAssetGroupForm() {
@@ -983,8 +1080,7 @@ function resetAssetGroupForm() {
   el("asset-group-form").reset();
   el("asset-group-form-title").textContent = "Add asset group";
   el("asset-group-submit").textContent = "Add asset group";
-  el("asset-group-cancel").hidden = true;
-  el("asset-group-delete").hidden = true;
+  if (el("asset-group-delete")) el("asset-group-delete").hidden = true;
   renderAssetGroupMembers();
 }
 
@@ -996,9 +1092,9 @@ function beginAssetGroupEdit(id) {
   el("asset-group-description").value = group.description || "";
   el("asset-group-form-title").textContent = "Edit asset group";
   el("asset-group-submit").textContent = "Save asset group";
-  el("asset-group-cancel").hidden = false;
-  el("asset-group-delete").hidden = false;
+  if (el("asset-group-delete")) el("asset-group-delete").hidden = false;
   renderAssetGroupMembers();
+  openAssetGroupSheet();
 }
 
 function renderEnrollments() {
@@ -1776,9 +1872,19 @@ function renderBrokerWarning() {
   if (!warning) return;
   const stranded = strandedBrokerRules();
   warning.hidden = stranded.length === 0;
-  warning.textContent = stranded.length
-    ? `No target: ${stranded.join("; ")}. Align the credential to an asset or allow plaintext in the agent's access settings.`
-    : "";
+  warning.textContent = "";
+  if (!stranded.length) return;
+  const text = document.createElement("span");
+  text.textContent = `No target: ${stranded.join("; ")}. Align the credential to an asset or allow plaintext in the agent's access settings.`;
+  const action = document.createElement("button");
+  action.type = "button";
+  action.className = "quiet";
+  action.textContent = "Align credentials";
+  action.addEventListener("click", () => {
+    activateTab("assets");
+    openAlignmentSheet(action);
+  });
+  warning.append(text, action);
 }
 
 function treeNode(label, kind, children = [], badge = "", icon = "") {
@@ -2972,6 +3078,11 @@ function renderEnvironmentFocus() {
 
 function openAgentSheet(agentId, opener = null) {
   if (el("group-sheet") && !el("group-sheet").hidden) closeGroupSheet();
+  closeAssetSheet();
+  closeAssetGroupSheet();
+  closeAlignmentSheet();
+  closeCredentialSheet();
+  closeAgentEnrollSheet();
   agentSheetReturnFocus = opener || document.activeElement;
   activeAgentSheetId = agentId;
   el("sheet-scrim").hidden = false;
@@ -2984,8 +3095,7 @@ function openAgentSheet(agentId, opener = null) {
 function closeAgentSheet() {
   if (el("agent-sheet").hidden) return;
   el("agent-sheet").hidden = true;
-  el("sheet-scrim").hidden = true;
-  document.body.classList.remove("sheet-open");
+  closeSheetScrim();
   activeAgentSheetId = null;
   if (agentSheetReturnFocus && !agentSheetReturnFocus.hidden) agentSheetReturnFocus.focus();
   agentSheetReturnFocus = null;
@@ -3432,6 +3542,11 @@ function groupSheetFocusables() {
 }
 
 function openGroupSheet(opener = null) {
+  closeAssetSheet();
+  closeAssetGroupSheet();
+  closeAlignmentSheet();
+  closeCredentialSheet();
+  closeAgentEnrollSheet();
   groupSheetReturnFocus = opener || document.activeElement;
   el("sheet-scrim").hidden = false;
   el("group-sheet").hidden = false;
@@ -3442,8 +3557,7 @@ function openGroupSheet(opener = null) {
 function closeGroupSheet() {
   if (el("group-sheet").hidden) return;
   el("group-sheet").hidden = true;
-  el("sheet-scrim").hidden = true;
-  document.body.classList.remove("sheet-open");
+  closeSheetScrim();
   if (groupSheetReturnFocus && !groupSheetReturnFocus.hidden) {
     groupSheetReturnFocus.focus();
   }
@@ -3743,7 +3857,7 @@ function bloomLayout() {
   const padY = Math.max(18, height * 0.045);
   const cellW = (width - padX * 2) / columns;
   const cellH = (height - padY * 2) / rows;
-  const radius = Math.max(36, Math.min(cellW * 0.36, cellH * 0.38, 132));
+  const radius = Math.max(48, Math.min(cellW * 0.48, cellH * 0.5, count === 1 ? 200 : 170));
   scene.blooms.forEach((bloom, index) => {
     const column = index % columns;
     const row = Math.floor(index / columns);
@@ -4148,14 +4262,14 @@ function renderBloom() {
   if (status) {
     const denied = state.events.filter((event) => event.decision === "deny" || event.decision === "error").length;
     status.textContent = state.events.length
-      ? `${state.events.length} events · ${scene.blooms.length} blooms · ${scene.petals.length} petals${denied ? ` · ${denied} denied` : ""}`
+      ? `${state.events.length} events · ${scene.blooms.length} ${scene.blooms.length === 1 ? "bloom" : "blooms"} · ${scene.petals.length} ${scene.petals.length === 1 ? "petal" : "petals"}${denied ? ` · ${denied} denied` : ""}`
       : "";
   }
   const canvas = el("event-bloom");
   if (canvas) {
     canvas.setAttribute(
       "aria-label",
-      `Audit pond: ${scene.blooms.length} blooms, ${state.events.length} events, ${scene.petals.length} petals.`,
+      `Audit pond: ${scene.blooms.length} ${scene.blooms.length === 1 ? "bloom" : "blooms"}, ${state.events.length} events, ${scene.petals.length} ${scene.petals.length === 1 ? "petal" : "petals"}.`,
     );
   }
   if (state.eventView === "bloom") {
@@ -4301,13 +4415,55 @@ function syncSshFields() {
     : "";
 }
 
+let credentialSheetReturnFocus = null;
+let agentEnrollReturnFocus = null;
+
+function openCredentialSheet(opener = null) {
+  credentialSheetReturnFocus = opener || document.activeElement;
+  closeAgentEnrollSheet();
+  el("sheet-scrim").hidden = false;
+  el("credential-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("item-name").focus();
+}
+
+function closeCredentialSheet() {
+  if (!el("credential-sheet") || el("credential-sheet").hidden) return;
+  el("credential-sheet").hidden = true;
+  closeSheetScrim();
+  if (credentialSheetReturnFocus && !credentialSheetReturnFocus.hidden) credentialSheetReturnFocus.focus();
+  credentialSheetReturnFocus = null;
+}
+
+function resetAgentForm() {
+  if (!el("agent-form")) return;
+  el("agent-form").reset();
+  el("agent-public-key").value = "";
+}
+
+function openAgentEnrollSheet(opener = null) {
+  agentEnrollReturnFocus = opener || document.activeElement;
+  closeCredentialSheet();
+  el("sheet-scrim").hidden = false;
+  el("agent-enroll-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("agent-name").focus();
+}
+
+function closeAgentEnrollSheet() {
+  if (!el("agent-enroll-sheet") || el("agent-enroll-sheet").hidden) return;
+  el("agent-enroll-sheet").hidden = true;
+  closeSheetScrim();
+  if (agentEnrollReturnFocus && !agentEnrollReturnFocus.hidden) agentEnrollReturnFocus.focus();
+  agentEnrollReturnFocus = null;
+}
+
 function resetCredentialForm() {
   editingItem = null;
   el("create-form").reset();
   el("item-type").disabled = false;
   el("credential-form-title").textContent = "Add a credential";
   el("credential-submit").textContent = "Add credential";
-  el("cancel-edit-credential").hidden = true;
   el("item-public-key").value = "";
   syncSshFields();
 }
@@ -4327,9 +4483,7 @@ async function beginCredentialEdit() {
   syncSshFields();
   el("credential-form-title").textContent = "Edit credential";
   el("credential-submit").textContent = "Save changes";
-  el("cancel-edit-credential").hidden = false;
-  el("item-name").focus();
-  el("create-form").scrollIntoView({ behavior: "smooth", block: "center" });
+  openCredentialSheet();
 }
 
 async function revealSelected() {
@@ -4568,6 +4722,7 @@ el("create-form").addEventListener("submit", async (event) => {
       }),
     });
     resetCredentialForm();
+    closeCredentialSheet();
     await loadItems();
     await loadManagement();
     if (editing) {
@@ -4585,9 +4740,9 @@ el("edit-credential").addEventListener("click", () => {
   beginCredentialEdit().catch((error) => message(error.message));
 });
 
-el("cancel-edit-credential").addEventListener("click", () => {
+el("credential-sheet-close").addEventListener("click", () => {
   resetCredentialForm();
-  message("");
+  closeCredentialSheet();
 });
 
 el("reveal-button").addEventListener("click", () => {
@@ -4656,6 +4811,7 @@ el("agent-form").addEventListener("submit", async (event) => {
       }),
     });
     el("agent-form").reset();
+    closeAgentEnrollSheet();
     showEnrollment(data);
     await loadManagement();
     message("Agent added.");
@@ -4752,7 +4908,6 @@ function showEnrollment(data) {
     ? "I stored the private seed"
     : "Done";
   show("enrollment-result", true);
-  show("agent-form", false);
   el("enrollment-done").focus();
 }
 
@@ -4776,7 +4931,6 @@ function clearEnrollment() {
   el("enrollment-id").textContent = "";
   el("enrollment-result").classList.remove("fade-out");
   show("enrollment-result", false);
-  show("agent-form", true);
 }
 
 async function copyValue(value, label) {
@@ -4871,12 +5025,15 @@ el("asset-kind").addEventListener("change", syncAssetFields);
 el("asset-search")?.addEventListener("input", renderAssets);
 el("asset-focus-new-group").addEventListener("click", () => {
   resetAssetGroupForm();
-  el("asset-group-form").scrollIntoView({ behavior: "smooth", block: "center" });
+  openAssetGroupSheet(el("asset-focus-new-group"));
 });
 el("asset-focus-new-asset").addEventListener("click", () => {
   resetAssetForm();
-  el("asset-form").scrollIntoView({ behavior: "smooth", block: "center" });
+  openAssetSheet(el("asset-focus-new-asset"));
 });
+el("asset-sheet-close").addEventListener("click", () => { resetAssetForm(); closeAssetSheet(); });
+el("asset-group-sheet-close").addEventListener("click", () => { resetAssetGroupForm(); closeAssetGroupSheet(); });
+el("alignment-sheet-close").addEventListener("click", () => closeAlignmentSheet());
 el("alignment-item").addEventListener("change", loadAlignmentSelection);
 
 el("asset-form").addEventListener("submit", async (event) => {
@@ -4897,6 +5054,7 @@ el("asset-form").addEventListener("submit", async (event) => {
       body: JSON.stringify(payload),
     });
     resetAssetForm();
+    closeAssetSheet();
     await loadManagement();
     message(editing ? "Asset updated." : "Asset added.");
   } catch (error) {
@@ -4904,7 +5062,7 @@ el("asset-form").addEventListener("submit", async (event) => {
   }
 });
 
-el("asset-cancel").addEventListener("click", resetAssetForm);
+el("asset-cancel")?.addEventListener("click", resetAssetForm);
 el("asset-delete").addEventListener("click", async () => {
   if (!editingAsset) return;
   const asset = assetById(editingAsset);
@@ -4914,6 +5072,7 @@ el("asset-delete").addEventListener("click", async () => {
   try {
     await api(`/api/assets/${editingAsset}/delete`, { method: "POST" });
     resetAssetForm();
+    closeAssetSheet();
     await loadManagement();
     message("Asset deleted.");
   } catch (error) {
@@ -4939,6 +5098,7 @@ el("asset-group-form").addEventListener("submit", async (event) => {
     });
     const editing = Boolean(editingAssetGroup);
     resetAssetGroupForm();
+    closeAssetGroupSheet();
     await loadManagement();
     message(editing ? "Asset group updated." : "Asset group added.");
   } catch (error) {
@@ -4946,7 +5106,7 @@ el("asset-group-form").addEventListener("submit", async (event) => {
   }
 });
 
-el("asset-group-cancel").addEventListener("click", resetAssetGroupForm);
+el("asset-group-cancel")?.addEventListener("click", resetAssetGroupForm);
 el("asset-group-delete").addEventListener("click", async () => {
   if (!editingAssetGroup) return;
   const group = assetGroupById(editingAssetGroup);
@@ -4956,6 +5116,7 @@ el("asset-group-delete").addEventListener("click", async () => {
   try {
     await api(`/api/asset-groups/${editingAssetGroup}/delete`, { method: "POST" });
     resetAssetGroupForm();
+    closeAssetGroupSheet();
     await loadManagement();
     message("Asset group deleted.");
   } catch (error) {
@@ -4981,6 +5142,7 @@ el("alignment-save").addEventListener("click", async () => {
       body: JSON.stringify({ asset_ids: assetIds, asset_group_ids: assetGroupIds }),
     });
     await loadItems();
+    closeAlignmentSheet();
     message("Alignments saved.");
   } catch (error) {
     message(error.message, "error");
@@ -5057,7 +5219,7 @@ el("env-focus-new-group").addEventListener("click", () => {
 el("env-focus-add-credential").addEventListener("click", () => {
   resetCredentialForm();
   activateTab("credentials");
-  el("item-name").focus();
+  openCredentialSheet(el("env-focus-add-credential"));
 });
 el("env-focus-up").addEventListener("click", () => moveFocusSelected(-1));
 el("env-focus-down").addEventListener("click", () => moveFocusSelected(1));
@@ -5099,19 +5261,35 @@ el("sheet-scrim").addEventListener("click", () => {
   resetGroupForm();
   closeGroupSheet();
   closeAgentSheet();
+  resetAssetForm();
+  closeAssetSheet();
+  resetAssetGroupForm();
+  closeAssetGroupSheet();
+  closeAlignmentSheet();
+  resetCredentialForm();
+  closeCredentialSheet();
+  resetAgentForm();
+  closeAgentEnrollSheet();
 });
 
 document.addEventListener("keydown", (event) => {
   const groupOpen = !el("group-sheet").hidden;
   const agentOpen = !el("agent-sheet").hidden;
-  if (!groupOpen && !agentOpen) return;
+  const assetOpen = el("asset-sheet") && !el("asset-sheet").hidden;
+  const assetGroupOpen = el("asset-group-sheet") && !el("asset-group-sheet").hidden;
+  const alignmentOpen = el("alignment-sheet") && !el("alignment-sheet").hidden;
+  const credentialOpen = el("credential-sheet") && !el("credential-sheet").hidden;
+  const agentEnrollOpen = el("agent-enroll-sheet") && !el("agent-enroll-sheet").hidden;
+  if (!groupOpen && !agentOpen && !assetOpen && !assetGroupOpen && !alignmentOpen && !credentialOpen && !agentEnrollOpen) return;
   if (event.key === "Escape") {
     event.preventDefault();
-    if (groupOpen) {
-      resetGroupForm();
-      closeGroupSheet();
-    }
+    if (groupOpen) { resetGroupForm(); closeGroupSheet(); }
     if (agentOpen) closeAgentSheet();
+    if (assetOpen) { resetAssetForm(); closeAssetSheet(); }
+    if (assetGroupOpen) { resetAssetGroupForm(); closeAssetGroupSheet(); }
+    if (alignmentOpen) closeAlignmentSheet();
+    if (credentialOpen) { resetCredentialForm(); closeCredentialSheet(); }
+    if (agentEnrollOpen) { resetAgentForm(); closeAgentEnrollSheet(); }
     return;
   }
   if (!groupOpen || event.key !== "Tab") return;
@@ -5253,15 +5431,19 @@ el("season-clear").addEventListener("click", () => {
   clearSeason(scope, id, name);
 });
 
-el("quick-add-credential").addEventListener("click", () => {
+el("credential-add").addEventListener("click", () => {
   resetCredentialForm();
-  activateTab("credentials");
-  el("item-name").focus();
+  openCredentialSheet(el("credential-add"));
 });
 
-el("quick-add-agent").addEventListener("click", () => {
-  activateTab("agents");
-  el("agent-name").focus();
+el("agent-add").addEventListener("click", () => {
+  resetAgentForm();
+  openAgentEnrollSheet(el("agent-add"));
+});
+
+el("agent-enroll-close").addEventListener("click", () => {
+  resetAgentForm();
+  closeAgentEnrollSheet();
 });
 
 el("item-search").addEventListener("input", renderItems);

@@ -134,9 +134,13 @@
             <h2 id="tab-title">Environment</h2>
             <p id="tab-subtitle" class="muted">Manage access groups and see exactly what each agent can reach.</p>
           </div>
-          <div class="workspace-actions">
-            <button id="quick-add-credential" type="button" class="quiet">Add credential</button>
-            <button id="quick-add-agent" type="button" class="quiet">Add agent</button>
+          <div id="page-actions" class="workspace-actions" aria-label="Page actions">
+            <button id="env-focus-new-group" type="button">+ New group</button>
+            <button id="env-focus-add-credential" type="button" class="quiet">+ Credential</button>
+            <button id="credential-add" type="button">+ Add credential</button>
+            <button id="agent-add" type="button">+ Add agent</button>
+            <button id="asset-focus-new-group" type="button">+ Asset group</button>
+            <button id="asset-focus-new-asset" type="button" class="quiet">+ Asset</button>
           </div>
         </header>
 
@@ -154,10 +158,6 @@
                     <span><b id="env-focus-group-count">0</b> <span id="env-focus-group-label">groups</span></span>
                     <span><b id="env-focus-credential-count">0</b> <span id="env-focus-credential-label">credentials</span></span>
                     <span><b id="env-focus-host-count">0</b> <span id="env-focus-host-label">assets</span></span>
-                  </div>
-                  <div class="button-row">
-                    <button id="env-focus-new-group" type="button">+ New group</button>
-                    <button id="env-focus-add-credential" type="button" class="quiet">+ Credential</button>
                   </div>
                 </div>
               </div>
@@ -284,7 +284,7 @@
               </div>
               <input id="item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter credentials">
               <ul id="item-list" class="item-list"></ul>
-              <p id="empty-state" class="empty-state" hidden>No credentials yet. Add your first one below.</p>
+              <p id="empty-state" class="empty-state" hidden>No credentials yet. Use + Add credential to create your first one.</p>
             </section>
 
             <section class="card detail-card">
@@ -309,59 +309,6 @@
             </section>
           </div>
 
-          <section class="card form-card">
-            <div class="section-head">
-              <h3 id="credential-form-title">Add a credential</h3>
-              <div class="button-row">
-                <span class="field-hint">The secret is encrypted before it is stored.</span>
-                <button id="cancel-edit-credential" type="button" class="quiet" hidden>Cancel edit</button>
-              </div>
-            </div>
-            <form id="create-form" class="form-grid">
-              <div>
-                <label for="item-type">Type</label>
-                <select id="item-type">
-                  <option value="password">Login</option>
-                  <option value="token">API token</option>
-                  <option value="ssh">SSH key</option>
-                  <option value="recovery">Recovery code</option>
-                  <option value="note">Secure note</option>
-                </select>
-              </div>
-              <div>
-                <label for="item-name">Name</label>
-                <input id="item-name" type="text" maxlength="128" required>
-              </div>
-              <div>
-                <label for="item-username">Account or username <span class="optional">optional</span></label>
-                <input id="item-username" type="text" maxlength="128">
-              </div>
-              <div>
-                <label for="item-url">Host or URL <span class="optional">optional</span></label>
-                <input id="item-url" type="text" maxlength="512" placeholder="https://api.example.com">
-              </div>
-              <div class="span-2">
-                <label for="item-notes">Notes <span class="optional">optional</span></label>
-                <textarea id="item-notes" rows="2" maxlength="1024"></textarea>
-              </div>
-              <div class="span-2">
-                <label id="item-secret-label" for="item-secret">Secret</label>
-                <textarea id="item-secret" rows="3" required></textarea>
-              </div>
-              <div id="ssh-key-panel" class="span-2" hidden>
-                <div class="button-row">
-                  <button id="generate-ssh-key" type="button">Generate SSH key</button>
-                  <span class="field-hint">Ed25519. The private key is encrypted in the vault; the public key goes in GitHub or another authorized_keys file.</span>
-                </div>
-                <label for="item-public-key">Public key</label>
-                <textarea id="item-public-key" rows="3" readonly placeholder="Generate a key to fill this field"></textarea>
-                <button id="copy-public-key" type="button" class="quiet">Copy public key</button>
-              </div>
-              <div class="span-2 form-actions">
-                <button id="credential-submit" type="submit">Add credential</button>
-              </div>
-            </form>
-          </section>
         </section>
 
         <section id="tab-assets" class="tab-panel" role="tabpanel" aria-label="Assets" hidden>
@@ -377,10 +324,6 @@
                     <span><b id="asset-focus-asset-count">0</b> <span id="asset-focus-asset-label">assets</span></span>
                     <span><b id="asset-focus-group-count">0</b> <span id="asset-focus-group-label">groups</span></span>
                     <span><b id="asset-focus-ungrouped-count">0</b> ungrouped</span>
-                  </div>
-                  <div class="button-row">
-                    <button id="asset-focus-new-group" type="button">+ Asset group</button>
-                    <button id="asset-focus-new-asset" type="button" class="quiet">+ Asset</button>
                   </div>
                 </div>
               </div>
@@ -424,96 +367,6 @@
             </aside>
           </div>
 
-          <div class="split">
-            <section class="card form-card">
-              <div class="section-head">
-                <h3 id="asset-form-title">Add asset</h3>
-                <button id="asset-cancel" type="button" class="quiet" hidden>Cancel edit</button>
-              </div>
-              <form id="asset-form" class="form-grid">
-                <div>
-                  <label for="asset-name">Name</label>
-                  <input id="asset-name" type="text" maxlength="128" required>
-                </div>
-                <div>
-                  <label for="asset-kind">Type</label>
-                  <select id="asset-kind">
-                    <option value="host">Host</option>
-                    <option value="network">Network</option>
-                    <option value="url">URL</option>
-                  </select>
-                </div>
-                <div class="span-2">
-                  <label for="asset-address">Address</label>
-                  <input id="asset-address" type="text" maxlength="512" required placeholder="service.example">
-                </div>
-                <div>
-                  <label for="asset-port">Port <span class="optional">hosts only</span></label>
-                  <input id="asset-port" type="number" min="0" max="65535" value="22">
-                </div>
-                <div class="span-2">
-                  <label for="asset-notes">Notes <span class="optional">optional</span></label>
-                  <textarea id="asset-notes" rows="2" maxlength="1024"></textarea>
-                </div>
-                <p id="asset-hint" class="field-hint span-2">A host is one exact destination. A network uses CIDR notation and is a grouping scope, not an SSH target. A URL is an HTTP origin with an optional path prefix.</p>
-                <div class="span-2 form-actions">
-                  <button id="asset-submit" type="submit">Add asset</button>
-                  <button id="asset-delete" type="button" class="danger" hidden>Delete asset</button>
-                </div>
-              </form>
-            </section>
-
-            <section class="card form-card">
-              <div class="section-head">
-                <h3 id="asset-group-form-title">Add asset group</h3>
-                <button id="asset-group-cancel" type="button" class="quiet" hidden>Cancel edit</button>
-              </div>
-              <form id="asset-group-form" class="form-grid">
-                <div class="span-2">
-                  <label for="asset-group-name">Name</label>
-                  <input id="asset-group-name" type="text" maxlength="128" required>
-                </div>
-                <div class="span-2">
-                  <label for="asset-group-description">Description <span class="optional">optional</span></label>
-                  <textarea id="asset-group-description" rows="2" maxlength="512"></textarea>
-                </div>
-                <div class="span-2">
-                  <label>Assets in this group</label>
-                  <div id="asset-group-members" class="check-list"></div>
-                </div>
-                <div class="span-2 form-actions">
-                  <button id="asset-group-submit" type="submit">Add asset group</button>
-                  <button id="asset-group-delete" type="button" class="danger" hidden>Delete asset group</button>
-                </div>
-              </form>
-            </section>
-          </div>
-
-          <section class="card">
-            <div class="section-head">
-              <div>
-                <h3>Credential alignments</h3>
-                <p class="muted">A credential can open many assets and asset groups. Alignment says what it can open; Environment says which targets are authorized.</p>
-              </div>
-            </div>
-            <div class="form-grid">
-              <div class="span-2">
-                <label for="alignment-item">Credential</label>
-                <select id="alignment-item"></select>
-              </div>
-              <div>
-                <label>Assets</label>
-                <div id="alignment-assets" class="check-list"></div>
-              </div>
-              <div>
-                <label>Asset groups</label>
-                <div id="alignment-groups" class="check-list"></div>
-              </div>
-              <div class="span-2 form-actions">
-                <button id="alignment-save" type="button">Save alignments</button>
-              </div>
-            </div>
-          </section>
         </section>
 
         <section id="tab-agents" class="tab-panel" role="tabpanel" aria-label="Agents" hidden>
@@ -526,7 +379,7 @@
           </div>
           <p id="broker-warning" class="warning" role="status" hidden></p>
           <ul id="agent-list" class="agent-grid"></ul>
-          <p id="agent-empty" class="empty-state" hidden>No agents yet. Add one below.</p>
+          <p id="agent-empty" class="empty-state" hidden>No agents yet. Use + Add agent to register one.</p>
 
           <section id="pending-enrollments-card" class="card" hidden>
             <div class="section-head">
@@ -537,35 +390,6 @@
               <span id="enrollment-count" class="count"></span>
             </div>
             <ul id="enrollment-list" class="item-list"></ul>
-          </section>
-
-          <section class="card form-card">
-            <div class="section-head"><h3>Add an agent</h3><span class="safe-label">public key is safe to share</span></div>
-            <form id="agent-form" class="form-grid">
-              <div class="span-2">
-                <label for="agent-name">Agent name</label>
-                <input id="agent-name" type="text" maxlength="128" required>
-              </div>
-              <div class="span-2 dropzone" id="agent-key-drop" tabindex="0">
-                <strong>Recommended: use a key generated on the agent</strong>
-                <span>Run <code>lotus agent-keygen</code> on the agent host, then drag the <code>.hex</code> or <code>.pub</code> file here.</span>
-                <input id="agent-key-file" type="file" accept=".hex,.pub,.txt" hidden>
-                <button id="agent-key-browse" type="button" class="quiet">Choose public key file</button>
-              </div>
-              <div class="span-2">
-                <label for="agent-public-key">Agent public key <span class="safe-label">safe to share</span></label>
-                <textarea id="agent-public-key" rows="3" maxlength="8192"
-                          placeholder="Paste the 3,904-character hex public key — never a 64-character private seed"></textarea>
-                <p class="field-hint">Public key only. A 64-character value is a private seed, not a public key, and is rejected here.</p>
-              </div>
-              <div class="span-2">
-                <label class="inline"><input id="agent-vault-generate" type="checkbox"> Let Lotus generate the keypair instead <span class="optional">advanced</span></label>
-                <p class="field-hint">Only use this if the agent cannot generate its own key. The result shows a private seed and a one-time claim token; both are secret. Give the token to the agent and keep the seed out of chat.</p>
-              </div>
-              <div class="span-2 form-actions">
-                <button type="submit">Add agent</button>
-              </div>
-            </form>
           </section>
 
           <section id="enrollment-result" class="enrollment" hidden>
@@ -1016,6 +840,180 @@
     </form>
     <div class="sheet-actions">
       <button id="group-submit" type="submit" form="group-form">Save and apply access</button>
+    </div>
+  </aside>
+
+  <aside id="credential-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="credential-form-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="credential-form-title">Add a credential</h2>
+        <p class="muted">The secret is encrypted before it is stored.</p>
+      </div>
+      <button id="credential-sheet-close" type="button" class="quiet sheet-close" aria-label="Close credential settings">Close</button>
+    </div>
+    <form id="create-form" class="form-grid sheet-form">
+      <div>
+        <label for="item-type">Type</label>
+        <select id="item-type">
+          <option value="password">Login</option>
+          <option value="token">API token</option>
+          <option value="ssh">SSH key</option>
+          <option value="recovery">Recovery code</option>
+          <option value="note">Secure note</option>
+        </select>
+      </div>
+      <div>
+        <label for="item-name">Name</label>
+        <input id="item-name" type="text" maxlength="128" required>
+      </div>
+      <div>
+        <label for="item-username">Account or username <span class="optional">optional</span></label>
+        <input id="item-username" type="text" maxlength="128">
+      </div>
+      <div>
+        <label for="item-url">Host or URL <span class="optional">optional</span></label>
+        <input id="item-url" type="text" maxlength="512" placeholder="https://api.example.com">
+      </div>
+      <div class="span-2">
+        <label for="item-notes">Notes <span class="optional">optional</span></label>
+        <textarea id="item-notes" rows="2" maxlength="1024"></textarea>
+      </div>
+      <div class="span-2">
+        <label id="item-secret-label" for="item-secret">Secret</label>
+        <textarea id="item-secret" rows="3" required></textarea>
+      </div>
+      <div id="ssh-key-panel" class="span-2" hidden>
+        <div class="button-row">
+          <button id="generate-ssh-key" type="button">Generate SSH key</button>
+          <span class="field-hint">Ed25519. The private key is encrypted in the vault; the public key goes in GitHub or another authorized_keys file.</span>
+        </div>
+        <label for="item-public-key">Public key</label>
+        <textarea id="item-public-key" rows="3" readonly placeholder="Generate a key to fill this field"></textarea>
+        <button id="copy-public-key" type="button" class="quiet">Copy public key</button>
+      </div>
+    </form>
+    <div class="sheet-actions">
+      <button id="credential-submit" type="submit" form="create-form">Add credential</button>
+    </div>
+  </aside>
+
+  <aside id="agent-enroll-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="agent-enroll-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="agent-enroll-title">Add an agent</h2>
+        <p class="muted">Use a public key generated on the agent. The private key never enters the vault.</p>
+      </div>
+      <button id="agent-enroll-close" type="button" class="quiet sheet-close" aria-label="Close add agent">Close</button>
+    </div>
+    <form id="agent-form" class="form-grid sheet-form">
+      <div class="span-2">
+        <label for="agent-name">Agent name</label>
+        <input id="agent-name" type="text" maxlength="128" required>
+      </div>
+      <div class="span-2 dropzone" id="agent-key-drop" tabindex="0">
+        <strong>Recommended: use a key generated on the agent</strong>
+        <span>Run <code>lotus agent-keygen</code> on the agent host, then drag the <code>.hex</code> or <code>.pub</code> file here.</span>
+        <input id="agent-key-file" type="file" accept=".hex,.pub,.txt" hidden>
+        <button id="agent-key-browse" type="button" class="quiet">Choose public key file</button>
+      </div>
+      <div class="span-2">
+        <label for="agent-public-key">Agent public key <span class="safe-label">safe to share</span></label>
+        <textarea id="agent-public-key" rows="3" maxlength="8192"
+                  placeholder="Paste the 3,904-character hex public key — never a 64-character private seed"></textarea>
+        <p class="field-hint">Public key only. A 64-character value is a private seed, not a public key, and is rejected here.</p>
+      </div>
+      <div class="span-2">
+        <label class="inline"><input id="agent-vault-generate" type="checkbox"> Let Lotus generate the keypair instead <span class="optional">advanced</span></label>
+        <p class="field-hint">Only use this if the agent cannot generate its own key. The result shows a private seed and a one-time claim token; both are secret. Give the token to the agent and keep the seed out of chat.</p>
+      </div>
+    </form>
+    <div class="sheet-actions">
+      <button id="agent-submit" type="submit" form="agent-form">Add agent</button>
+    </div>
+  </aside>
+
+  <aside id="asset-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="asset-form-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="asset-form-title">Add asset</h2>
+        <p id="asset-sheet-meta" class="muted">A host, network, or URL that a credential can open.</p>
+      </div>
+      <button id="asset-sheet-close" type="button" class="quiet sheet-close" aria-label="Close asset settings">Close</button>
+    </div>
+    <form id="asset-form" class="form-grid sheet-form">
+      <div>
+        <label for="asset-name">Name</label>
+        <input id="asset-name" type="text" maxlength="128" required>
+      </div>
+      <div>
+        <label for="asset-kind">Type</label>
+        <select id="asset-kind">
+          <option value="host">Host</option>
+          <option value="network">Network</option>
+          <option value="url">URL</option>
+        </select>
+      </div>
+      <div class="span-2">
+        <label for="asset-address">Address</label>
+        <input id="asset-address" type="text" maxlength="512" required placeholder="service.example">
+      </div>
+      <div>
+        <label for="asset-port">Port <span class="optional">hosts only</span></label>
+        <input id="asset-port" type="number" min="0" max="65535" value="22">
+      </div>
+      <div class="span-2">
+        <label for="asset-notes">Notes <span class="optional">optional</span></label>
+        <textarea id="asset-notes" rows="2" maxlength="1024"></textarea>
+      </div>
+      <p id="asset-hint" class="field-hint span-2">A host is one exact destination. A network uses CIDR notation and is a grouping scope, not an SSH target. A URL is an HTTP origin with an optional path prefix.</p>
+    </form>
+    <div class="sheet-actions">
+      <button id="asset-submit" type="submit" form="asset-form">Add asset</button>
+      <button id="asset-delete" type="button" class="danger" hidden>Delete asset</button>
+    </div>
+  </aside>
+
+  <aside id="asset-group-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="asset-group-form-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="asset-group-form-title">Add asset group</h2>
+        <p class="muted">A reusable bundle of assets. Membership is a view over the assets, not a copy.</p>
+      </div>
+      <button id="asset-group-sheet-close" type="button" class="quiet sheet-close" aria-label="Close asset group settings">Close</button>
+    </div>
+    <form id="asset-group-form" class="create-form sheet-form">
+      <label for="asset-group-name">Name</label>
+      <input id="asset-group-name" type="text" maxlength="128" required>
+      <label for="asset-group-description">Description <span class="optional">optional</span></label>
+      <textarea id="asset-group-description" rows="2" maxlength="512"></textarea>
+      <label>Assets in this group</label>
+      <div id="asset-group-members" class="check-list"></div>
+      <p class="field-hint">Click an asset to include it. A credential aligned to the group can open every asset in it.</p>
+    </form>
+    <div class="sheet-actions">
+      <button id="asset-group-submit" type="submit" form="asset-group-form">Add asset group</button>
+      <button id="asset-group-delete" type="button" class="danger" hidden>Delete asset group</button>
+    </div>
+  </aside>
+
+  <aside id="alignment-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="alignment-sheet-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="alignment-sheet-title">Align credential</h2>
+        <p class="muted">Choose the assets and asset groups this credential can open.</p>
+      </div>
+      <button id="alignment-sheet-close" type="button" class="quiet sheet-close" aria-label="Close credential alignment">Close</button>
+    </div>
+    <div class="create-form sheet-form">
+      <label for="alignment-item">Credential</label>
+      <select id="alignment-item"></select>
+      <label>Assets</label>
+      <div id="alignment-assets" class="check-list"></div>
+      <label>Asset groups</label>
+      <div id="alignment-groups" class="check-list"></div>
+    </div>
+    <div class="sheet-actions">
+      <button id="alignment-save" type="button">Save alignments</button>
     </div>
   </aside>
 
