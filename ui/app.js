@@ -16,6 +16,7 @@ const state = {
   backups: null,
   events: [],
   eventNextBefore: null,
+  eventView: localStorage.getItem("lotus.eventView") === "list" ? "list" : "bloom",
   tls: null,
   selected: null,
   selectedEnvironment: null,
@@ -123,6 +124,8 @@ const ACTION_LABELS = {
   "item.delete": "deleted a credential",
   "item.reveal": "revealed a secret",
   "item.metadata_read": "read credential metadata",
+  "item.assets": "changed credential targets",
+  "exec.request": "used brokered SSH",
   "agent.enroll": "added an agent",
   "agent.update": "renamed an agent",
   "agent.disable": "disabled an agent",
@@ -166,6 +169,8 @@ function activateTab(name) {
   if (subtitle) subtitle.textContent = TAB_SUBTITLES[title] || "";
   if (title === "activity") {
     loadEvents().catch((error) => message(error.message, "error"));
+  } else {
+    bloomStop();
   }
   const quickCredential = el("quick-add-credential");
   const quickAgent = el("quick-add-agent");
@@ -3122,6 +3127,598 @@ function renderEvents() {
     ? `Showing #${oldest}–#${newest}${state.eventNextBefore ? " · older events available" : " · end of log"}`
     : "";
   el("events-older").hidden = state.eventNextBefore === null;
+  renderBloom();
+}
+
+/* Activity bloom: one petal per audit path, the field turning slowly behind it. */
+const BLOOM = {
+  canvas: null,
+  ctx: null,
+  frame: null,
+  observer: null,
+  scene: null,
+  width: 0,
+  height: 0,
+  dpr: 1,
+  spin: 0,
+  lastTs: 0,
+  hover: null,
+  start: 0,
+  reduced: false,
+  palette: null,
+};
+
+function bloomHash(value) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function bloomAlpha(hex, alpha) {
+  const value = String(hex || "").trim();
+  const match = /^#([0-9a-f]{6})$/i.exec(value);
+  if (!match) return value;
+  const number = Number.parseInt(match[1], 16);
+  return `rgba(${(number >> 16) & 255}, ${(number >> 8) & 255}, ${number & 255}, ${alpha})`;
+}
+
+function bloomPalette() {
+  if (BLOOM.palette) return BLOOM.palette;
+  const styles = getComputedStyle(document.documentElement);
+  const read = (name, fallback) => styles.getPropertyValue(name).trim() || fallback;
+  BLOOM.palette = {
+    teal: read("--teal", "#4ec7b4"),
+    gold: read("--gold", "#d6a84f"),
+    danger: read("--danger", "#d77a6c"),
+    text: read("--text", "#eef4f7"),
+    muted: read("--muted", "#93a9b7"),
+    line: read("--line", "#294150"),
+    panel: read("--panel", "#14222d"),
+    mono: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
+  };
+  return BLOOM.palette;
+}
+
+function bloomFlow(event) {
+  const action = String(event.action || "");
+  const actor = String(event.actor_type || "");
+  const surface = event.source && event.source.surface;
+  if (actor === "human" || surface === "gui") return { side: "admin", direction: "in" };
+  if (actor === "system") return { side: "field", direction: "in" };
+  if (/^(exec|proxy)\./.test(action)) {
+    return {
+      side: "host",
+      direction: /^(exec\.request|proxy\.(request|allow))$/.test(action) ? "out" : "in",
+    };
+  }
+  return {
+    side: "agent",
+    direction: /^(grant\.request|grant\.redeem|item\.reveal|agent\.seed_claim|item\.metadata_read)$/.test(action)
+      ? "in"
+      : "out",
+  };
+}
+
+function bloomTargetLabel(event) {
+  const target = String(event.target || "");
+  if (!target) return "";
+  if (target.startsWith("host:")) return target.slice(5);
+  if (target.startsWith("asset:")) {
+    const id = target.split(":")[1] || "";
+    return id ? `asset ${id}…` : "asset";
+  }
+  if (target.startsWith("item:")) return `credential ${target.slice(5, 13)}…`;
+  if (target.startsWith("agent:")) return `agent ${target.slice(6, 14)}…`;
+  if (target.startsWith("grant:")) return `grant ${target.slice(6, 14)}…`;
+  return target.length > 34 ? `${target.slice(0, 31)}…` : target;
+}
+
+function buildBloomScene(events) {
+  const ordered = [...events].reverse();
+  const total = ordered.length;
+  const petals = [];
+  const admin = [];
+  const field = [];
+  ordered.forEach((event, index) => {
+    const flow = bloomFlow(event);
+    const entry = { event, index, flow };
+    if (flow.side === "admin") {
+      admin.push(entry);
+      return;
+    }
+    if (flow.side === "field") {
+      field.push(entry);
+      return;
+    }
+    const seed = bloomHash(
+      `${event.seq}:${event.actor_id}:${event.action}:${event.target || ""}`,
+    );
+    const angle =
+      -Math.PI / 2 +
+      (index / Math.max(total, 1)) * Math.PI * 2 +
+      ((seed % 101) / 101 - 0.5) * 0.045;
+    const long = flow.side === "host" ? 0.92 : 0.68;
+    const short = flow.side === "host" ? 0.68 : 0.50;
+    const denied = event.decision === "deny" || event.decision === "error";
+    petals.push({
+      event,
+      index,
+      flow,
+      angle,
+      length: Math.min(0.99, (flow.direction === "out" ? long : short) + ((seed >>> 7) % 9) / 100),
+      width: flow.side === "host" ? 0.18 : 0.14,
+      color: denied ? "danger" : flow.side === "host" ? "gold" : "teal",
+      alpha: 0.24 + 0.76 * (index / Math.max(total - 1, 1)),
+      denied,
+      isNew: index >= total - 14,
+    });
+  });
+  return { petals, admin, field, total };
+}
+
+function bloomResize() {
+  const canvas = BLOOM.canvas;
+  if (!canvas) return false;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return false;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  BLOOM.width = rect.width;
+  BLOOM.height = rect.height;
+  BLOOM.dpr = dpr;
+  const width = Math.round(rect.width * dpr);
+  const height = Math.round(rect.height * dpr);
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  BLOOM.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return true;
+}
+
+function bloomInit() {
+  const canvas = el("event-bloom");
+  if (!canvas || !canvas.getContext) return false;
+  BLOOM.canvas = canvas;
+  BLOOM.ctx = canvas.getContext("2d");
+  BLOOM.reduced =
+    Boolean(window.matchMedia) && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  canvas.addEventListener("pointermove", bloomPointerMove);
+  canvas.addEventListener("pointerleave", bloomPointerLeave);
+  if (window.ResizeObserver) {
+    BLOOM.observer = new ResizeObserver(() => {
+      if (state.eventView !== "bloom" || !BLOOM.scene) return;
+      if (bloomResize()) bloomDraw(performance.now());
+    });
+    BLOOM.observer.observe(canvas);
+  }
+  window.addEventListener("resize", () => {
+    if (state.eventView === "bloom" && BLOOM.scene && bloomResize()) {
+      bloomDraw(performance.now());
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.eventView === "bloom" && !BLOOM.frame) bloomStart();
+  });
+  return true;
+}
+
+function bloomStart() {
+  if (state.eventView !== "bloom") return;
+  if (!BLOOM.canvas && !bloomInit()) return;
+  if (!bloomResize()) return;
+  if (!BLOOM.scene) BLOOM.scene = buildBloomScene(state.events);
+  BLOOM.start = performance.now();
+  BLOOM.lastTs = 0;
+  bloomDraw(BLOOM.start);
+  if (!BLOOM.frame) BLOOM.frame = requestAnimationFrame(bloomLoop);
+}
+
+function bloomStop() {
+  if (BLOOM.frame) cancelAnimationFrame(BLOOM.frame);
+  BLOOM.frame = null;
+}
+
+function bloomLoop(timestamp) {
+  if (!BLOOM.scene || state.eventView !== "bloom" || document.hidden) {
+    BLOOM.frame = null;
+    return;
+  }
+  const delta = Math.min(120, timestamp - (BLOOM.lastTs || timestamp));
+  BLOOM.lastTs = timestamp;
+  if (!BLOOM.reduced) BLOOM.spin += delta * 0.000045;
+  bloomDraw(timestamp);
+  BLOOM.frame = requestAnimationFrame(bloomLoop);
+}
+
+function bloomPath(ctx, angle, length, width) {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const sideX = -sin;
+  const sideY = cos;
+  const half = Math.max(1.5, length * width);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.bezierCurveTo(
+    cos * length * 0.28 + sideX * half,
+    sin * length * 0.28 + sideY * half,
+    cos * length * 0.72 + sideX * half * 0.62,
+    sin * length * 0.72 + sideY * half * 0.62,
+    cos * length,
+    sin * length,
+  );
+  ctx.bezierCurveTo(
+    cos * length * 0.72 - sideX * half * 0.62,
+    sin * length * 0.72 - sideY * half * 0.62,
+    cos * length * 0.28 - sideX * half,
+    sin * length * 0.28 - sideY * half,
+    0,
+    0,
+  );
+  ctx.closePath();
+}
+
+function bloomDrawPetal(ctx, petal, cx, cy, radius, now) {
+  const palette = bloomPalette();
+  const paint = palette[petal.color] || palette.teal;
+  const appeared = BLOOM.reduced
+    ? 1
+    : Math.max(0, Math.min(1, (now - BLOOM.start - petal.index * 13) / 620));
+  if (appeared <= 0) return;
+  const eased = 1 - Math.pow(1 - appeared, 3);
+  const length = radius * petal.length * eased;
+  const hovered = BLOOM.hover === petal;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.globalAlpha = petal.alpha * (hovered ? 1 : 0.92);
+  const gradient = ctx.createLinearGradient(
+    0,
+    0,
+    Math.cos(petal.angle) * length,
+    Math.sin(petal.angle) * length,
+  );
+  gradient.addColorStop(0, bloomAlpha(paint, 0.03));
+  gradient.addColorStop(0.55, bloomAlpha(paint, 0.24));
+  gradient.addColorStop(1, bloomAlpha(paint, petal.denied ? 0.7 : 0.58));
+  bloomPath(ctx, petal.angle, length, petal.width);
+  ctx.fillStyle = gradient;
+  ctx.fill();
+  ctx.lineWidth = hovered ? 1.8 : 1;
+  ctx.strokeStyle = bloomAlpha(paint, hovered ? 0.95 : 0.58);
+  ctx.stroke();
+
+  ctx.globalAlpha = petal.alpha * (hovered ? 0.8 : 0.42);
+  bloomPath(ctx, petal.angle + 0.018, length * 0.68, petal.width * 0.58);
+  ctx.fillStyle = bloomAlpha(paint, 0.055);
+  ctx.fill();
+  ctx.lineWidth = 0.65;
+  ctx.strokeStyle = bloomAlpha(paint, 0.62);
+  ctx.stroke();
+
+  ctx.globalAlpha = petal.alpha * (hovered ? 0.8 : 0.34);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(Math.cos(petal.angle) * length * 0.9, Math.sin(petal.angle) * length * 0.9);
+  ctx.lineWidth = 0.7;
+  ctx.strokeStyle = bloomAlpha(paint, 0.55);
+  ctx.stroke();
+
+  if (!BLOOM.reduced && (petal.isNew || hovered)) {
+    const period = 2.8;
+    const phase = ((now / 1000) + petal.index * 0.31) % period;
+    let travel = phase <= period / 2 ? phase / (period / 2) : (period - phase) / (period / 2);
+    if (petal.flow.direction === "in") travel = 1 - travel;
+    const distance = length * 0.9 * travel;
+    ctx.globalAlpha = 0.9;
+    ctx.beginPath();
+    ctx.arc(Math.cos(petal.angle) * distance, Math.sin(petal.angle) * distance, hovered ? 2.4 : 1.5, 0, Math.PI * 2);
+    ctx.fillStyle = bloomAlpha(paint, 0.95);
+    ctx.shadowColor = bloomAlpha(paint, 0.8);
+    ctx.shadowBlur = 8;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
+
+function bloomDrawField(ctx, cx, cy, radius) {
+  const palette = bloomPalette();
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(BLOOM.spin);
+  ctx.setLineDash([2, 9]);
+  for (const [ring, alpha] of [
+    [0.98, 0.26],
+    [0.86, 0.18],
+    [0.72, 0.12],
+  ]) {
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * ring, 0, Math.PI * 2);
+    ctx.strokeStyle = bloomAlpha(palette.line, alpha);
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  for (let index = 0; index < 64; index += 1) {
+    const angle = (index / 64) * Math.PI * 2;
+    const orbit = radius * (0.80 + 0.07 * Math.sin(index * 1.7 + BLOOM.spin * 2));
+    ctx.beginPath();
+    ctx.arc(Math.cos(angle) * orbit, Math.sin(angle) * orbit, index % 7 === 0 ? 1.4 : 0.8, 0, Math.PI * 2);
+    ctx.fillStyle = bloomAlpha(index % 7 === 0 ? palette.gold : palette.teal, index % 7 === 0 ? 0.34 : 0.2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function bloomStemPoint(cx, cy, bottom, progress) {
+  const x = cx + Math.sin(progress * Math.PI) * 9;
+  const y = cy + (bottom - cy) * progress;
+  return { x, y };
+}
+
+function bloomDrawStem(ctx, cx, cy, radius, scene) {
+  const palette = bloomPalette();
+  const bottom = BLOOM.height - 28;
+  const startY = cy + radius * 0.1;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(cx, startY);
+  ctx.bezierCurveTo(cx - 10, cy + (bottom - cy) * 0.35, cx + 12, cy + (bottom - cy) * 0.68, cx, bottom);
+  ctx.strokeStyle = bloomAlpha(palette.muted, 0.58);
+  ctx.lineWidth = 2.1;
+  ctx.stroke();
+
+  for (const progress of [0.58, 0.4]) {
+    const point = bloomStemPoint(cx, cy, bottom, progress);
+    const side = progress > 0.5 ? -1 : 1;
+    ctx.beginPath();
+    ctx.moveTo(point.x, point.y);
+    ctx.quadraticCurveTo(
+      point.x + side * radius * 0.16,
+      point.y - radius * 0.08,
+      point.x + side * radius * 0.22,
+      point.y - radius * 0.02,
+    );
+    ctx.quadraticCurveTo(
+      point.x + side * radius * 0.12,
+      point.y + radius * 0.025,
+      point.x,
+      point.y,
+    );
+    ctx.fillStyle = bloomAlpha(palette.teal, 0.12);
+    ctx.fill();
+    ctx.strokeStyle = bloomAlpha(palette.teal, 0.3);
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+  }
+
+  ctx.beginPath();
+  ctx.arc(cx, bottom, 4, 0, Math.PI * 2);
+  ctx.fillStyle = bloomAlpha(palette.teal, 0.8);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx, bottom, 8, 0, Math.PI * 2);
+  ctx.strokeStyle = bloomAlpha(palette.teal, 0.22);
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  const admin = scene ? scene.admin : [];
+  admin.forEach((entry, index) => {
+    const progress = (index + 1) / (admin.length + 1);
+    const point = bloomStemPoint(cx, cy, bottom, progress);
+    const newest = index === admin.length - 1;
+    ctx.beginPath();
+    ctx.arc(point.x, point.y, newest ? 3.2 : 2, 0, Math.PI * 2);
+    ctx.fillStyle = bloomAlpha(palette.gold, newest ? 0.95 : 0.55);
+    if (newest && !BLOOM.reduced) {
+      ctx.shadowColor = bloomAlpha(palette.gold, 0.8);
+      ctx.shadowBlur = 10;
+    }
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  });
+
+  ctx.textAlign = "center";
+  ctx.font = `9px ${palette.mono}`;
+  ctx.fillStyle = bloomAlpha(palette.muted, 0.8);
+  ctx.fillText("localhost · admin", cx, bottom + 17);
+  ctx.restore();
+}
+
+function bloomDrawCenter(ctx, cx, cy, radius, now) {
+  const palette = bloomPalette();
+  const pulse = BLOOM.reduced ? 1 : 1 + Math.sin(now / 520) * 0.035;
+  const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 0.32);
+  glow.addColorStop(0, bloomAlpha(palette.teal, 0.18));
+  glow.addColorStop(0.55, bloomAlpha(palette.teal, 0.06));
+  glow.addColorStop(1, bloomAlpha(palette.teal, 0));
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.32, 0, Math.PI * 2);
+  ctx.fill();
+
+  for (let index = 0; index < 8; index += 1) {
+    const angle = (index / 8) * Math.PI * 2 - Math.PI / 2;
+    ctx.save();
+    ctx.translate(cx, cy);
+    bloomPath(ctx, angle, radius * 0.17 * pulse, 0.25);
+    ctx.fillStyle = bloomAlpha(index % 2 === 0 ? palette.teal : palette.gold, 0.14);
+    ctx.fill();
+    ctx.strokeStyle = bloomAlpha(index % 2 === 0 ? palette.teal : palette.gold, 0.32);
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.105 * pulse, 0, Math.PI * 2);
+  ctx.fillStyle = "#0a141c";
+  ctx.fill();
+  ctx.strokeStyle = bloomAlpha(palette.teal, 0.8);
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.07, 0, Math.PI * 2);
+  ctx.strokeStyle = bloomAlpha(palette.gold, 0.45);
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `600 ${Math.max(8, Math.round(radius * 0.042))}px ${palette.mono}`;
+  ctx.fillStyle = bloomAlpha(palette.text, 0.9);
+  ctx.fillText("LOTUS", cx, cy + 0.5);
+  ctx.textBaseline = "alphabetic";
+}
+
+function bloomDraw(now) {
+  const ctx = BLOOM.ctx;
+  if (!ctx || !BLOOM.scene) return;
+  const width = BLOOM.width;
+  const height = BLOOM.height;
+  if (!width || !height) return;
+  const cx = width / 2;
+  const cy = height * 0.46;
+  const radius = Math.min(width * 0.46, height * 0.4);
+  ctx.clearRect(0, 0, width, height);
+  bloomDrawField(ctx, cx, cy, radius);
+  bloomDrawStem(ctx, cx, cy, radius, BLOOM.scene);
+  for (const petal of BLOOM.scene.petals) {
+    bloomDrawPetal(ctx, petal, cx, cy, radius, now);
+  }
+  bloomDrawCenter(ctx, cx, cy, radius, now);
+}
+
+function bloomHitTest(x, y) {
+  if (!BLOOM.scene) return null;
+  const width = BLOOM.width;
+  const height = BLOOM.height;
+  const cx = width / 2;
+  const cy = height * 0.46;
+  const radius = Math.min(width * 0.46, height * 0.4);
+  const dx = x - cx;
+  const dy = y - cy;
+  const distance = Math.hypot(dx, dy);
+  if (distance < radius * 0.12 || distance > radius * 1.02) return null;
+  const angle = Math.atan2(dy, dx);
+  let best = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const petal of BLOOM.scene.petals) {
+    let difference = angle - petal.angle;
+    while (difference > Math.PI) difference -= Math.PI * 2;
+    while (difference < -Math.PI) difference += Math.PI * 2;
+    const angular = Math.abs(difference);
+    if (angular > petal.width * 1.5) continue;
+    const radial = distance / (radius * petal.length);
+    if (radial < 0.14 || radial > 1.05) continue;
+    const score = angular * 2 + Math.abs(radial - 0.62) * 0.4;
+    if (score < bestScore) {
+      bestScore = score;
+      best = petal;
+    }
+  }
+  return best;
+}
+
+function bloomShowTooltip(petal, x, y) {
+  const tooltip = el("bloom-tooltip");
+  if (!tooltip) return;
+  const event = petal.event;
+  const title = document.createElement("strong");
+  title.textContent = `#${event.seq} · ${ACTION_LABELS[event.action] || event.action}`;
+  const meta = document.createElement("div");
+  meta.className = "muted";
+  meta.textContent = [
+    event.decision,
+    event.actor_type,
+    event.actor_id,
+    bloomTargetLabel(event),
+    event.ts,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  tooltip.replaceChildren(title, meta);
+  tooltip.hidden = false;
+  const stage = BLOOM.canvas.parentElement;
+  const stageRect = stage.getBoundingClientRect();
+  const width = tooltip.offsetWidth;
+  let left = x + 14;
+  let top = y + 14;
+  if (left + width > stageRect.width - 8) left = x - width - 14;
+  if (top + tooltip.offsetHeight > stageRect.height - 8) top = y - tooltip.offsetHeight - 14;
+  tooltip.style.left = `${Math.max(8, left)}px`;
+  tooltip.style.top = `${Math.max(8, top)}px`;
+}
+
+function bloomPointerMove(event) {
+  if (!BLOOM.scene) return;
+  const rect = BLOOM.canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  const petal = bloomHitTest(x, y);
+  if (petal !== BLOOM.hover) {
+    BLOOM.hover = petal;
+    BLOOM.canvas.style.cursor = petal ? "pointer" : "default";
+    if (petal) bloomShowTooltip(petal, x, y);
+    else el("bloom-tooltip").hidden = true;
+  } else if (petal) {
+    bloomShowTooltip(petal, x, y);
+  }
+}
+
+function bloomPointerLeave() {
+  BLOOM.hover = null;
+  const tooltip = el("bloom-tooltip");
+  if (tooltip) tooltip.hidden = true;
+  if (BLOOM.canvas) BLOOM.canvas.style.cursor = "default";
+}
+
+function renderBloom() {
+  const scene = buildBloomScene(state.events);
+  BLOOM.scene = scene;
+  const empty = el("bloom-empty");
+  if (empty) empty.hidden = state.events.length !== 0;
+  const status = el("bloom-status");
+  if (status) {
+    const denied = state.events.filter((event) => event.decision === "deny" || event.decision === "error").length;
+    status.textContent = state.events.length
+      ? `${state.events.length} events · ${scene.petals.length} petals${denied ? ` · ${denied} denied` : ""}`
+      : "";
+  }
+  const canvas = el("event-bloom");
+  if (canvas) {
+    canvas.setAttribute(
+      "aria-label",
+      `Audit activity bloom: ${state.events.length} events, ${scene.petals.length} agent and host paths.`,
+    );
+  }
+  if (state.eventView === "bloom") {
+    BLOOM.start = performance.now();
+    bloomStart();
+  } else {
+    bloomStop();
+  }
+}
+
+function setEventView(view) {
+  state.eventView = view === "list" ? "list" : "bloom";
+  try {
+    localStorage.setItem("lotus.eventView", state.eventView);
+  } catch (_error) {
+    // Storage can be unavailable in a hardened browser; the view still works.
+  }
+  const bloomButton = el("events-view-bloom");
+  const listButton = el("events-view-list");
+  if (bloomButton) bloomButton.setAttribute("aria-pressed", String(state.eventView === "bloom"));
+  if (listButton) listButton.setAttribute("aria-pressed", String(state.eventView === "list"));
+  const bloomView = el("event-bloom-view");
+  const listView = el("event-list-view");
+  if (bloomView) bloomView.hidden = state.eventView !== "bloom";
+  if (listView) listView.hidden = state.eventView !== "list";
+  if (state.eventView === "bloom") renderBloom();
+  else bloomStop();
 }
 
 
@@ -4062,6 +4659,10 @@ el("group-schedule-edit").addEventListener("click", () => {
 el("refresh-events").addEventListener("click", () => {
   loadEvents().catch((error) => message(error.message));
 });
+
+el("events-view-bloom").addEventListener("click", () => setEventView("bloom"));
+el("events-view-list").addEventListener("click", () => setEventView("list"));
+setEventView(state.eventView);
 
 el("events-newest").addEventListener("click", () => {
   loadEvents().catch((error) => message(error.message));

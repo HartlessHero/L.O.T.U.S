@@ -674,7 +674,13 @@
 
         <section id="tab-activity" class="tab-panel" role="tabpanel" aria-label="Activity" hidden>
           <div class="section-head">
-            <h3>Activity</h3>
+            <div class="event-heading">
+              <h3>Activity</h3>
+              <div class="event-view-toggle" role="group" aria-label="Activity view">
+                <button id="events-view-bloom" type="button" class="quiet" aria-pressed="true">Bloom</button>
+                <button id="events-view-list" type="button" class="quiet" aria-pressed="false">List</button>
+              </div>
+            </div>
             <div class="event-controls">
               <label for="event-limit">Per page</label>
               <select id="event-limit">
@@ -686,11 +692,29 @@
               <button id="refresh-events" type="button" class="quiet">Refresh</button>
             </div>
           </div>
-          <ul id="event-list" class="event-list"></ul>
-          <p id="event-empty" class="empty-state" hidden>No activity yet.</p>
-          <div class="event-pager">
-            <span id="event-status" class="muted"></span>
-            <button id="events-older" type="button" class="quiet" hidden>Older events</button>
+          <div id="event-bloom-view" class="bloom-view">
+            <div class="bloom-stage">
+              <canvas id="event-bloom" role="img" aria-label="Audit activity bloom"></canvas>
+              <p id="bloom-empty" class="bloom-empty" hidden>No activity yet.</p>
+              <div id="bloom-tooltip" class="bloom-tooltip" hidden></div>
+            </div>
+            <div class="bloom-footer">
+              <span id="bloom-status" class="muted"></span>
+              <div class="bloom-legend" aria-hidden="true">
+                <span class="bloom-key"><i class="agent"></i>Agent to Lotus</span>
+                <span class="bloom-key"><i class="host"></i>Lotus to host</span>
+                <span class="bloom-key"><i class="admin"></i>Admin stem</span>
+                <span class="bloom-key"><i class="denied"></i>Denied</span>
+              </div>
+            </div>
+          </div>
+          <div id="event-list-view" hidden>
+            <ul id="event-list" class="event-list"></ul>
+            <p id="event-empty" class="empty-state" hidden>No activity yet.</p>
+            <div class="event-pager">
+              <span id="event-status" class="muted"></span>
+              <button id="events-older" type="button" class="quiet" hidden>Older events</button>
+            </div>
           </div>
         </section>
 
