@@ -2320,11 +2320,44 @@ async function deleteAgent(id, name) {
   }
 }
 
+const UNGROUPED_CREDENTIALS = "__ungrouped_credentials__";
+const UNGROUPED_ASSETS = "__ungrouped_assets__";
+
+function ungroupedCredentialItems() {
+  const grouped = new Set(state.credentialGroups.flatMap((credentialGroup) => credentialGroup.item_ids));
+  return state.items.filter((item) => !grouped.has(item.id));
+}
+
+function ungroupedAssets() {
+  const grouped = new Set(state.assetGroups.flatMap((assetGroup) => assetGroup.asset_ids));
+  return state.assets.filter((asset) => !grouped.has(asset.id));
+}
+
+function credentialGroupMemberIds(id) {
+  return id === UNGROUPED_CREDENTIALS
+    ? ungroupedCredentialItems().map((item) => item.id)
+    : credentialGroupById(id)?.item_ids || [];
+}
+
+function assetGroupMemberIds(id) {
+  return id === UNGROUPED_ASSETS
+    ? ungroupedAssets().map((asset) => asset.id)
+    : assetGroupById(id)?.asset_ids || [];
+}
+
 function toggleCredentialGroup(id) {
-  const wasSelected = groupDraftCredentialGroups.has(id);
-  if (wasSelected) groupDraftCredentialGroups.delete(id);
-  else groupDraftCredentialGroups.add(id);
-  for (const member of credentialGroupById(id)?.item_ids || []) {
+  const wasSelected = id === UNGROUPED_CREDENTIALS
+    ? credentialGroupMemberIds(id).every((member) => groupDraftItems.has(member))
+    : groupDraftCredentialGroups.has(id);
+  if (id === UNGROUPED_CREDENTIALS) {
+    if (wasSelected) groupDraftCredentialGroups.delete(id);
+    else groupDraftCredentialGroups.add(id);
+  } else if (wasSelected) {
+    groupDraftCredentialGroups.delete(id);
+  } else {
+    groupDraftCredentialGroups.add(id);
+  }
+  for (const member of credentialGroupMemberIds(id)) {
     if (wasSelected) groupDraftItems.delete(member);
     else groupDraftItems.add(member);
   }
@@ -2332,10 +2365,18 @@ function toggleCredentialGroup(id) {
 }
 
 function toggleAssetGroup(id) {
-  const wasSelected = groupDraftAssetGroups.has(id);
-  if (wasSelected) groupDraftAssetGroups.delete(id);
-  else groupDraftAssetGroups.add(id);
-  for (const member of assetGroupById(id)?.asset_ids || []) {
+  const wasSelected = id === UNGROUPED_ASSETS
+    ? assetGroupMemberIds(id).every((member) => groupDraftAssets.has(member))
+    : groupDraftAssetGroups.has(id);
+  if (id === UNGROUPED_ASSETS) {
+    if (wasSelected) groupDraftAssetGroups.delete(id);
+    else groupDraftAssetGroups.add(id);
+  } else if (wasSelected) {
+    groupDraftAssetGroups.delete(id);
+  } else {
+    groupDraftAssetGroups.add(id);
+  }
+  for (const member of assetGroupMemberIds(id)) {
     if (wasSelected) groupDraftAssets.delete(member);
     else groupDraftAssets.add(member);
   }
@@ -2484,6 +2525,23 @@ function fillCredentialGroupTransferList(list, query) {
       })),
     ));
   }
+  const ungrouped = ungroupedCredentialItems();
+  if (ungrouped.length) {
+    const label = `Ungrouped credentials · ${plural(ungrouped.length, "credential", "credentials")}`;
+    if (!needle || label.toLowerCase().includes(needle)) {
+      list.append(transferGroupShell(
+        label,
+        ungrouped.every((item) => groupDraftItems.has(item.id)),
+        "Add all",
+        () => toggleCredentialGroup(UNGROUPED_CREDENTIALS),
+        ungrouped.map((item) => ({
+          label: item.name || item.id,
+          selected: groupDraftItems.has(item.id),
+          onToggle: () => toggleGroupDraftItem(item.id),
+        })),
+      ));
+    }
+  }
   if (!list.children.length) {
     const empty = document.createElement("li");
     empty.className = "transfer-empty";
@@ -2513,6 +2571,23 @@ function fillAssetGroupTransferList(list, query) {
         onToggle: () => toggleGroupDraftAsset(asset.id),
       })),
     ));
+  }
+  const ungrouped = ungroupedAssets();
+  if (ungrouped.length) {
+    const label = `Ungrouped assets · ${plural(ungrouped.length, "asset", "assets")}`;
+    if (!needle || label.toLowerCase().includes(needle)) {
+      list.append(transferGroupShell(
+        label,
+        ungrouped.every((asset) => groupDraftAssets.has(asset.id)),
+        "Add all",
+        () => toggleAssetGroup(UNGROUPED_ASSETS),
+        ungrouped.map((asset) => ({
+          label: assetLabel(asset),
+          selected: groupDraftAssets.has(asset.id),
+          onToggle: () => toggleGroupDraftAsset(asset.id),
+        })),
+      ));
+    }
   }
   if (!list.children.length) {
     const empty = document.createElement("li");
@@ -4707,25 +4782,12 @@ function setupDropTargets() {
 }
 
 function renderGroups() {
-  const availableItems = el("group-items-available");
-  const selectedItems = el("group-items-selected");
   const availableAgents = el("group-agents-available");
   const selectedAgents = el("group-agents-selected");
-  if (!availableItems || !selectedAgents) return;
+  if (!availableAgents || !selectedAgents) return;
 
-  const itemName = (item) => item.name || item.id;
   const agentName = (agent) => agent.name;
   const selectableAgents = state.agents.filter((agent) => agent.status !== "revoked");
-
-  fillTransferList(
-    availableItems,
-    "items",
-    groupDraftItems,
-    state.items,
-    itemName,
-    el("group-item-search").value,
-  );
-  fillSelectedList(selectedItems, "items", groupDraftItems, state.items, itemName);
   fillCredentialGroupTransferList(
     el("group-credential-groups-available"),
     el("group-credential-group-search").value,
@@ -4737,8 +4799,9 @@ function renderGroups() {
     state.credentialGroups,
     (group) => `${group.name} · ${plural(group.item_ids.length, "credential", "credentials")}`,
   );
-  el("group-credential-group-count").textContent = `${state.credentialGroups.length} total · ${groupDraftCredentialGroups.size} assigned`;
-  el("group-credential-group-selected-count").textContent = `${groupDraftCredentialGroups.size} selected`;
+  const selectedCredentialGroups = [...groupDraftCredentialGroups].filter((id) => id !== UNGROUPED_CREDENTIALS).length;
+  el("group-credential-group-count").textContent = `${state.credentialGroups.length} total · ${selectedCredentialGroups} assigned`;
+  el("group-credential-group-selected-count").textContent = `${selectedCredentialGroups} selected`;
   fillTransferList(
     availableAgents,
     "agents",
@@ -4749,32 +4812,15 @@ function renderGroups() {
   );
   fillSelectedList(selectedAgents, "agents", groupDraftAgents, selectableAgents, agentName);
 
-  el("group-item-count").textContent = `${state.items.length} total · ${groupDraftItems.size} assigned`;
-  el("group-item-selected-count").textContent = `${groupDraftItems.size} selected`;
   el("group-agent-count").textContent =
     `${selectableAgents.length} total · ${groupDraftAgents.size} assigned`;
   el("group-agent-selected-count").textContent = `${groupDraftAgents.size} selected`;
 
-  const assetEntries = state.assets.map((asset) => ({
-    kind: "asset",
-    id: asset.id,
-    label: assetLabel(asset),
-  }));
   const assetGroupEntries = state.assetGroups.map((group) => ({
     kind: "assetgroup",
     id: group.id,
     label: `${group.name} · ${plural(group.asset_ids.length, "asset", "assets")}`,
   }));
-  fillAssetTransferList(
-    el("group-assets-available"),
-    groupDraftAssets,
-    assetEntries,
-    el("group-asset-search").value,
-  );
-  const selectedAssets = assetEntries.filter((entry) => groupDraftAssets.has(entry.id));
-  fillAssetSelectedList(el("group-assets-selected"), groupDraftAssets, selectedAssets);
-  el("group-asset-count").textContent = `${assetEntries.length} total · ${groupDraftAssets.size} assigned`;
-  el("group-asset-selected-count").textContent = `${groupDraftAssets.size} selected`;
 
   fillAssetGroupTransferList(
     el("group-asset-groups-available"),
@@ -4782,8 +4828,9 @@ function renderGroups() {
   );
   const selectedAssetGroups = assetGroupEntries.filter((entry) => groupDraftAssetGroups.has(entry.id));
   fillAssetSelectedList(el("group-asset-groups-selected"), groupDraftAssetGroups, selectedAssetGroups);
-  el("group-asset-group-count").textContent = `${assetGroupEntries.length} total · ${groupDraftAssetGroups.size} assigned`;
-  el("group-asset-group-selected-count").textContent = `${groupDraftAssetGroups.size} selected`;
+  const selectedAssetGroupCount = [...groupDraftAssetGroups].filter((id) => id !== UNGROUPED_ASSETS).length;
+  el("group-asset-group-count").textContent = `${assetGroupEntries.length} total · ${selectedAssetGroupCount} assigned`;
+  el("group-asset-group-selected-count").textContent = `${selectedAssetGroupCount} selected`;
 
   const list = el("group-list");
   list.textContent = "";
@@ -6953,7 +7000,7 @@ el("group-form").addEventListener("submit", async (event) => {
     item_ids: [...expandedItems],
     agent_ids: [...groupDraftAgents],
     asset_ids: [...groupDraftAssets],
-    asset_group_ids: [...groupDraftAssetGroups],
+    asset_group_ids: [...groupDraftAssetGroups].filter((id) => id !== UNGROUPED_ASSETS),
   };
   const editing = editingGroup;
   try {
@@ -7111,9 +7158,7 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-el("group-item-search").addEventListener("input", renderGroups);
 el("group-agent-search").addEventListener("input", renderGroups);
-el("group-asset-search").addEventListener("input", renderGroups);
 el("group-asset-group-search").addEventListener("input", renderGroups);
 el("group-credential-group-search").addEventListener("input", renderGroups);
 

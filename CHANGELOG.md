@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.7 — 2026-12-15
+
+- Remove the standalone Credentials and Assets lists from the access-group editor. Settings now expose only **Credential groups**, **Agents**, and **Asset groups**.
+- Keep individual items reachable through their groups: each group row nests its members, and ungrouped items appear as **Ungrouped credentials** / **Ungrouped assets** group rows.
+- Selecting a credential group or asset group selects all current members; deselecting clears them. Existing asset-group membership expands to its assets when the editor opens.
+
 ## 0.25.6 — 2026-12-15
 
 - In the access-group settings sheet, show each credential group and asset group with its member items nested underneath.
