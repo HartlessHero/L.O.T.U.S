@@ -7,7 +7,7 @@ mod tls;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -5233,32 +5233,17 @@ fn domain_scope_matches(scope: &str, host: &str) -> bool {
     }
 }
 
-/// A network asset authorizes any resolved address inside its CIDR. All
-/// addresses returned for a DNS name must be in scope; a split answer is
-/// denied rather than letting the resolver choose an out-of-scope address.
+/// An IP/subnet asset authorizes literal IP addresses inside its CIDR.
+/// DNS names belong to a domain asset, which avoids a second resolution
+/// between the scope check and the connection.
 fn network_allows_host(network: &str, host: &str) -> bool {
     let Ok(network) = network.parse::<IpNet>() else {
         return false;
     };
-    if let Ok(address) = host.parse::<IpAddr>() {
-        return network.contains(&address);
-    }
-    let Ok(addresses) = (host, 0).to_socket_addrs() else {
+    let Ok(address) = host.parse::<IpAddr>() else {
         return false;
     };
-    let want_ipv4 = network.addr().is_ipv4();
-    let mut found = false;
-    for address in addresses {
-        let ip = address.ip();
-        if ip.is_ipv4() != want_ipv4 {
-            continue;
-        }
-        found = true;
-        if !network.contains(&ip) {
-            return false;
-        }
-    }
-    found
+    network.contains(&address)
 }
 
 fn prepare_agent_exec(
@@ -6765,7 +6750,8 @@ mod tests {
     fn network_targets_are_cidr_scoped() {
         assert!(network_allows_host("192.168.0.0/16", "192.168.2.10"));
         assert!(network_allows_host("192.168.0.0/16", "192.168.255.255"));
-        assert!(network_allows_host("127.0.0.0/8", "localhost"));
+        assert!(network_allows_host("127.0.0.0/8", "127.0.0.1"));
+        assert!(!network_allows_host("192.168.0.0/16", "radarr.home"));
         assert!(!network_allows_host("192.168.0.0/16", "10.0.0.5"));
         assert!(!network_allows_host("192.168.0.0/16", "192.168.0.0/24"));
         assert!(!network_allows_host("not-a-network", "192.168.2.10"));

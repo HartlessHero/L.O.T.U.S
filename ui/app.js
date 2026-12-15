@@ -967,7 +967,7 @@ function syncAssetFields() {
     ? "192.168.2.0/24 or 192.168.2.10"
     : "radarr.home or *.home";
   el("asset-hint").textContent = kind === "network"
-    ? "An IP or subnet authorizes any host and any port inside it for aligned credentials."
+    ? "An IP or subnet authorizes any IP and any port inside it for aligned credentials."
     : "A domain authorizes that name on any port. Use *.example.com to include subdomains.";
 }
 

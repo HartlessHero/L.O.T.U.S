@@ -297,14 +297,14 @@ alignment says what the credential can open. An environment authorizes agents, c
 assets; the target is reachable only when all four edges exist, and removing any edge closes the
 path immediately. Saving an environment aligns each of its credentials to every target the
 environment authorizes, so adding an IP/subnet, domain or asset group does not leave those
-credentials stranded. A network asset authorizes any host and any port inside its CIDR; the agent
+credentials stranded. A network asset authorizes any IP and any port inside its CIDR; the agent
 chooses the concrete target at execution.
 
 For an SSH or password credential, the agent cannot redeem the secret; it calls `ssh_exec` with
 an `asset_id`, a target (for a network asset), an optional port, and a command. The daemon checks
 the signed `ExecRequest`, including its `issued_at` and nonce, before spending a one-use grant, then
 verifies `access_asset_allows(agent, item, asset)` and that the target is inside the network CIDR.
-A domain asset pins the name (or wildcard subtree); a network asset lets the agent choose any host
+A domain asset pins the name (or wildcard subtree); a network asset lets the agent choose any IP
 and port inside it. The credential supplies
 the username and authentication kind. Command arguments are data after the destination: the daemon
 does not match them against an allowlist and does not reject shell metacharacters, because the
@@ -313,7 +313,7 @@ no local shell, a capped output and a timeout that kills the local process group
 remote command may continue on the target; the executor cannot reliably terminate it.
 
 For HTTP, a proxy policy names an IP/subnet or domain asset instead of a host/path allowlist. An
-IP/subnet allows any host and port inside its CIDR; a domain allows that name (or wildcard) on any
+IP/subnet allows any IP and port inside its CIDR; a domain allows that name (or wildcard) on any
 port. Legacy URL assets keep their scheme, host, port and path boundary. All require environment
 access to the asset. Legacy host/path policies remain readable. The daemon attaches the secret and returns only the upstream response; the agent never
 sees the credential.

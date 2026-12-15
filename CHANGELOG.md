@@ -4,7 +4,7 @@
 
 Network and domain asset scopes.
 
-- Assets are now IP/subnet or domain scopes. A network authorizes any host and any port inside
+- Assets are now IP/subnet or domain scopes. A network authorizes any IP and any port inside
   its CIDR; a domain authorizes that name (or `*.parent` subtree) on any port. The MCP client
   chooses the concrete target for SSH (`target`, `port`) and HTTP (`url`).
 - Single IPs are accepted as `/32` network assets. Legacy host and URL rows remain readable and

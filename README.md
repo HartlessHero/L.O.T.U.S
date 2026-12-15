@@ -35,7 +35,7 @@ audit, and the off-host audit anchor is still an open design decision.
   until it is unlocked. Locking is one click, and the daemon auto-locks after
   15 minutes idle.
 - **Assets, not command policy.** An asset is an IP/subnet or a domain
-  (optionally `*.parent`). It authorizes any host and port in that scope, and
+  (optionally `*.parent`). It authorizes any IP and port in that scope, and
   the MCP client chooses the concrete target. A credential can be aligned to
   many assets and asset groups; an environment authorizes which of those
   targets its agents may reach. There is no command allowlist, because the
