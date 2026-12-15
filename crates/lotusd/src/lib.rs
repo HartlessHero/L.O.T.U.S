@@ -35,7 +35,7 @@ use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use subtle::ConstantTimeEq;
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::{TcpListener, UnixStream, lookup_host};
 use tower::ServiceExt;
 
 use lotus_core::{
@@ -5937,6 +5937,8 @@ async fn agent_request(
 #[derive(serde::Serialize)]
 struct ExecutorRequest<'a> {
     host: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_key_alias: Option<&'a str>,
     port: u16,
     user: &'a str,
     command: &'a [String],
@@ -5965,7 +5967,10 @@ struct ExecutorResponse {
 
 struct PreparedExec {
     exec_socket: PathBuf,
+    agent_id: String,
+    asset_id: String,
     host: String,
+    host_key_alias: Option<String>,
     port: u16,
     user: String,
     command: Vec<String>,
@@ -5982,8 +5987,51 @@ async fn agent_exec(
     Json(signed): Json<SignedExecRequest>,
 ) -> Result<Response, ApiError> {
     let prepared = prepare_agent_exec(&state, &headers, signed)?;
+    let (host, host_key_alias) = if prepared.host.parse::<IpAddr>().is_ok() {
+        (prepared.host.clone(), prepared.host_key_alias.clone())
+    } else {
+        match resolve_pinned_host(&prepared.host, prepared.port).await {
+            Ok(addresses) => {
+                let address = addresses
+                    .first()
+                    .ok_or_else(|| api_error(StatusCode::BAD_GATEWAY, "upstream error"))?;
+                (
+                    address.ip().to_string(),
+                    prepared
+                        .host_key_alias
+                        .clone()
+                        .or_else(|| Some(prepared.host.clone())),
+                )
+            }
+            Err(ResolveError::Blocked) => {
+                let mut inner = state.lock_inner();
+                audit_agent(
+                    &mut inner,
+                    &prepared.agent_id,
+                    "exec.request",
+                    Decision::Deny,
+                    Some("dns_address"),
+                    Some(format!("asset:{}", prepared.asset_id)),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            Err(ResolveError::Lookup) => {
+                let mut inner = state.lock_inner();
+                audit_agent(
+                    &mut inner,
+                    &prepared.agent_id,
+                    "exec.request",
+                    Decision::Deny,
+                    Some("dns_lookup"),
+                    Some(format!("asset:{}", prepared.asset_id)),
+                )?;
+                return Err(api_error(StatusCode::BAD_GATEWAY, "upstream error"));
+            }
+        }
+    };
     let executor_request = ExecutorRequest {
-        host: &prepared.host,
+        host: &host,
+        host_key_alias: host_key_alias.as_deref(),
         port: prepared.port,
         user: &prepared.user,
         command: &prepared.command,
@@ -6024,6 +6072,59 @@ fn domain_scope_matches(scope: &str, host: &str) -> bool {
     } else {
         host == scope
     }
+}
+
+/// A resolved address is usable only when it is a real unicast destination.
+/// Private and ULA space stays reachable for homelab domains; loopback,
+/// unspecified, link-local (including the cloud metadata address), multicast
+/// and broadcast answers are never valid broker destinations.
+fn resolved_address_allowed(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            !address.is_unspecified()
+                && !address.is_loopback()
+                && !address.is_link_local()
+                && !address.is_multicast()
+                && address.octets() != [255, 255, 255, 255]
+                && address.octets()[0] != 0
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4() {
+                return resolved_address_allowed(IpAddr::V4(mapped));
+            }
+            !address.is_unspecified()
+                && !address.is_loopback()
+                && !address.is_multicast()
+                && !address.is_unicast_link_local()
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ResolveError {
+    Lookup,
+    Blocked,
+}
+
+/// Resolve once, validate every answer, and return the pinned socket
+/// addresses. Rejecting the whole answer set avoids a round-robin bypass where
+/// one private answer survives alongside a public one.
+async fn resolve_pinned_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, ResolveError> {
+    let addresses = tokio::time::timeout(Duration::from_secs(5), lookup_host((host, port)))
+        .await
+        .map_err(|_| ResolveError::Lookup)?
+        .map_err(|_| ResolveError::Lookup)?;
+    let mut pinned = Vec::new();
+    for address in addresses {
+        if !resolved_address_allowed(address.ip()) {
+            return Err(ResolveError::Blocked);
+        }
+        pinned.push(address);
+    }
+    if pinned.is_empty() {
+        return Err(ResolveError::Lookup);
+    }
+    Ok(pinned)
 }
 
 /// An IP/subnet asset authorizes literal IP addresses inside its CIDR.
@@ -6175,7 +6276,7 @@ fn prepare_agent_exec(
         .store
         .get_asset(&asset_id)
         .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
-    let (target, port) = match asset.kind {
+    let (target, port, host_key_alias) = match asset.kind {
         AssetKind::Host => {
             let target = request.target.trim();
             if !target.is_empty() && target != asset.address {
@@ -6200,7 +6301,7 @@ fn prepare_agent_exec(
                 )?;
                 return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
             }
-            (asset.address.clone(), asset.port)
+            (asset.address.clone(), asset.port, None)
         }
         AssetKind::Network => {
             let target = request.target.trim();
@@ -6216,13 +6317,13 @@ fn prepare_agent_exec(
                 return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
             }
             let port = if request.port == 0 { 22 } else { request.port };
-            (target.to_owned(), port)
+            (target.to_owned(), port, None)
         }
         AssetKind::Domain => {
             let target = if request.target.trim().is_empty() {
-                asset.address.as_str()
+                asset.address.trim_end_matches('.')
             } else {
-                request.target.trim()
+                request.target.trim().trim_end_matches('.')
             };
             if !valid_target_host(target) || !domain_scope_matches(&asset.address, target) {
                 audit_agent(
@@ -6236,7 +6337,7 @@ fn prepare_agent_exec(
                 return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
             }
             let port = if request.port == 0 { 22 } else { request.port };
-            (target.to_owned(), port)
+            (target.to_owned(), port, Some(target.to_owned()))
         }
         _ => {
             audit_agent(
@@ -6334,7 +6435,10 @@ fn prepare_agent_exec(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "secret is not text"))?;
     Ok(PreparedExec {
         exec_socket: state.exec_socket.as_ref().clone(),
+        agent_id,
+        asset_id,
         host: target,
+        host_key_alias,
         port,
         user,
         command: request.command,
@@ -6505,7 +6609,7 @@ async fn agent_proxy(
 ) -> Result<Response, ApiError> {
     let signed: SignedProxyRequest = serde_json::from_value(value)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad request"))?;
-    let (agent_id, grant_id, authority, method, url, auth_plan, body) = {
+    let (agent_id, grant_id, item_id, authority, method, mut url, auth_plan, body) = {
         let mut inner = state.lock_inner();
         maybe_autolock(&mut inner);
         if inner.vault.is_none() {
@@ -6928,6 +7032,7 @@ async fn agent_proxy(
         (
             agent_id.clone(),
             grant.id.clone(),
+            item_id.to_hex(),
             authority,
             method,
             url,
@@ -6935,9 +7040,55 @@ async fn agent_proxy(
             signed.request.body,
         )
     };
-    let client = reqwest::Client::builder()
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "bad url"))?;
+    let host = raw_host.trim_end_matches('.').to_owned();
+    if host != raw_host {
+        url.set_host(Some(&host))
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad url"))?;
+    }
+    let pinned = if host.parse::<IpAddr>().is_ok() {
+        None
+    } else {
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "bad url"))?;
+        match resolve_pinned_host(&host, port).await {
+            Ok(addresses) => Some((host, addresses)),
+            Err(ResolveError::Blocked) => {
+                let mut inner = state.lock_inner();
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.deny",
+                    Decision::Deny,
+                    Some("dns_address"),
+                    Some(format!("item:{item_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            Err(ResolveError::Lookup) => {
+                let mut inner = state.lock_inner();
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.upstream_error",
+                    Decision::Deny,
+                    Some("dns_lookup"),
+                    Some(format!("item:{item_id}")),
+                )?;
+                return Err(api_error(StatusCode::BAD_GATEWAY, "upstream error"));
+            }
+        }
+    };
+    let mut client_builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10));
+    if let Some((host, addresses)) = pinned.as_ref() {
+        client_builder = client_builder.resolve_to_addrs(host, addresses);
+    }
+    let client = client_builder
         .build()
         .map_err(|_| internal(&"proxy client"))?;
     let method = reqwest::Method::from_bytes(method.as_bytes())
@@ -7658,6 +7809,39 @@ mod tests {
             &host,
             &reqwest::Url::parse("http://example.com:8080/x").unwrap()
         ));
+    }
+
+    #[test]
+    fn resolved_destinations_reject_local_metadata_and_multicast() {
+        for allowed in ["192.168.2.10", "10.0.0.5", "100.64.0.1", "2606:4700::1111"] {
+            assert!(
+                resolved_address_allowed(allowed.parse().expect("ip")),
+                "{allowed} should remain reachable"
+            );
+        }
+        for blocked in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                !resolved_address_allowed(blocked.parse().expect("ip")),
+                "{blocked} must not be a broker destination"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_domain_resolution_is_refused() {
+        let result = resolve_pinned_host("localhost", 80).await;
+        assert!(matches!(result, Err(ResolveError::Blocked)));
     }
 
     #[test]

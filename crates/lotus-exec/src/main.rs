@@ -7,6 +7,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -34,6 +35,8 @@ enum AuthKind {
 #[derive(Debug, Deserialize)]
 struct Request {
     host: String,
+    #[serde(default)]
+    host_key_alias: Option<String>,
     #[serde(default = "default_port")]
     port: u16,
     user: String,
@@ -211,6 +214,7 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
         exec_ssh(
             config,
             &request.host,
+            request.host_key_alias.as_deref(),
             request.port,
             &request.user,
             &request.command,
@@ -249,16 +253,26 @@ fn write_response(stream: &mut UnixStream, response: &Response) -> io::Result<()
     stream.flush()
 }
 
-fn valid_request(request: &Request) -> Result<(), String> {
-    if request.host.is_empty()
-        || request.host.len() > 253
-        || request.host.starts_with('-')
-        || !request
-            .host
+fn valid_host(host: &str) -> bool {
+    if host.parse::<IpAddr>().is_ok() {
+        return !host.starts_with('-') && !host.contains('%');
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-    {
+}
+
+fn valid_request(request: &Request) -> Result<(), String> {
+    if !valid_host(&request.host) {
         return Err("invalid host".into());
+    }
+    if let Some(alias) = request.host_key_alias.as_deref()
+        && !valid_host(alias)
+    {
+        return Err("invalid host key alias".into());
     }
     if request.user.is_empty()
         || request.user.len() > 64
@@ -290,6 +304,7 @@ fn valid_request(request: &Request) -> Result<(), String> {
 fn exec_ssh(
     config: &Config,
     host: &str,
+    host_key_alias: Option<&str>,
     port: u16,
     user: &str,
     command: &[String],
@@ -331,6 +346,8 @@ fn exec_ssh(
         ))
         .arg("-o")
         .arg("GlobalKnownHostsFile=/dev/null")
+        .arg("-o")
+        .arg(format!("HostKeyAlias={}", host_key_alias.unwrap_or(host)))
         .arg("-o")
         .arg(format!("ConnectTimeout={}", timeout_s.min(10)))
         .arg("-o")
@@ -520,6 +537,7 @@ mod tests {
     fn base_request() -> Request {
         Request {
             host: "service.example".into(),
+            host_key_alias: None,
             port: 22,
             user: "admin".into(),
             command: vec!["id".into()],
@@ -572,12 +590,14 @@ mod tests {
         fs::create_dir_all(&config.data_dir).expect("data dir");
         let request = Request {
             command: vec!["hostname".into(), "-f".into()],
+            host_key_alias: Some("service.example".into()),
             ..base_request()
         };
         assert!(valid_request(&request).is_ok());
         let response = exec_ssh(
             &config,
             &request.host,
+            request.host_key_alias.as_deref(),
             request.port,
             &request.user,
             &request.command,
@@ -593,8 +613,20 @@ mod tests {
         );
         let args = fs::read_to_string(&args_file).expect("args");
         assert!(args.lines().any(|line| line == "-f"));
+        assert!(args.contains("HostKeyAlias=service.example"));
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_file(args_file);
+    }
+
+    #[test]
+    fn host_validation_accepts_pinned_ip_literals_and_aliases() {
+        let mut request = base_request();
+        request.host = "2606:4700:4700::1111".into();
+        request.host_key_alias = Some("service.example".into());
+        assert!(valid_request(&request).is_ok());
+
+        request.host_key_alias = Some("-oProxyCommand=evil".into());
+        assert!(valid_request(&request).is_err());
     }
 
     #[test]
@@ -642,6 +674,7 @@ mod tests {
         let response = exec_ssh(
             &config,
             "service.example",
+            None,
             22,
             "admin",
             &["id".into()],
@@ -657,6 +690,7 @@ mod tests {
         let response = exec_ssh(
             &config,
             "service.example",
+            None,
             22,
             "admin",
             &["id".into()],
@@ -697,6 +731,7 @@ mod tests {
         let response = exec_ssh(
             &config,
             "service.example",
+            None,
             22,
             "admin",
             &["id".into()],

@@ -393,6 +393,7 @@ denials raise an alert. Authentication failures return one uniform body and are 
 | INV-14 restore monotonic | `restore_refuses_an_older_audit_head` | backup/restore drill |
 | INV-15 uniform auth failure | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` | integration |
 | INV-16 encrypted audit at rest | `encrypted_segments_do_not_contain_event_text`, `legacy_plaintext_segments_are_migrated`, `encrypted_bundle_requires_the_audit_key` | audit format + migration |
+| INV-17 unicast pinned destinations | `resolved_destinations_reject_local_metadata_and_multicast`, `loopback_domain_resolution_is_refused` | daemon + executor |
 
 Rows marked **open** are known gaps, not passing guarantees.
 

@@ -91,6 +91,7 @@ named test is missing; an open row is a known gap, not a passing guarantee.
 | INV-14 | Backup and restore cannot roll back the signing counter or the audit head. | `restore_refuses_an_older_audit_head` |
 | INV-15 | Every authentication failure is logged, rate-limited, and indistinguishable to the caller. | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` |
 | INV-16 | Audit event bodies are encrypted at rest; a legacy plaintext segment is migrated on the next unlock. | `encrypted_segments_do_not_contain_event_text`, `legacy_plaintext_segments_are_migrated`, `encrypted_bundle_requires_the_audit_key` |
+| INV-17 | Domain destinations resolve once and every answer is unicast; loopback, link-local, metadata, multicast and broadcast answers are refused. | `resolved_destinations_reject_local_metadata_and_multicast`, `loopback_domain_resolution_is_refused` |
 
 ## 6. Cryptography
 
@@ -307,7 +308,12 @@ an `asset_id`, a target (for a network asset), an optional port, and a command. 
 the signed `ExecRequest`, including its `issued_at` and nonce, before spending a one-use grant, then
 verifies `access_asset_allows(agent, item, asset)` and that the target is inside the network CIDR.
 A domain asset pins the name (or wildcard subtree); a network asset lets the agent choose any IP
-and port inside it. The credential supplies
+and port inside it. Both proxy and Brokered SSH resolve a domain once, immediately before the
+connection. Every answer must be a unicast address: loopback, unspecified, link-local (including
+`169.254.169.254`), multicast and broadcast answers are refused, and one bad answer rejects the
+whole set. Private and ULA space stays reachable for homelab domains; it is not blocked by this
+rule. The proxy pins the validated addresses in its HTTP client, and the executor connects to the
+pinned literal IP with `HostKeyAlias` preserving the authorized name for `known_hosts`. The credential supplies
 the username and authentication kind. Command arguments are data after the destination: the daemon
 does not match them against an allowlist and does not reject shell metacharacters, because the
 broker is not a command-control system. `lotus-exec` runs the command with pinned `known_hosts`,

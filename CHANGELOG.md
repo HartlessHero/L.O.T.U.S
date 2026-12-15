@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.28.0 — 2026-12-15
+
+- Resolve domain destinations once and pin the validated addresses for both proxy and Brokered SSH. One non-unicast answer rejects the whole resolution set.
+- Refuse loopback, unspecified, link-local (including `169.254.169.254`), multicast and broadcast answers; private and ULA space remains reachable for homelab domains.
+- Pass a pinned IP to `lotus-exec` with `HostKeyAlias` so `known_hosts` continues to match the authorized name. Normalize a trailing-dot host before resolution.
+- Audit `proxy.deny`/`exec.request` with `dns_address` on a blocked answer and `proxy.upstream_error`/`exec.request` with `dns_lookup` on a lookup failure.
+
 ## 0.27.0 — 2026-12-15
 
 - Record `last_seen_at` on every authenticated agent request and show it in the Agents inspector with key age and the next access expiry (schema 14).
