@@ -6847,6 +6847,63 @@ mod tests {
     }
 
     #[test]
+    fn proxy_asset_matching_handles_network_domain_url_and_host_assets() {
+        let asset = |kind, address: &str, port| lotus_core::Asset {
+            id: "asset".into(),
+            name: "test asset".into(),
+            kind,
+            address: address.into(),
+            port,
+            notes: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let network = asset(AssetKind::Network, "10.0.0.0/8", 0);
+        assert!(asset_matches_proxy_url(
+            &network,
+            &reqwest::Url::parse("http://10.2.3.4:8080/x").unwrap()
+        ));
+        assert!(!asset_matches_proxy_url(
+            &network,
+            &reqwest::Url::parse("http://192.0.2.1/x").unwrap()
+        ));
+
+        let domain = asset(AssetKind::Domain, "example.com", 0);
+        assert!(asset_matches_proxy_url(
+            &domain,
+            &reqwest::Url::parse("https://example.com:8443/x").unwrap()
+        ));
+        assert!(!asset_matches_proxy_url(
+            &domain,
+            &reqwest::Url::parse("https://other.example.com/x").unwrap()
+        ));
+
+        let url = asset(AssetKind::Url, "https://example.com/v1", 0);
+        assert!(asset_matches_proxy_url(
+            &url,
+            &reqwest::Url::parse("https://example.com/v1/items").unwrap()
+        ));
+        assert!(!asset_matches_proxy_url(
+            &url,
+            &reqwest::Url::parse("https://example.com/v10").unwrap()
+        ));
+        assert!(!asset_matches_proxy_url(
+            &url,
+            &reqwest::Url::parse("http://example.com/v1/items").unwrap()
+        ));
+
+        let host = asset(AssetKind::Host, "example.com", 7878);
+        assert!(asset_matches_proxy_url(
+            &host,
+            &reqwest::Url::parse("http://example.com:7878/x").unwrap()
+        ));
+        assert!(!asset_matches_proxy_url(
+            &host,
+            &reqwest::Url::parse("http://example.com:8080/x").unwrap()
+        ));
+    }
+
+    #[test]
     fn url_asset_paths_are_boundary_matched() {
         assert!(proxy_path_in_scope("/", "/anything"));
         assert!(proxy_path_in_scope("/v1", "/v1"));
