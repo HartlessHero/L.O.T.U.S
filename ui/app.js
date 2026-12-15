@@ -3248,7 +3248,11 @@ function renderGroups() {
       (entry.kind === "asset" && groupDraftAssets.has(entry.id)) ||
       (entry.kind === "assetgroup" && groupDraftAssetGroups.has(entry.id)),
   );
-  fillAssetSelectedList(el("group-assets-selected"), new Set(), selectedEntries);
+  fillAssetSelectedList(
+    el("group-assets-selected"),
+    new Set(selectedEntries.map((entry) => entry.id)),
+    selectedEntries,
+  );
   el("group-asset-count").textContent = `${targetEntries.length - selectedTargetCount} available`;
   el("group-asset-selected-count").textContent = `${selectedTargetCount} selected`;
 

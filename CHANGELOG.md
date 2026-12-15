@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.2 — 2026-12-15
+
+Authorized target lists.
+
+- The environment group editor now renders the selected targets — both individual assets and
+  asset groups — in the Authorized targets column. Previously the selected list was always empty
+  because it was filtered against an empty set.
+
 ## 0.18.1 — 2026-12-15
 
 Activity names.
