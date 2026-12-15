@@ -15,6 +15,8 @@
   --danger: #d77a6c;
   --danger-soft: rgba(215, 122, 108, 0.14);
   --green: #77d39a;
+  --ssh: #77d39a;
+  --proxy: #d6a84f;
   --radius: 10px;
   --shell-height: calc(100vh - 7rem);
   --shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
@@ -661,7 +663,8 @@ body.sheet-open { overflow: hidden; }
 .bloom-key { display: inline-flex; align-items: center; gap: 0.3rem; }
 .bloom-key i { width: 0.5rem; height: 0.5rem; border-radius: 50%; display: inline-block; }
 .bloom-key i.agent { background: var(--teal); }
-.bloom-key i.host { background: var(--gold); }
+.bloom-key i.ssh { background: var(--ssh); }
+.bloom-key i.proxy { background: var(--proxy); }
 .bloom-key i.admin { background: #7fa9d8; }
 .bloom-key i.denied { background: var(--danger); }
 .tls-details { display: grid; grid-template-columns: 8rem 1fr; gap: 0.4rem; margin: 0.7rem 0; }

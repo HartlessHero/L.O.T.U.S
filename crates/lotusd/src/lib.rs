@@ -1737,6 +1737,83 @@ fn proxy_path_in_scope(prefix: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn asset_matches_proxy_url(asset: &lotus_core::Asset, url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    match asset.kind {
+        AssetKind::Network => network_allows_host(&asset.address, host),
+        AssetKind::Domain => domain_scope_matches(&asset.address, host),
+        AssetKind::Url => {
+            let Ok(base) = reqwest::Url::parse(&asset.address) else {
+                return false;
+            };
+            url.scheme() == base.scheme()
+                && url.host_str() == base.host_str()
+                && url.port_or_known_default() == base.port_or_known_default()
+                && proxy_path_in_scope(base.path(), url.path())
+        }
+        AssetKind::Host => {
+            host.eq_ignore_ascii_case(&asset.address)
+                && (asset.port == 0 || url.port_or_known_default() == Some(asset.port))
+        }
+    }
+}
+
+/// Build an ephemeral proxy route from the credential's effective asset
+/// alignment. This is deliberately not persisted: the route exists only for
+/// the signed request that needed it, and every request is re-checked against
+/// the current group, credential and asset graph.
+fn auto_proxy_policy(
+    store: &Store,
+    agent_id: &str,
+    item_id: &ItemId,
+    item_type: ItemType,
+    url: &reqwest::Url,
+    method: &str,
+) -> Result<ProxyPolicy, ApiError> {
+    let assets = store
+        .assets_for_agent_item(agent_id, item_id)
+        .map_err(|error| internal(&error))?;
+    let Some(asset) = assets
+        .into_iter()
+        .find(|asset| asset_matches_proxy_url(asset, url))
+    else {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "no authorized target for this proxy URL",
+        ));
+    };
+    let (auth, form, header) = match item_type {
+        ItemType::Password => (
+            ProxyAuth::Form,
+            Some(FormLogin {
+                login_path: "/login".to_owned(),
+                username_field: "username".to_owned(),
+                password_field: "password".to_owned(),
+                extra_fields: [("rememberMe".to_owned(), "true".to_owned())]
+                    .into_iter()
+                    .collect(),
+            }),
+            "authorization".to_owned(),
+        ),
+        ItemType::Token => (ProxyAuth::Header, None, "authorization".to_owned()),
+        _ => {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "this credential cannot be proxied",
+            ));
+        }
+    };
+    Ok(ProxyPolicy {
+        asset_id: Some(asset.id),
+        allowed_hosts: Vec::new(),
+        allowed_paths: Vec::new(),
+        allowed_methods: vec![method.to_ascii_uppercase()],
+        auth,
+        form,
+        header,
+    })
+}
+
 #[derive(Deserialize)]
 struct ItemRequest {
     #[serde(rename = "type")]
@@ -4872,26 +4949,43 @@ async fn agent_request(
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     };
     if policy.mode == GrantMode::Deny || policy.mode != request.mode {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.request",
-            Decision::Deny,
-            Some("policy"),
-            Some(format!("item:{}", item_id.to_hex())),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        let dynamic_proxy = request.mode == GrantMode::Proxy
+            && policy.mode == GrantMode::Grant
+            && item.item_type.supports_use_mode(UseMode::Proxy)
+            && inner
+                .store
+                .item_has_asset_alignment(&item_id)
+                .map_err(|error| internal(&error))?;
+        if !dynamic_proxy {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "grant.request",
+                Decision::Deny,
+                Some("policy"),
+                Some(format!("item:{}", item_id.to_hex())),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
     }
     if request.mode == GrantMode::Proxy && policy.proxy.is_none() {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.request",
-            Decision::Deny,
-            Some("proxy_policy"),
-            Some(format!("item:{}", item_id.to_hex())),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        let dynamic_proxy = policy.mode == GrantMode::Grant
+            && item.item_type.supports_use_mode(UseMode::Proxy)
+            && inner
+                .store
+                .item_has_asset_alignment(&item_id)
+                .map_err(|error| internal(&error))?;
+        if !dynamic_proxy {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "grant.request",
+                Decision::Deny,
+                Some("proxy_policy"),
+                Some(format!("item:{}", item_id.to_hex())),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
     }
     if request.mode == GrantMode::Grant
         && !(item.item_type.supports_use_mode(UseMode::SshExec)
@@ -5802,7 +5896,10 @@ async fn agent_proxy(
                 .policy_for(vault, &agent_id, &item_id)
                 .map_err(|error| internal(&error))?
         };
-        let Some(proxy) = policy.as_ref().and_then(|policy| policy.proxy.clone()) else {
+        let explicit_proxy = policy.as_ref().and_then(|policy| policy.proxy.clone());
+        if explicit_proxy.is_none()
+            && policy.as_ref().map(|policy| policy.mode) != Some(GrantMode::Grant)
+        {
             audit_agent(
                 &mut inner,
                 &agent_id,
@@ -5812,35 +5909,9 @@ async fn agent_proxy(
                 Some(format!("item:{}", item_id.to_hex())),
             )?;
             return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-        };
-        if policy.as_ref().map(|policy| policy.mode) != Some(GrantMode::Proxy) {
-            audit_agent(
-                &mut inner,
-                &agent_id,
-                "proxy.deny",
-                Decision::Deny,
-                Some("policy_mode"),
-                Some(format!("item:{}", item_id.to_hex())),
-            )?;
-            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
         }
 
         let method = signed.request.method.to_uppercase();
-        if !proxy
-            .allowed_methods
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&method))
-        {
-            audit_agent(
-                &mut inner,
-                &agent_id,
-                "proxy.deny",
-                Decision::Deny,
-                Some("method"),
-                Some(format!("item:{}", item_id.to_hex())),
-            )?;
-            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-        }
         let url = reqwest::Url::parse(&signed.request.url)
             .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad proxy url"))?;
         if !matches!(url.scheme(), "http" | "https")
@@ -5853,6 +5924,35 @@ async fn agent_proxy(
                 "proxy.deny",
                 Decision::Deny,
                 Some("url"),
+                Some(format!("item:{}", item_id.to_hex())),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
+        let proxy = match explicit_proxy {
+            Some(proxy) => proxy,
+            None => {
+                let item_type = inner
+                    .store
+                    .list_items()
+                    .map_err(|error| internal(&error))?
+                    .into_iter()
+                    .find(|item| item.id == item_id)
+                    .map(|item| item.item_type)
+                    .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+                auto_proxy_policy(&inner.store, &agent_id, &item_id, item_type, &url, &method)?
+            }
+        };
+        if !proxy
+            .allowed_methods
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&method))
+        {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "proxy.deny",
+                Decision::Deny,
+                Some("method"),
                 Some(format!("item:{}", item_id.to_hex())),
             )?;
             return Err(api_error(StatusCode::FORBIDDEN, "request denied"));

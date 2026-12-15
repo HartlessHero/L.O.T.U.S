@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.18.4 — 2026-12-15
+
+Automatic proxy routes and Activity colors.
+
+- Proxy requests now build an ephemeral route from the credential's effective asset alignment when no
+  explicit route exists. The route is re-checked on every request and is never persisted.
+- Removed the Requests tab from the GUI. Proxy and SSH requests are visible in Activity.
+- Activity bloom petals distinguish SSH requests (green) from proxy requests (gold); denials remain red.
+
 ## 0.18.3 — 2026-12-15
 
 Editor clarity.

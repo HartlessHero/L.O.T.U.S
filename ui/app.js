@@ -3782,6 +3782,8 @@ function bloomPalette() {
   BLOOM.palette = {
     teal: read("--teal", "#4ec7b4"),
     gold: read("--gold", "#d6a84f"),
+    ssh: read("--ssh", "#8fd694"),
+    proxy: read("--proxy", "#d6a84f"),
     danger: read("--danger", "#d77a6c"),
     admin: "#7fa9d8",
     text: read("--text", "#eef4f7"),
@@ -3799,10 +3801,18 @@ function bloomFlow(event) {
   const surface = event.source && event.source.surface;
   if (actor === "human" || surface === "gui") return { side: "admin", direction: "in" };
   if (actor === "system") return { side: "field", direction: "in" };
-  if (/^(exec|proxy)\./.test(action)) {
+  if (action.startsWith("exec.")) {
     return {
       side: "host",
-      direction: /^(exec\.request|proxy\.(request|allow))$/.test(action) ? "out" : "in",
+      kind: "ssh",
+      direction: action === "exec.request" ? "out" : "in",
+    };
+  }
+  if (action.startsWith("proxy.")) {
+    return {
+      side: "host",
+      kind: "proxy",
+      direction: /^(proxy\.request|proxy\.allow)$/.test(action) ? "out" : "in",
     };
   }
   return {
@@ -3864,7 +3874,19 @@ function buildBloomScene(events) {
         angle,
         length: Math.min(0.99, (flow.direction === "out" ? long : short) + ((seed >>> 7) % 9) / 100),
         width: flow.side === "host" ? 0.18 : 0.14,
-        color: denied ? "danger" : admin ? "admin" : system ? "muted" : flow.side === "host" ? "gold" : "teal",
+        color: denied
+          ? "danger"
+          : admin
+            ? "admin"
+            : system
+              ? "muted"
+              : flow.kind === "ssh"
+                ? "ssh"
+                : flow.kind === "proxy"
+                  ? "proxy"
+                  : flow.side === "host"
+                    ? "gold"
+                    : "teal",
         alpha: 0.24 + 0.76 * (index / Math.max(count - 1, 1)),
         denied,
         isNew: index >= count - 14,
