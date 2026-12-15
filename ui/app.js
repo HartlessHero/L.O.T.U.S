@@ -406,6 +406,8 @@ async function loadManagement() {
   renderAssetGroups();
   renderAlignments();
   renderEnvironment();
+  renderEvents();
+  renderBloom();
   renderBrokerWarning();
   updateEnrollmentState();
 }
@@ -3839,8 +3841,7 @@ function bloomActorLabel(key) {
   if (key === "admin") return "ADMIN GUI";
   if (key === "vault") return "VAULT";
   const id = key.startsWith("agent:") ? key.slice(6) : key;
-  const agent = (state.agents || []).find((entry) => entry.id === id);
-  return (agent && agent.name) || (id ? `AGENT ${id.slice(0, 8)}` : "AGENT");
+  return agentDisplayName(id);
 }
 
 function buildBloomScene(events) {
@@ -4279,8 +4280,7 @@ function bloomShowTooltip(petal, x, y) {
   meta.className = "muted";
   meta.textContent = [
     event.decision,
-    event.actor_type,
-    event.actor_id,
+    eventActorLabel(event),
     bloomTargetLabel(event),
     event.ts,
   ]
@@ -4326,6 +4326,11 @@ function renderBloom() {
   const scene = buildBloomScene(state.events);
   BLOOM.scene = scene;
   BLOOM.hover = null;
+  const activityPanel = el("tab-activity");
+  if (activityPanel && activityPanel.hidden) {
+    bloomStop();
+    return;
+  }
   const empty = el("bloom-empty");
   if (empty) empty.hidden = state.events.length !== 0;
   const status = el("bloom-status");

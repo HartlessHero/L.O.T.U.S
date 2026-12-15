@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.5 — 2026-12-15
+
+Activity names.
+
+- Activity list and bloom tooltip now resolve the agent id to the enrolled agent name.
+- The event list refreshes its labels after agents load, so opening Activity before management data
+  is ready no longer leaves `AGENT` / raw ids in place.
+
 ## 0.18.4 — 2026-12-15
 
 Automatic proxy routes and Activity colors.
