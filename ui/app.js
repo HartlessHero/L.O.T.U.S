@@ -55,14 +55,15 @@ let environmentLens = loadEnvironmentLens();
 function loadEnvironmentLens() {
   try {
     const stored = localStorage.getItem(ENV_LENS_KEY);
-    return ["all", "groups", "agents", "credentials", "assets"].includes(stored) ? stored : "all";
+    if (stored === "all" || stored === "groups") return "tree";
+    return ["tree", "agents", "credentials", "assets"].includes(stored) ? stored : "tree";
   } catch {
-    return "all";
+    return "tree";
   }
 }
 
 function setEnvironmentLens(lens) {
-  if (!["all", "groups", "agents", "credentials", "assets"].includes(lens)) return;
+  if (!["tree", "agents", "credentials", "assets"].includes(lens)) return;
   environmentLens = lens;
   try {
     localStorage.setItem(ENV_LENS_KEY, lens);
@@ -70,13 +71,13 @@ function setEnvironmentLens(lens) {
     // Storage can be disabled; the lens still applies for this session.
   }
   const first = {
-    groups: state.groups[0] && { kind: "group", id: state.groups[0].id },
+    tree: state.groups[0] && { kind: "group", id: state.groups[0].id },
     agents: state.agents[0] && { kind: "agent", id: state.agents[0].id },
     credentials: state.items[0] && { kind: "credential", id: state.items[0].id },
     assets: state.assets[0] && { kind: "asset", id: state.assets[0].id },
   }[lens];
   if (first) state.selectedEnvironment = first;
-  else if (lens === "all") state.selectedEnvironment = { kind: "root", id: "environment" };
+  else state.selectedEnvironment = { kind: "root", id: "environment" };
   renderEnvironmentFocus();
 }
 
@@ -3798,7 +3799,7 @@ function renderEnvironmentFocusInspector() {
 
   el("env-focus-title").textContent = title;
   el("env-focus-kind").textContent = kind === "root"
-    ? (environmentLens === "all" ? "Root" : "Layer")
+    ? (environmentLens === "tree" ? "Tree" : "Layer")
     : kind === "direct" ? "Exceptions" : kind;
   el("env-focus-meta").textContent = "";
   el("env-focus-note").textContent = "";
@@ -3872,31 +3873,25 @@ function renderEnvironmentFocusInspector() {
     renderFocusRelated(members.map((entry) => entry.name));
     addFocusAction("Open Assets", "", () => activateTab("assets"));
   } else if (kind === "root") {
-    if (environmentLens !== "all") {
-      const lensMeta = {
-        groups: ["Access groups", "The top layer. Add a group, then edit it to attach agents, credentials and targets."],
-        agents: ["Machine identities", "Every agent that can receive access. Expand one to see its group paths and direct grants."],
-        credentials: ["Stored secrets", "Every credential, with its targets, groups and direct agents below it."],
-        assets: ["Targets", "Every asset, with the credentials aligned to it below it."],
-      }[environmentLens];
-      el("env-focus-meta").textContent = lensMeta[0];
-      el("env-focus-note").textContent = lensMeta[1];
-      const adders = {
-        groups: ["New group", () => openGroupSheet(el("env-focus-actions"))],
-        agents: ["New agent", () => openAgentEnrollSheet(el("env-focus-actions"))],
-        credentials: ["New credential", () => {
-          activateTab("credentials");
-          document.getElementById("credential-add")?.click();
-        }],
-        assets: ["New asset", () => openAssetSheet(el("env-focus-actions"))],
-      };
-      const adder = adders[environmentLens];
-      if (adder) addFocusAction(adder[0], "", adder[1]);
-    } else {
-      el("env-focus-meta").textContent = `${plural(state.agents.length, "agent", "agents")} · ${plural(state.groups.length, "group", "groups")} · ${plural(state.items.length, "credential", "credentials")} · ${plural(state.assets.length, "asset", "assets")}`;
-      el("env-focus-note").textContent = "The environment root. Every group, agent, credential and asset is a branch below.";
-      addFocusAction("New group", "", () => openGroupSheet(el("env-focus-actions")));
-    }
+    const lensMeta = {
+      tree: ["Inheritance tree", "Access groups are the branches. Agents, credentials and assets hang below them; expand a branch to edit it."],
+      agents: ["Machine identities", "Every agent that can receive access. Expand one to see its group paths and direct grants."],
+      credentials: ["Stored secrets", "Every credential, with its targets, groups and direct agents below it."],
+      assets: ["Targets", "Every asset, with the credentials aligned to it below it."],
+    }[environmentLens];
+    el("env-focus-meta").textContent = lensMeta[0];
+    el("env-focus-note").textContent = lensMeta[1];
+    const adders = {
+      tree: ["New group", () => openGroupSheet(el("env-focus-actions"))],
+      agents: ["New agent", () => openAgentEnrollSheet(el("env-focus-actions"))],
+      credentials: ["New credential", () => {
+        activateTab("credentials");
+        document.getElementById("credential-add")?.click();
+      }],
+      assets: ["New asset", () => openAssetSheet(el("env-focus-actions"))],
+    };
+    const adder = adders[environmentLens];
+    if (adder) addFocusAction(adder[0], "", adder[1]);
   } else {
     el("env-focus-meta").textContent = "Select a group, agent, credential, or asset.";
     el("env-focus-note").textContent = "The tree is the environment. Use the arrows to arrange branches; access is edited from the actions.";
@@ -4008,25 +4003,19 @@ function focusAssetLensItem(asset) {
 
 function environmentLensRoot() {
   const roots = {
-    all: () => {
+    tree: () => {
       const root = focusNode(
         "root",
         "environment",
-        "Environment",
-        `${plural(state.groups.length, "group", "groups")} · ${plural(state.agents.length, "agent", "agents")} · ${plural(state.items.length, "credential", "credentials")} · ${plural(state.assets.length, "asset", "assets")}`,
+        "Tree",
+        `${plural(state.groups.length, "access group", "access groups")} · ${plural(state.agents.length, "agent", "agents")} · ${plural(state.items.length, "credential", "credentials")} · ${plural(state.assets.length, "asset", "assets")}`,
         "root",
+        { mark: "TR" },
       );
       const entries = state.groups.map((group) => ({ id: group.id, node: focusGroupItem(group).li }));
       const direct = focusDirectBranch();
       if (direct) entries.push({ id: "direct", node: direct.li });
-      return { root, entries, scope: "focus:root" };
-    },
-    groups: () => {
-      const root = focusNode("root", "environment", "Groups", plural(state.groups.length, "access group", "access groups"), "root", { mark: "G" });
-      const entries = state.groups.map((group) => ({ id: group.id, node: focusGroupItem(group).li }));
-      const direct = focusDirectBranch();
-      if (direct) entries.push({ id: "direct", node: direct.li });
-      return { root, entries, scope: "focus:lens:groups" };
+      return { root, entries, scope: "focus:lens:tree" };
     },
     agents: () => {
       const root = focusNode("root", "environment", "Agents", plural(state.agents.length, "machine identity", "machine identities"), "root", { mark: "A" });
@@ -4048,7 +4037,7 @@ function environmentLensRoot() {
 }
 
 function environmentSelectionForLens(lens) {
-  if (lens === "groups" && state.groups.length) return { kind: "group", id: state.groups[0].id };
+  if (lens === "tree" && state.groups.length) return { kind: "group", id: state.groups[0].id };
   if (lens === "agents" && state.agents.length) return { kind: "agent", id: state.agents[0].id };
   if (lens === "credentials" && state.items.length) return { kind: "credential", id: state.items[0].id };
   if (lens === "assets" && state.assets.length) return { kind: "asset", id: state.assets[0].id };
@@ -4074,8 +4063,7 @@ function renderEnvironmentFocus() {
     button.setAttribute("aria-pressed", active ? "true" : "false");
   }
   const lensActions = {
-    all: ["env-focus-new-group", "env-focus-add-credential"],
-    groups: ["env-focus-new-group"],
+    tree: ["env-focus-new-group"],
     agents: ["env-focus-new-agent"],
     credentials: ["env-focus-add-credential"],
     assets: ["env-focus-new-asset"],
@@ -4085,19 +4073,11 @@ function renderEnvironmentFocus() {
   }
 
   const current = state.selectedEnvironment;
-  const validForLens = environmentLens === "all"
-    ? current?.kind === "root"
-      || current?.kind === "direct"
-      || (current?.kind === "group" && groupById(current.id))
-      || (current?.kind === "agent" && agentById(current.id))
-      || (current?.kind === "credential" && itemById(current.id))
-      || (current?.kind === "asset" && assetById(current.id))
-      || (current?.kind === "assetgroup" && assetGroupById(current.id))
-    : current?.kind === "root"
-      || (environmentLens === "groups" && (current?.kind === "group" && groupById(current.id) || current?.kind === "direct"))
-      || (environmentLens === "agents" && current?.kind === "agent" && agentById(current.id))
-      || (environmentLens === "credentials" && current?.kind === "credential" && itemById(current.id))
-      || (environmentLens === "assets" && current?.kind === "asset" && assetById(current.id));
+  const validForLens = current?.kind === "root"
+    || (environmentLens === "tree" && (current?.kind === "group" && groupById(current.id) || current?.kind === "direct"))
+    || (environmentLens === "agents" && current?.kind === "agent" && agentById(current.id))
+    || (environmentLens === "credentials" && current?.kind === "credential" && itemById(current.id))
+    || (environmentLens === "assets" && current?.kind === "asset" && assetById(current.id));
   if (!validForLens) {
     state.selectedEnvironment = environmentSelectionForLens(environmentLens);
   }

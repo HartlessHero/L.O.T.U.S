@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.25.1 — 2026-12-15
+
+- Make the full inheritance tree the default Environment view, renamed from the “All/Groups” lens to **Tree**. Access groups are the branches; agents, credentials and assets hang below them.
+- Keep the Tree, Agents, Credentials and Assets lenses as progressively narrower roots so editing a layer shrinks the tree instead of showing unrelated branches.
+
 ## 0.25.0 — 2026-12-15
 
 - Add Cisco device and SNMP credential types. Cisco stores a login secret plus an optional enable password; SNMP stores v1/v2c community or v3 auth/privacy fields. Type-specific fields are validated, encrypted inside the item payload, returned only by Reveal, and never included in list responses.
