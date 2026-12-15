@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.18.8 — 2026-12-15
+
+Proxy hardening.
+
+- Proxy authentication is validated before the one-use grant is redeemed. A password credential
+  without a username now denies with `proxy.deny` reason `username` and leaves the grant active,
+  instead of spending the grant and then failing.
+- Added an automatic form-login proxy route test with a local login/echo server, plus a
+  grant-preservation check for the missing-username path.
+
 ## 0.18.7 — 2026-12-15
 
 MCP route descriptions.

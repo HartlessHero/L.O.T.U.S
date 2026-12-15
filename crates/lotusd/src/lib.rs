@@ -6109,18 +6109,6 @@ async fn agent_proxy(
             return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, "body too large"));
         }
 
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "proxy.request",
-            Decision::Allow,
-            Some("grant"),
-            Some(format!("grant:{}", grant.id)),
-        )?;
-        let grant = inner
-            .store
-            .redeem_grant(&grant.id, &now)
-            .map_err(|error| internal(&error))?;
         let vault = inner
             .vault
             .as_ref()
@@ -6141,28 +6129,50 @@ async fn agent_proxy(
                 }
             }
             ProxyAuth::Basic => {
-                let username = item
+                let Some(username) = item
                     .payload
                     .username
                     .clone()
                     .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| {
-                        api_error(StatusCode::FORBIDDEN, "basic auth requires a username")
-                    })?;
+                else {
+                    audit_agent(
+                        &mut inner,
+                        &agent_id,
+                        "proxy.deny",
+                        Decision::Deny,
+                        Some("username"),
+                        Some(format!("item:{}", item_id.to_hex())),
+                    )?;
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "basic auth requires a username",
+                    ));
+                };
                 ProxyAuthPlan::Basic {
                     username,
                     password: secret,
                 }
             }
             ProxyAuth::Form => {
-                let username = item
+                let Some(username) = item
                     .payload
                     .username
                     .clone()
                     .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| {
-                        api_error(StatusCode::FORBIDDEN, "form login requires a username")
-                    })?;
+                else {
+                    audit_agent(
+                        &mut inner,
+                        &agent_id,
+                        "proxy.deny",
+                        Decision::Deny,
+                        Some("username"),
+                        Some(format!("item:{}", item_id.to_hex())),
+                    )?;
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "form login requires a username",
+                    ));
+                };
                 let form = proxy.form.clone().ok_or_else(|| {
                     internal(&"form login policy is missing its form configuration")
                 })?;
@@ -6173,6 +6183,19 @@ async fn agent_proxy(
                 }
             }
         };
+
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "proxy.request",
+            Decision::Allow,
+            Some("grant"),
+            Some(format!("grant:{}", grant.id)),
+        )?;
+        let grant = inner
+            .store
+            .redeem_grant(&grant.id, &now)
+            .map_err(|error| internal(&error))?;
 
         audit_agent(
             &mut inner,
@@ -9569,6 +9592,337 @@ mod tests {
                 .iter()
                 .any(|event| event["action"] == "proxy.allow"),
             "the automatic proxy request must be audited"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_proxy_auto_route_uses_form_login_for_password_credentials() {
+        use axum::routing::get;
+        use lotus_core::agent::{AgentRequest, GrantMode, ProxyRequest};
+        use lotus_core::{SignedAgentRequest, SignedProxyRequest};
+        use std::sync::{Arc, Mutex};
+
+        let login_body = Arc::new(Mutex::new(String::new()));
+        let login_body_post = login_body.clone();
+        async fn proxy_cookie(headers: HeaderMap) -> Json<Value> {
+            let cookie = headers
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            let authorized = cookie
+                .split(';')
+                .map(str::trim)
+                .any(|part| part == "session=ok");
+            Json(json!({"authorized": authorized}))
+        }
+        let app = Router::new()
+            .route(
+                "/login",
+                get(|| async {
+                    (
+                        [(header::SET_COOKIE, "pre=1; Path=/; HttpOnly")],
+                        "<form method=\"post\"></form>",
+                    )
+                })
+                .post(move |body: String| {
+                    let seen = login_body_post.clone();
+                    async move {
+                        *seen.lock().expect("login body") = body;
+                        (
+                            [(header::SET_COOKIE, "session=ok; Path=/; HttpOnly")],
+                            StatusCode::FOUND,
+                        )
+                    }
+                }),
+            )
+            .route("/echo", post(proxy_cookie));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+
+        let item = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "password",
+                    "name": "Auto form proxy item",
+                    "username": "alice",
+                    "secret": "correct horse"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(item).await.expect("item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"].as_str().expect("id").to_owned();
+
+        let asset = authed(
+            request(
+                Method::POST,
+                "/api/assets",
+                Some(json!({
+                    "name": "Auto form network",
+                    "kind": "network",
+                    "address": "127.0.0.0/8"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(asset).await.expect("asset");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let asset_id = body(response).await["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+
+        let align = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{item_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(align).await.expect("align").status(),
+            StatusCode::OK
+        );
+
+        let enroll = authed(
+            request(
+                Method::POST,
+                "/api/agents",
+                Some(json!({"name": "auto-form-agent"})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(enroll).await.expect("enroll");
+        let enrolled = body(response).await;
+        let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
+        let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
+        let agent_key = AgentKey::from_seed(&seed).unwrap();
+
+        let group = authed(
+            request(
+                Method::POST,
+                "/api/groups",
+                Some(json!({
+                    "name": "Auto form environment",
+                    "access_mode": "brokered",
+                    "item_ids": [item_id],
+                    "agent_ids": [agent_id],
+                    "asset_ids": [asset_id]
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(group).await.expect("group");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let group_id = body(response).await["group"]["id"]
+            .as_str()
+            .expect("group id")
+            .to_owned();
+        let apply = authed(
+            request(Method::POST, &format!("/api/groups/{group_id}/apply"), None),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(apply).await.expect("apply").status(),
+            StatusCode::OK
+        );
+
+        let grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Proxy,
+            purpose: "automatic form proxy route test".into(),
+            ttl_s: 60,
+            nonce: "auto-form-proxy-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedAgentRequest {
+            signature: agent_key.sign(&grant_request).unwrap(),
+            request: grant_request,
+        };
+        let post_agent = |path: &str, body: Value| {
+            add_header(
+                request(Method::POST, path, Some(body)),
+                "x-lotus-agent",
+                &agent_id,
+            )
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(signed)))
+            .await
+            .expect("grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned();
+
+        let proxy_request = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id,
+            method: "POST".into(),
+            url: format!("http://127.0.0.1:{}/echo", address.port()),
+            body: Some("hello".into()),
+            nonce: "auto-form-proxy-call".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_proxy = SignedProxyRequest {
+            signature: agent_key.sign(&proxy_request).unwrap(),
+            request: proxy_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/proxy", json!(signed_proxy)))
+            .await
+            .expect("proxy");
+        assert_eq!(response.status(), StatusCode::OK);
+        let proxied = body(response).await;
+        let upstream = proxied["body"].as_str().expect("proxy body");
+        assert!(
+            upstream.contains("\"authorized\":true") || upstream.contains("\"authorized\": true"),
+            "upstream did not receive the form-login session cookie: {upstream}"
+        );
+        let submitted = login_body.lock().expect("login body").clone();
+        assert!(submitted.contains("username=alice"), "{submitted}");
+        assert!(submitted.contains("password=correct+horse"), "{submitted}");
+        assert!(submitted.contains("rememberMe=true"), "{submitted}");
+
+        let no_user = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "password",
+                    "name": "Password without a username",
+                    "secret": "no-user-secret"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(no_user).await.expect("no-user item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let no_user_id = body(response).await["id"]
+            .as_str()
+            .expect("no-user id")
+            .to_owned();
+        let align_no_user = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{no_user_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(align_no_user)
+                .await
+                .expect("align no-user")
+                .status(),
+            StatusCode::OK
+        );
+        let no_user_policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": no_user_id,
+                    "mode": "grant"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(no_user_policy)
+                .await
+                .expect("no-user policy")
+                .status(),
+            StatusCode::OK
+        );
+        let no_user_grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: no_user_id,
+            mode: GrantMode::Proxy,
+            purpose: "automatic form route without username".into(),
+            ttl_s: 60,
+            nonce: "auto-form-no-user-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let no_user_signed = SignedAgentRequest {
+            signature: agent_key.sign(&no_user_grant_request).unwrap(),
+            request: no_user_grant_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(no_user_signed)))
+            .await
+            .expect("no-user grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let no_user_grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("no-user grant id")
+            .to_owned();
+        let no_user_proxy = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id: no_user_grant_id.clone(),
+            method: "POST".into(),
+            url: format!("http://127.0.0.1:{}/echo", address.port()),
+            body: Some("hello".into()),
+            nonce: "auto-form-no-user-call".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let no_user_signed_proxy = SignedProxyRequest {
+            signature: agent_key.sign(&no_user_proxy).unwrap(),
+            request: no_user_proxy,
+        };
+        let response = agent_api
+            .oneshot(post_agent("/agent/proxy", json!(no_user_signed_proxy)))
+            .await
+            .expect("no-user proxy");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "form login without a username must be refused"
+        );
+
+        let grants = authed(request(Method::GET, "/api/grants", None), &cookie, &csrf);
+        let response = gui.clone().oneshot(grants).await.expect("grants");
+        let grants = body(response).await;
+        let grant = grants["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|grant| grant["id"] == no_user_grant_id)
+            .expect("no-user grant");
+        assert_eq!(
+            grant["status"], "active",
+            "a missing username must not spend the grant"
         );
     }
 
