@@ -1606,10 +1606,16 @@ function agentLabel(id) {
   return agent ? agent.name : "Agent";
 }
 
+function agentIdValue(id) {
+  const raw = String(id || "");
+  return raw.startsWith("agent:") ? raw.slice(6) : raw;
+}
+
 function agentDisplayName(id, prefix = "Agent ") {
-  const agent = agentById(id);
+  const key = agentIdValue(id);
+  const agent = agentById(key);
   if (agent && agent.name) return agent.name;
-  return id ? `${prefix}${id.slice(0, 8)}…` : prefix.trim();
+  return key ? `${prefix}${key.slice(0, 8)}…` : prefix.trim();
 }
 
 function eventActorLabel(event) {
@@ -3834,7 +3840,7 @@ function bloomActorKey(event) {
   const surface = event.source && event.source.surface;
   if (event.actor_type === "human" || surface === "gui") return "admin";
   if (event.actor_type === "system") return "vault";
-  return `agent:${event.actor_id || "unknown"}`;
+  return `agent:${agentIdValue(event.actor_id || "unknown")}`;
 }
 
 function bloomActorLabel(key) {

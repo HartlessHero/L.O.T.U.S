@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.6 — 2026-12-15
+
+Activity actor names.
+
+- Audit actor ids are namespaced (`agent:<id>`); the UI now strips that namespace before looking
+  up the enrolled agent name. This fixes labels such as `Agent agent:bd…` in both the list and
+  bloom tooltip.
+
 ## 0.18.5 — 2026-12-15
 
 Activity names.
