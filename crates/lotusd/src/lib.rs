@@ -9183,6 +9183,339 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_proxy_auto_route_uses_asset_alignment_without_a_proxy_policy() {
+        use lotus_core::agent::{AgentRequest, GrantMode, ProxyRequest};
+        use lotus_core::{SignedAgentRequest, SignedProxyRequest};
+
+        async fn proxy_echo(headers: HeaderMap) -> Json<Value> {
+            let authorized = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value == "auto-route-secret");
+            Json(json!({"authorized": authorized}))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let app = Router::new().route("/echo", post(proxy_echo));
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+
+        let item = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "token",
+                    "name": "Auto proxy item",
+                    "secret": "auto-route-secret"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(item).await.expect("item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"].as_str().expect("id").to_owned();
+
+        let asset = authed(
+            request(
+                Method::POST,
+                "/api/assets",
+                Some(json!({
+                    "name": "Auto proxy network",
+                    "kind": "network",
+                    "address": "127.0.0.0/8"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(asset).await.expect("asset");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let asset_id = body(response).await["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+
+        let align = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{item_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(align).await.expect("align").status(),
+            StatusCode::OK
+        );
+
+        let enroll = authed(
+            request(
+                Method::POST,
+                "/api/agents",
+                Some(json!({"name": "auto-proxy-agent"})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(enroll).await.expect("enroll");
+        let enrolled = body(response).await;
+        let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
+        let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
+        let agent_key = AgentKey::from_seed(&seed).unwrap();
+
+        let group = authed(
+            request(
+                Method::POST,
+                "/api/groups",
+                Some(json!({
+                    "name": "Auto proxy environment",
+                    "access_mode": "brokered",
+                    "item_ids": [item_id],
+                    "agent_ids": [agent_id],
+                    "asset_ids": [asset_id]
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(group).await.expect("group");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let group_id = body(response).await["group"]["id"]
+            .as_str()
+            .expect("group id")
+            .to_owned();
+
+        let apply = authed(
+            request(Method::POST, &format!("/api/groups/{group_id}/apply"), None),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(apply).await.expect("apply").status(),
+            StatusCode::OK
+        );
+
+        let grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Proxy,
+            purpose: "automatic proxy route test".into(),
+            ttl_s: 60,
+            nonce: "auto-proxy-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedAgentRequest {
+            signature: agent_key.sign(&grant_request).unwrap(),
+            request: grant_request,
+        };
+        let post_agent = |path: &str, body: Value| {
+            add_header(
+                request(Method::POST, path, Some(body)),
+                "x-lotus-agent",
+                &agent_id,
+            )
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(signed)))
+            .await
+            .expect("grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned();
+
+        let proxy_request = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id,
+            method: "POST".into(),
+            url: format!("http://127.0.0.1:{}/echo", address.port()),
+            body: Some("hello".into()),
+            nonce: "auto-proxy-call".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_proxy = SignedProxyRequest {
+            signature: agent_key.sign(&proxy_request).unwrap(),
+            request: proxy_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/proxy", json!(signed_proxy)))
+            .await
+            .expect("proxy");
+        assert_eq!(response.status(), StatusCode::OK);
+        let proxied = body(response).await;
+        let upstream = proxied["body"].as_str().expect("proxy body");
+        assert!(
+            upstream.contains("\"authorized\":true") || upstream.contains("\"authorized\": true"),
+            "upstream did not receive the automatic Authorization header: {upstream}"
+        );
+
+        let outside_grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Proxy,
+            purpose: "automatic proxy route outside asset".into(),
+            ttl_s: 60,
+            nonce: "auto-proxy-outside-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let outside_grant = SignedAgentRequest {
+            signature: agent_key.sign(&outside_grant_request).unwrap(),
+            request: outside_grant_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(outside_grant)))
+            .await
+            .expect("outside grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let outside_grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("outside grant id")
+            .to_owned();
+        let outside_proxy_request = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id: outside_grant_id,
+            method: "POST".into(),
+            url: "http://192.0.2.1:9/echo".into(),
+            body: Some("hello".into()),
+            nonce: "auto-proxy-outside-call".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let outside_proxy = SignedProxyRequest {
+            signature: agent_key.sign(&outside_proxy_request).unwrap(),
+            request: outside_proxy_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/proxy", json!(outside_proxy)))
+            .await
+            .expect("outside proxy");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "a URL outside the aligned asset must not receive an automatic route"
+        );
+
+        let unaligned = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "token",
+                    "name": "Unaligned auto proxy item",
+                    "secret": "unaligned-secret"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui
+            .clone()
+            .oneshot(unaligned)
+            .await
+            .expect("unaligned item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let unaligned_id = body(response).await["id"]
+            .as_str()
+            .expect("unaligned id")
+            .to_owned();
+        let unaligned_policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": unaligned_id,
+                    "mode": "grant"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(unaligned_policy)
+                .await
+                .expect("unaligned policy")
+                .status(),
+            StatusCode::OK
+        );
+        let unaligned_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: unaligned_id,
+            mode: GrantMode::Proxy,
+            purpose: "automatic proxy route without an asset".into(),
+            ttl_s: 60,
+            nonce: "auto-proxy-unaligned-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_unaligned = SignedAgentRequest {
+            signature: agent_key.sign(&unaligned_request).unwrap(),
+            request: unaligned_request,
+        };
+        let response = agent_api
+            .oneshot(post_agent("/agent/request", json!(signed_unaligned)))
+            .await
+            .expect("unaligned grant");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "a credential with no asset alignment must not receive an automatic proxy grant"
+        );
+
+        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
+        let response = gui.clone().oneshot(policies).await.expect("policies");
+        let policies = body(response).await;
+        assert!(
+            policies["policies"]
+                .as_array()
+                .expect("policies")
+                .iter()
+                .all(|policy| policy["mode"] != "proxy"),
+            "the automatic route must not be persisted as a proxy policy"
+        );
+
+        let events = authed(
+            request(Method::GET, "/api/events?limit=50", None),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(events).await.expect("events");
+        let events = body(response).await;
+        assert!(
+            events["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .any(|event| event["action"] == "proxy.route"),
+            "the automatic route must be audited"
+        );
+        assert!(
+            events["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .any(|event| event["action"] == "proxy.allow"),
+            "the automatic proxy request must be audited"
+        );
+    }
+
+    #[tokio::test]
     async fn brokered_policy_refuses_plaintext_grant() {
         use lotus_core::SignedAgentRequest;
         use lotus_core::agent::{AgentRequest, GrantMode};
