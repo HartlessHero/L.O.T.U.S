@@ -165,6 +165,8 @@ pub struct Agent {
     pub unlock_mode: AgentUnlockMode,
     pub status: AgentStatus,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
     pub revoked_at: Option<String>,
 }
 

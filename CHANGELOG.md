@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.0 — 2026-12-15
+
+- Record `last_seen_at` on every authenticated agent request and show it in the Agents inspector with key age and the next access expiry (schema 14).
+- Add **Verify chain** to Activity. The daemon checkpoints the live segment, verifies every encrypted audit segment and checkpoint offline against the audit key, reports the first bad sequence, and reopens the audit log.
+- Keep the read-only verification bundle under the data directory only for the duration of the check.
+
 ## 0.26.0 — 2026-12-15
 
 - Link access groups to credential groups as live references. Effective credential membership is now direct credentials plus every credential currently inside each linked credential group, so credential-group changes no longer leave an environment stale (schema 13, `group_effective_items`).

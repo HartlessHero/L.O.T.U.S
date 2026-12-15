@@ -442,6 +442,7 @@
                   <span id="agent-focus-kind" class="env-focus-kind">Agent</span>
                 </div>
                 <p id="agent-focus-meta" class="muted">Select an agent in the tree.</p>
+                <p id="agent-focus-lifecycle" class="muted"></p>
               </div>
               <div class="env-focus-inspector-body">
                 <section class="env-focus-section">
@@ -723,6 +724,8 @@
               </select>
               <button id="events-newest" type="button" class="quiet">Newest</button>
               <button id="refresh-events" type="button" class="quiet">Refresh</button>
+              <button id="verify-audit" type="button" class="quiet">Verify chain</button>
+              <span id="audit-verify-status" class="muted"></span>
             </div>
           </div>
           <div id="event-bloom-view" class="bloom-view">
@@ -1269,6 +1272,7 @@
       <div>
         <h2 id="agent-sheet-title">Agent</h2>
         <p id="agent-sheet-meta" class="muted"></p>
+        <p id="agent-sheet-lifecycle" class="muted"></p>
       </div>
       <button id="agent-sheet-close" type="button" class="quiet sheet-close" aria-label="Close agent details">Close</button>
     </div>

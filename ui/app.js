@@ -1948,6 +1948,7 @@ function renderAgentFocusInspector() {
   el("agent-focus-title").textContent = title;
   el("agent-focus-kind").textContent = kind === "group" ? "Access group" : kind === "agent" ? "Agent" : "Scope";
   el("agent-focus-meta").textContent = "";
+  if (el("agent-focus-lifecycle")) el("agent-focus-lifecycle").textContent = "";
   el("agent-focus-note").textContent = "";
   el("agent-focus-actions").textContent = "";
   renderAgentFocusRelated([]);
@@ -1955,6 +1956,9 @@ function renderAgentFocusInspector() {
   if (group) {
     const members = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
     el("agent-focus-meta").textContent = `${plural(members.length, "agent", "agents")} · ${group.can_unlock ? "admin · unlock" : "no vault unlock"}`;
+    if (el("agent-focus-lifecycle")) {
+      el("agent-focus-lifecycle").textContent = `${plural(group.item_ids.length, "credential", "credentials")} · ${plural(group.asset_ids.length + group.asset_group_ids.length, "target", "targets")}`;
+    }
     el("agent-focus-note").textContent = "An access group branch. Its agents inherit the group's credentials and targets.";
     renderAgentFocusRelated(members.map((entry) => entry.name));
     addAgentFocusAction("Open in Environment", "", () => {
@@ -1966,6 +1970,9 @@ function renderAgentFocusInspector() {
     const groups = groupsForAgent(agent.id);
     const direct = directItemsForAgent(agent.id);
     el("agent-focus-meta").textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
+    if (el("agent-focus-lifecycle")) {
+      el("agent-focus-lifecycle").textContent = agentLifecycleText(agent);
+    }
     el("agent-focus-note").textContent = agent.status === "revoked"
       ? "This agent is revoked. Credentials and targets are managed through its access groups and Environment."
       : "A machine identity. Credentials and targets are managed through its access groups and Environment.";
@@ -2647,6 +2654,46 @@ function agentCanUnlock(agentId) {
   );
 }
 
+function relativeTime(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const seconds = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
+  if (seconds < 60) return "just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+function agentLifecycleText(agent) {
+  const parts = [];
+  if (agent.last_seen_at) parts.push(`Last seen ${relativeTime(agent.last_seen_at)}`);
+  else parts.push("No authenticated request yet");
+  const created = new Date(agent.created_at);
+  if (!Number.isNaN(created.getTime())) {
+    const days = Math.max(0, Math.floor((Date.now() - created.getTime()) / 86400000));
+    parts.push(`Key age ${days}d`);
+  }
+  const dates = [];
+  const season = agentSchedule(agent.id);
+  if (season?.expires_at) dates.push(season.expires_at);
+  if (season?.auto_delete_at) dates.push(season.auto_delete_at);
+  for (const group of groupsForAgent(agent.id)) {
+    const groupSeason = groupSchedule(group.id);
+    if (groupSeason?.expires_at) dates.push(groupSeason.expires_at);
+    if (groupSeason?.auto_delete_at) dates.push(groupSeason.auto_delete_at);
+  }
+  const next = dates
+    .map((value) => new Date(value))
+    .filter((date) => !Number.isNaN(date.getTime()) && date.getTime() > Date.now())
+    .sort((left, right) => left - right)[0];
+  if (next) parts.push(`Next expiry ${next.toLocaleDateString()}`);
+  return parts.join(" · ");
+}
+
 function agentSchedule(agentId) {
   return state.seasons.find((entry) => entry.agent_id === agentId) || null;
 }
@@ -3146,6 +3193,9 @@ function renderAgentSheet(agentId) {
     const groups = groupsForAgent(agentId);
     const direct = directItemsForAgent(agentId);
     meta.textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
+    if (el("agent-sheet-lifecycle")) {
+      el("agent-sheet-lifecycle").textContent = agentLifecycleText(agent);
+    }
   }
   const unlockMode = el("agent-unlock-mode");
   if (unlockMode) unlockMode.value = agent.unlock_mode || "inherit";
@@ -7177,6 +7227,28 @@ el("events-older").addEventListener("click", () => {
   loadEvents({ append: true, before: state.eventNextBefore }).catch((error) =>
     message(error.message),
   );
+});
+
+el("verify-audit").addEventListener("click", async () => {
+  const button = el("verify-audit");
+  const status = el("audit-verify-status");
+  button.disabled = true;
+  status.textContent = "Verifying…";
+  try {
+    const report = await api("/api/audit/verify", { method: "POST" });
+    if (report.ok) {
+      status.textContent = `Verified ${report.events} events in ${report.segments} segment${report.segments === 1 ? "" : "s"}.`;
+      message("Audit chain verified.");
+    } else {
+      status.textContent = `Verification failed${report.first_bad_seq != null ? ` at #${report.first_bad_seq}` : ""}${report.error ? `: ${report.error}` : ""}.`;
+      message(status.textContent, "error");
+    }
+  } catch (error) {
+    status.textContent = "";
+    message(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
 });
 
 el("event-filter").addEventListener("input", () => {

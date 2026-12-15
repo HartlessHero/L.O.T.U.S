@@ -44,7 +44,7 @@ use lotus_core::{
     GrantMode, GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
     ProposalStatus, ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest,
     SignedExecRequest, SignedProposalRequest, SignedProxyRequest, Store, StoreError, Surface,
-    UseMode, VaultKey, create_bundle, verify_agent_signature,
+    UseMode, VaultKey, create_bundle, verify_agent_signature, verify_bundle_with_key,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -540,6 +540,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agents/{id}/season/delete", post(delete_agent_season))
         .route("/api/seasons", get(list_seasons))
         .route("/api/events", get(list_events))
+        .route("/api/audit/verify", post(verify_audit))
         .route("/api/groups", get(list_groups).post(create_group))
         .route("/api/groups/{id}", post(update_group))
         .route("/api/groups/{id}/delete", post(delete_group))
@@ -4716,6 +4717,141 @@ async fn agent_items(
     Ok(Json(json!({ "items": rows })).into_response())
 }
 
+async fn verify_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let audit_key = {
+        let vault = inner
+            .vault
+            .as_ref()
+            .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+        inner
+            .store
+            .audit_key(vault)
+            .map_err(|error| internal(&error))?
+    };
+    let (head_seq, head_hash, public_key, audit_dir) = {
+        let audit = inner
+            .audit
+            .as_ref()
+            .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit unavailable"))?;
+        let (head_seq, head_hash) = audit.head();
+        (
+            head_seq,
+            head_hash,
+            audit.public_key_hex(),
+            audit.dir().to_path_buf(),
+        )
+    };
+    let mut audit = inner
+        .audit
+        .take()
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit unavailable"))?;
+    let closed = audit.close();
+    drop(audit);
+    let verify_dir = inner
+        .data_dir
+        .join(format!(".audit-verify-{}", random_token(4)));
+    let _ = fs::remove_dir_all(&verify_dir);
+    let build = (|| -> Result<(), ApiError> {
+        fs::create_dir_all(verify_dir.join("segments")).map_err(|error| internal(&error))?;
+        fs::create_dir_all(verify_dir.join("checkpoints")).map_err(|error| internal(&error))?;
+        let mut segment_names = Vec::new();
+        let mut checkpoint_names = Vec::new();
+        for (directory, names) in [
+            ("segments", &mut segment_names),
+            ("checkpoints", &mut checkpoint_names),
+        ] {
+            let source = audit_dir.join(directory);
+            if !source.exists() {
+                continue;
+            }
+            for entry in fs::read_dir(source).map_err(|error| internal(&error))? {
+                let entry = entry.map_err(|error| internal(&error))?;
+                if !entry
+                    .file_type()
+                    .map_err(|error| internal(&error))?
+                    .is_file()
+                {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                fs::copy(entry.path(), verify_dir.join(directory).join(&name))
+                    .map_err(|error| internal(&error))?;
+                names.push(name);
+            }
+            names.sort();
+        }
+        let public_key = json!({
+            "v": 1,
+            "algorithm": "ml-dsa-65",
+            "public_key": public_key,
+        });
+        fs::write(
+            verify_dir.join("pubkey.json"),
+            serde_json::to_vec(&public_key).map_err(|error| internal(&error))?,
+        )
+        .map_err(|error| internal(&error))?;
+        let manifest = json!({
+            "v": 1,
+            "format": "lotus-audit-bundle",
+            "head_seq": head_seq,
+            "head_hash": head_hash,
+            "segments": segment_names,
+            "checkpoints": checkpoint_names,
+        });
+        fs::write(
+            verify_dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).map_err(|error| internal(&error))?,
+        )
+        .map_err(|error| internal(&error))?;
+        Ok(())
+    })();
+    let report = if build.is_ok() {
+        verify_bundle_with_key(&verify_dir, &audit_key)
+    } else {
+        Ok(lotus_core::VerifyReport {
+            ok: false,
+            events: 0,
+            segments: 0,
+            first_bad_seq: None,
+            error: Some("audit export failed".to_owned()),
+        })
+    };
+    let reopened = AuditLog::open(inner.data_dir.join("audit"), audit_key);
+    let _ = fs::remove_dir_all(&verify_dir);
+    match reopened {
+        Ok(log) => inner.audit = Some(log),
+        Err(error) => return Err(internal(&error)),
+    }
+    closed.map_err(|error| internal(&error))?;
+    build?;
+    let report = report.map_err(|error| internal(&error))?;
+    audit_optional(
+        &mut inner,
+        "audit.verify",
+        Decision::Allow,
+        Some("gui"),
+        Some("audit:chain".to_owned()),
+    )?;
+    Ok(Json(json!({
+        "ok": report.ok,
+        "events": report.events,
+        "segments": report.segments,
+        "first_bad_seq": report.first_bad_seq,
+        "error": report.error,
+    }))
+    .into_response())
+}
+
 #[derive(Deserialize)]
 struct EventsQuery {
     limit: Option<usize>,
@@ -5488,6 +5624,7 @@ fn signed_agent(
     {
         if constant_eq(token, state.internal_token.as_str()) {
             active_agent(inner, &agent_id)?;
+            let _ = inner.store.touch_agent_seen(&agent_id);
             return Ok(agent_id);
         }
         return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
@@ -5528,6 +5665,7 @@ fn signed_agent(
     if !verify_agent_signature(&agent.public_key, &proof, signature) {
         return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
     }
+    let _ = inner.store.touch_agent_seen(&agent_id);
     Ok(agent_id)
 }
 
@@ -5544,6 +5682,7 @@ async fn agent_whoami(
     if agent.status != AgentStatus::Active {
         return Err(api_error(StatusCode::FORBIDDEN, "agent revoked"));
     }
+    let _ = inner.store.touch_agent_seen(&agent_id);
     Ok(Json(json!({
         "id": agent.id,
         "name": agent.name,
@@ -5592,6 +5731,7 @@ async fn agent_request(
         )?;
         return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
     }
+    let _ = inner.store.touch_agent_seen(&agent_id);
     if let Err(reason) = accept_agent_request(
         &mut inner,
         &agent_id,

@@ -271,6 +271,8 @@ Supporting controls:
   credentials and the current members of every linked credential group (`group_effective_items`);
   a credential-group edit changes effective access immediately. Apply still creates the missing
   policies, and removing a member does not revoke an existing policy.
+- `agents.last_seen_at` records the last authenticated agent request. It is operational metadata,
+  never an authorization input, and is updated only after the signature or internal token checks.
 - Group membership grants access. The legacy `high_risk` field is metadata only; there is no
   approval queue in v0.12.0. Group apply creates missing use policies and never changes a
   credential's disclosure setting because disclosure is not configurable.
