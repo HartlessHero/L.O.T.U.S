@@ -499,9 +499,13 @@ function renderProposalDetail() {
     }
   }
   const actions = el("proposal-actions");
-  actions.hidden = proposal.status !== "pending";
+  actions.hidden = false;
+  const pending = proposal.status === "pending";
+  el("proposal-approve").hidden = !pending;
+  el("proposal-reject").hidden = !pending;
   el("proposal-approve").disabled = false;
   el("proposal-reject").disabled = false;
+  el("proposal-delete").disabled = false;
 }
 
 function renderProposals() {
@@ -567,8 +571,39 @@ async function decideProposal(action) {
   }
 }
 
+async function deleteProposal() {
+  if (!selectedProposalId) return;
+  const proposal = state.proposals.find((entry) => entry.id === selectedProposalId);
+  if (!proposal) return;
+  const note = proposal.status === "approved"
+    ? " The applied change stays."
+    : proposal.status === "pending"
+      ? " This pending change will be discarded."
+      : "";
+  if (!window.confirm(`Delete “${proposal.title}”?${note}`)) return;
+  el("proposal-approve").disabled = true;
+  el("proposal-reject").disabled = true;
+  el("proposal-delete").disabled = true;
+  try {
+    await api(`/api/proposals/${encodeURIComponent(proposal.id)}/delete`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    message("Proposal deleted.");
+    selectedProposalId = null;
+    await loadManagement();
+    renderProposals();
+  } catch (error) {
+    message(error.message, "error");
+    el("proposal-approve").disabled = false;
+    el("proposal-reject").disabled = false;
+    el("proposal-delete").disabled = false;
+  }
+}
+
 el("proposal-approve").addEventListener("click", () => decideProposal("approve"));
 el("proposal-reject").addEventListener("click", () => decideProposal("reject"));
+el("proposal-delete").addEventListener("click", deleteProposal);
 
 function fillSelect(select, values, label) {
   select.textContent = "";

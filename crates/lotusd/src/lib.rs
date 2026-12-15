@@ -548,6 +548,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/proposals/{id}", get(get_proposal))
         .route("/api/proposals/{id}/approve", post(approve_proposal))
         .route("/api/proposals/{id}/reject", post(reject_proposal))
+        .route("/api/proposals/{id}/delete", post(delete_proposal))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -4942,6 +4943,42 @@ async fn reject_proposal(
         .get_proposal(vault, &id)
         .map_err(|error| internal(&error))?;
     Ok(Json(proposal_json(inner, vault, &proposal)).into_response())
+}
+
+/// Delete a proposal from the admin surface. Deletion never applies a pending
+/// change and never rolls back an approved one; it only removes the proposal
+/// record and any encrypted payload it still holds.
+async fn delete_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    let inner = &mut *inner;
+    maybe_autolock(inner);
+    check_session(inner, &headers, &state, true)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    {
+        let vault = inner.vault.as_ref().expect("checked");
+        inner
+            .store
+            .get_proposal(vault, &id)
+            .map_err(|_| api_error(StatusCode::NOT_FOUND, "proposal not found"))?;
+    }
+    audit_optional(
+        inner,
+        "proposal.delete",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("proposal:{id}")),
+    )?;
+    inner
+        .store
+        .delete_proposal(&id)
+        .map_err(|error| internal(&error))?;
+    Ok(Json(json!({ "deleted": true, "id": id })).into_response())
 }
 
 fn mcp_tool(name: &str, description: &str, signed: bool) -> Value {
@@ -11313,6 +11350,151 @@ mod tests {
                 .expect("assets")
                 .iter()
                 .any(|asset| asset["address"] == "10.77.0.0/24")
+        );
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &format!("/api/proposals/{proposal_id}/delete"),
+                    Some(json!({})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("delete approved proposal");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, &format!("/api/proposals/{proposal_id}"), None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("get deleted approved");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_deletes_a_pending_proposal_without_applying_it() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let agent_app = agent_router(state);
+        let (cookie, csrf) = login_tokens(&app).await;
+
+        let key = AgentKey::generate();
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/agents",
+                    Some(json!({"name": "delete-proposal-test", "public_key": key.verifying_key_hex()})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("enroll");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let agent_id = body(response).await["id"]
+            .as_str()
+            .expect("agent id")
+            .to_owned();
+
+        let proposal = lotus_core::ProposalRequest {
+            agent_id: agent_id.clone(),
+            kind: "asset.create".into(),
+            title: "Delete this staged target".into(),
+            data: json!({
+                "name": "Discarded target",
+                "asset_kind": "network",
+                "address": "10.88.0.0/24"
+            }),
+            nonce: "delete-proposal-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedProposalRequest {
+            signature: key.sign(&proposal).expect("sign"),
+            request: proposal,
+        };
+        let response = agent_app
+            .clone()
+            .oneshot(add_header(
+                request(Method::POST, "/agent/proposals", Some(json!(signed))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("proposal");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = body(response).await;
+        let proposal_id = created["id"].as_str().expect("proposal id").to_owned();
+        assert_eq!(created["status"], "pending");
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &format!("/api/proposals/{proposal_id}/delete"),
+                    Some(json!({})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("delete");
+        assert_eq!(response.status(), StatusCode::OK);
+        let deleted = body(response).await;
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["id"], proposal_id);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/proposals", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("list");
+        let listed = body(response).await;
+        assert_eq!(listed["pending"], 0);
+        assert_eq!(listed["proposals"].as_array().expect("proposals").len(), 0);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, &format!("/api/proposals/{proposal_id}"), None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("get deleted");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/assets", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("assets");
+        let assets = body(response).await;
+        assert!(
+            !assets["assets"]
+                .as_array()
+                .expect("assets")
+                .iter()
+                .any(|asset| asset["address"] == "10.88.0.0/24"),
+            "deleting a pending proposal must not apply it"
         );
     }
 }

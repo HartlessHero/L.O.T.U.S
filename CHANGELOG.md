@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.0 — 2026-12-15
+
+- Admins can delete any proposal from the GUI Proposals tab. Deleting a pending proposal discards it without applying it; deleting a decided proposal removes the record while leaving the applied change in place. Audited as `proposal.delete`.
+
 ## 0.21.1 — 2026-12-15
 
 - Scrub the staged secret from the proposal payload after approval, rejection or withdrawal; the target item remains the only copy.
