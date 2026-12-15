@@ -2320,6 +2320,73 @@ async function deleteAgent(id, name) {
   }
 }
 
+function toggleCredentialGroup(id) {
+  const wasSelected = groupDraftCredentialGroups.has(id);
+  if (wasSelected) groupDraftCredentialGroups.delete(id);
+  else groupDraftCredentialGroups.add(id);
+  for (const member of credentialGroupById(id)?.item_ids || []) {
+    if (wasSelected) groupDraftItems.delete(member);
+    else groupDraftItems.add(member);
+  }
+  renderGroups();
+}
+
+function toggleAssetGroup(id) {
+  const wasSelected = groupDraftAssetGroups.has(id);
+  if (wasSelected) groupDraftAssetGroups.delete(id);
+  else groupDraftAssetGroups.add(id);
+  for (const member of assetGroupById(id)?.asset_ids || []) {
+    if (wasSelected) groupDraftAssets.delete(member);
+    else groupDraftAssets.add(member);
+  }
+  renderGroups();
+}
+
+function toggleGroupDraftItem(id) {
+  if (groupDraftItems.has(id)) groupDraftItems.delete(id);
+  else groupDraftItems.add(id);
+  renderGroups();
+}
+
+function toggleGroupDraftAsset(id) {
+  if (groupDraftAssets.has(id)) groupDraftAssets.delete(id);
+  else groupDraftAssets.add(id);
+  renderGroups();
+}
+
+function transferGroupShell(label, selected, hintLabel, onToggle, members) {
+  const shell = document.createElement("li");
+  shell.className = "transfer-group-shell";
+  const head = document.createElement("div");
+  head.className = "transfer-item transfer-group-head";
+  const text = document.createElement("span");
+  text.textContent = label;
+  const hint = document.createElement("span");
+  hint.className = "transfer-hint";
+  hint.textContent = selected ? "Remove" : hintLabel;
+  head.append(text, hint);
+  head.addEventListener("click", onToggle);
+  shell.append(head);
+  if (members.length) {
+    const children = document.createElement("ul");
+    children.className = "transfer-child-list";
+    for (const member of members) {
+      const child = document.createElement("li");
+      child.className = "transfer-item transfer-child";
+      const childText = document.createElement("span");
+      childText.textContent = member.label;
+      const childHint = document.createElement("span");
+      childHint.className = "transfer-hint";
+      childHint.textContent = member.selected ? "Remove" : "Add";
+      child.append(childText, childHint);
+      child.addEventListener("click", member.onToggle);
+      children.append(child);
+    }
+    shell.append(children);
+  }
+  return shell;
+}
+
 function transferItem(kind, id, label, selected) {
   const item = document.createElement("li");
   item.className = "transfer-item";
@@ -2331,14 +2398,13 @@ function transferItem(kind, id, label, selected) {
   hint.textContent = selected ? "Remove" : "Add";
   item.append(text, hint);
   item.addEventListener("click", () => {
-    const target = kind === "items"
-      ? groupDraftItems
-      : kind === "credentialgroups"
-        ? groupDraftCredentialGroups
-        : groupDraftAgents;
-    if (target.has(id)) target.delete(id);
-    else target.add(id);
-    renderGroups();
+    if (kind === "items") toggleGroupDraftItem(id);
+    else if (kind === "credentialgroups") toggleCredentialGroup(id);
+    else {
+      if (groupDraftAgents.has(id)) groupDraftAgents.delete(id);
+      else groupDraftAgents.add(id);
+      renderGroups();
+    }
   });
   item.addEventListener("dragstart", (event) => {
     event.dataTransfer.setData("text/plain", `${kind}:${id}`);
@@ -2350,7 +2416,6 @@ function transferItem(kind, id, label, selected) {
 function transferAssetItem(kind, id, label, selected) {
   const item = document.createElement("li");
   item.className = "transfer-item";
-  if (kind === "assetgroup") item.classList.add("transfer-item-group");
   const text = document.createElement("span");
   text.textContent = label;
   const hint = document.createElement("span");
@@ -2358,10 +2423,8 @@ function transferAssetItem(kind, id, label, selected) {
   hint.textContent = selected ? "Remove" : "Add";
   item.append(text, hint);
   item.addEventListener("click", () => {
-    const target = kind === "asset" ? groupDraftAssets : groupDraftAssetGroups;
-    if (target.has(id)) target.delete(id);
-    else target.add(id);
-    renderGroups();
+    if (kind === "asset") toggleGroupDraftAsset(id);
+    else toggleAssetGroup(id);
   });
   return item;
 }
@@ -2395,6 +2458,66 @@ function fillAssetSelectedList(list, selected, entries) {
     const empty = document.createElement("li");
     empty.className = "transfer-empty";
     empty.textContent = "No targets authorized.";
+    list.append(empty);
+  }
+}
+
+function fillCredentialGroupTransferList(list, query) {
+  list.textContent = "";
+  const needle = query.trim().toLowerCase();
+  const groups = [...state.credentialGroups].sort((left, right) =>
+    left.name.localeCompare(right.name, undefined, { numeric: true }),
+  );
+  for (const credentialGroup of groups) {
+    const members = credentialGroup.item_ids.map((id) => itemById(id)).filter(Boolean);
+    const label = `${credentialGroup.name} · ${plural(members.length, "credential", "credentials")}`;
+    if (needle && !label.toLowerCase().includes(needle)) continue;
+    list.append(transferGroupShell(
+      label,
+      groupDraftCredentialGroups.has(credentialGroup.id),
+      "Add all",
+      () => toggleCredentialGroup(credentialGroup.id),
+      members.map((item) => ({
+        label: item.name || item.id,
+        selected: groupDraftItems.has(item.id),
+        onToggle: () => toggleGroupDraftItem(item.id),
+      })),
+    ));
+  }
+  if (!list.children.length) {
+    const empty = document.createElement("li");
+    empty.className = "transfer-empty";
+    empty.textContent = needle ? "No matches." : "No credential groups.";
+    list.append(empty);
+  }
+}
+
+function fillAssetGroupTransferList(list, query) {
+  list.textContent = "";
+  const needle = query.trim().toLowerCase();
+  const groups = [...state.assetGroups].sort((left, right) =>
+    left.name.localeCompare(right.name, undefined, { numeric: true }),
+  );
+  for (const assetGroup of groups) {
+    const members = assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean);
+    const label = `${assetGroup.name} · ${plural(members.length, "asset", "assets")}`;
+    if (needle && !label.toLowerCase().includes(needle)) continue;
+    list.append(transferGroupShell(
+      label,
+      groupDraftAssetGroups.has(assetGroup.id),
+      "Add all",
+      () => toggleAssetGroup(assetGroup.id),
+      members.map((asset) => ({
+        label: assetLabel(asset),
+        selected: groupDraftAssets.has(asset.id),
+        onToggle: () => toggleGroupDraftAsset(asset.id),
+      })),
+    ));
+  }
+  if (!list.children.length) {
+    const empty = document.createElement("li");
+    empty.className = "transfer-empty";
+    empty.textContent = needle ? "No matches." : "No asset groups.";
     list.append(empty);
   }
 }
@@ -4603,12 +4726,8 @@ function renderGroups() {
     el("group-item-search").value,
   );
   fillSelectedList(selectedItems, "items", groupDraftItems, state.items, itemName);
-  fillTransferList(
+  fillCredentialGroupTransferList(
     el("group-credential-groups-available"),
-    "credentialgroups",
-    groupDraftCredentialGroups,
-    state.credentialGroups,
-    (group) => `${group.name} · ${plural(group.item_ids.length, "credential", "credentials")}`,
     el("group-credential-group-search").value,
   );
   fillSelectedList(
@@ -4657,10 +4776,8 @@ function renderGroups() {
   el("group-asset-count").textContent = `${assetEntries.length} total · ${groupDraftAssets.size} assigned`;
   el("group-asset-selected-count").textContent = `${groupDraftAssets.size} selected`;
 
-  fillAssetTransferList(
+  fillAssetGroupTransferList(
     el("group-asset-groups-available"),
-    groupDraftAssetGroups,
-    assetGroupEntries,
     el("group-asset-group-search").value,
   );
   const selectedAssetGroups = assetGroupEntries.filter((entry) => groupDraftAssetGroups.has(entry.id));
@@ -5039,6 +5156,11 @@ function beginGroupEdit(id, opener = null) {
   groupDraftAgents = new Set(group.agent_ids);
   groupDraftAssets = new Set(group.asset_ids || []);
   groupDraftAssetGroups = new Set(group.asset_group_ids || []);
+  for (const assetGroupId of groupDraftAssetGroups) {
+    for (const assetId of assetGroupById(assetGroupId)?.asset_ids || []) {
+      groupDraftAssets.add(assetId);
+    }
+  }
   groupDraftCredentialGroups = new Set(
     state.credentialGroups
       .filter((credentialGroup) =>

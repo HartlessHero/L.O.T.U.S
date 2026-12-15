@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.6 — 2026-12-15
+
+- In the access-group settings sheet, show each credential group and asset group with its member items nested underneath.
+- Selecting a credential group or asset group now selects all of its contained items; deselecting removes them. Existing asset-group membership is expanded to its current assets when the editor opens.
+- Remove the gold styling from asset-group transfer rows.
+
 ## 0.25.5 — 2026-12-15
 
 - Rebuild Environment as three relationship views: **Agents**, **Assets**, and **Credentials**.

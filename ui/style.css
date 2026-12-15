@@ -528,12 +528,14 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
   cursor: grab;
 }
 .transfer-item:hover { border-color: var(--teal); }
-.transfer-item-group { border-color: rgba(214, 168, 79, 0.55); background: var(--gold-soft); }
-.transfer-item-group > span:first-child { color: var(--gold); }
-.transfer-item-group:hover { border-color: var(--gold); }
+.transfer-group-shell { list-style: none; margin: 0.2rem 0; }
+.transfer-group-head { background: rgba(147, 169, 183, 0.07); border-color: var(--line); }
+.transfer-group-head > span:first-child { color: var(--text); }
+.transfer-child-list { list-style: none; margin: 0.15rem 0 0.3rem 1.1rem; padding: 0; display: grid; gap: 0.18rem; }
+.transfer-child { margin: 0; padding: 0.28rem 0.4rem; font-size: 0.74rem; background: rgba(8, 16, 23, 0.35); }
+.transfer-child > span:first-child { color: var(--muted); }
 .transfer-hint { color: var(--muted); font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.04em; border: 1px solid currentColor; border-radius: 999px; padding: 0.05rem 0.35rem; }
 .transfer-item:hover .transfer-hint { color: var(--teal); }
-.transfer-item-group .transfer-hint { color: var(--gold); }
 .transfer-empty { padding: 0.4rem; color: var(--muted); font-size: 0.76rem; list-style: none; }
 .filter-spacer { height: 2.4rem; }
 .check-list { display: grid; gap: 0.35rem; max-height: 14rem; overflow: auto; padding: 0.5rem; border: 1px solid var(--line); border-radius: 0.5rem; background: var(--panel-2); }
