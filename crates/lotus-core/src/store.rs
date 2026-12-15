@@ -1470,6 +1470,28 @@ impl Store {
         Ok(())
     }
 
+    /// Replace a proposal's encrypted document in place. Used to scrub a
+    /// secret after the proposal is applied, rejected or withdrawn.
+    pub fn replace_proposal_payload(
+        &self,
+        vault: &VaultKey,
+        id: &str,
+        payload: &[u8],
+    ) -> Result<(), StoreError> {
+        let proposal_id = ItemId::from_hex(id).map_err(|_| StoreError::NotFound)?;
+        let envelope = seal_item(vault, proposal_id.as_bytes(), 1, payload)?;
+        let encoded = Envelope::Aead(envelope).encode();
+        let now = now_rfc3339()?;
+        let changed = self.conn.execute(
+            "UPDATE proposals SET payload = ?1, updated_at = ?2 WHERE id = ?3",
+            params![encoded.as_bytes(), now, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn mark_proposal_failed(&self, id: &str, error: &str) -> Result<(), StoreError> {
         let now = now_rfc3339()?;
         self.conn.execute(

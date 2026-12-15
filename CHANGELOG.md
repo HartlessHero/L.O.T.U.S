@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.21.1 — 2026-12-15
+
+- Scrub the staged secret from the proposal payload after approval, rejection or withdrawal; the target item remains the only copy.
+
 ## 0.21.0 — 2026-12-15
 
 Credential proposals may carry secrets.

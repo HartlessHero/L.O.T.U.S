@@ -179,6 +179,19 @@ pub fn encode_document(document: &ProposalDocument) -> Result<Vec<u8>, String> {
     serde_json::to_vec(document).map_err(|error| format!("proposal document: {error}"))
 }
 
+/// Remove a staged secret from the document before the proposal is retained
+/// after its decision. The secret belongs in the target item, not in proposal
+/// history.
+pub fn redact_secret(document: &ProposalDocument) -> ProposalDocument {
+    let mut document = document.clone();
+    match &mut document.change {
+        ProposalChange::CredentialCreate { credential } => credential.secret = None,
+        ProposalChange::CredentialUpdate { changes, .. } => changes.secret = None,
+        _ => {}
+    }
+    document
+}
+
 pub fn change_kind(change: &ProposalChange) -> &'static str {
     match change {
         ProposalChange::CredentialCreate { .. } => "credential.create",

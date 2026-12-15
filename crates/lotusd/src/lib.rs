@@ -4557,6 +4557,20 @@ async fn agent_events(
     Ok(Json(json!({ "events": events })).into_response())
 }
 
+fn scrub_proposal_secret(inner: &Inner, id: &str) -> Result<(), String> {
+    let vault = inner.vault.as_ref().ok_or_else(|| "locked".to_owned())?;
+    let proposal = inner
+        .store
+        .get_proposal(vault, id)
+        .map_err(|error| format!("proposal: {error}"))?;
+    let document = proposals::parse_document(&proposal)?;
+    let payload = proposals::encode_document(&proposals::redact_secret(&document))?;
+    inner
+        .store
+        .replace_proposal_payload(vault, id, &payload)
+        .map_err(|error| format!("proposal scrub: {error}"))
+}
+
 fn proposal_json(inner: &Inner, vault: &VaultKey, proposal: &lotus_core::Proposal) -> Value {
     let document = proposals::parse_document(proposal);
     let (title, change) = match &document {
@@ -4761,7 +4775,12 @@ async fn agent_withdraw_proposal(
         Some("agent"),
         Some(format!("proposal:{}", proposal.id)),
     )?;
+    scrub_proposal_secret(inner, &proposal.id).map_err(|error| internal(&error))?;
     let vault = inner.vault.as_ref().expect("checked");
+    let proposal = inner
+        .store
+        .get_proposal(vault, &proposal.id)
+        .map_err(|error| internal(&error))?;
     Ok(Json(proposal_json(inner, vault, &proposal)).into_response())
 }
 
@@ -4862,6 +4881,7 @@ async fn approve_proposal(
                 Some("gui"),
                 Some(format!("proposal:{id}")),
             )?;
+            scrub_proposal_secret(inner, &id).map_err(|error| internal(&error))?;
             let vault = inner.vault.as_ref().expect("checked");
             let applied_proposal = inner
                 .store
@@ -4916,6 +4936,7 @@ async fn reject_proposal(
         .store
         .decide_proposal(vault, &id, ProposalStatus::Rejected, "human:bearer")
         .map_err(|_| api_error(StatusCode::NOT_FOUND, "proposal not found"))?;
+    scrub_proposal_secret(inner, &id).map_err(|error| internal(&error))?;
     let proposal = inner
         .store
         .get_proposal(vault, &id)
@@ -11097,6 +11118,7 @@ mod tests {
         let approved = body(response).await;
         assert_eq!(status, StatusCode::OK, "{approved}");
         assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["secret_payload"], false);
         assert_eq!(approved["applied"]["detail"]["secret_set"], true);
         assert!(
             !approved.to_string().contains(secret),
@@ -11163,6 +11185,7 @@ mod tests {
             .expect("approve update");
         assert_eq!(response.status(), StatusCode::OK);
         let approved = body(response).await;
+        assert_eq!(approved["secret_payload"], false);
         assert_eq!(approved["applied"]["detail"]["secret_replaced"], true);
 
         let response = app
