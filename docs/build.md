@@ -368,8 +368,9 @@ A denial with no event is a bug. Every action in the catalogue in
    timeout, and audits `proxy.request`, `proxy.allow` or `proxy.deny`, and
    `proxy.upstream_error`. If no explicit proxy route exists, the daemon derives an ephemeral route
    from the credential's effective asset alignment for that URL and audits `proxy.route`; password
-   credentials use form login and tokens use an `Authorization` header. The derived route is never
-   persisted. Legacy host/path policies remain readable.
+   credentials use form login and API tokens use a configurable header/prefix, defaulting to a raw
+   `Authorization` token. The derived route is never persisted. Legacy host/path policies remain
+   readable.
 
 Canary items are checked before policy. Any read is an incident event and an alert. Repeated
 denials raise an alert. Authentication failures return one uniform body and are rate-limited.
@@ -379,11 +380,11 @@ denials raise an alert. Authentication failures return one uniform body and are 
 | Invariant | Test | Layer |
 | --- | --- | --- |
 | INV-1 deny by default | `agent_grant_redeem_ttl_and_canary` | core policy + integration |
-| INV-2 fail closed | open: no fault-injected `fsync` test | — |
+| INV-2 fail closed | `sync_failure_poisons_the_log_and_rolls_back_the_line` | audit chain + injected sync failure |
 | INV-3 no plaintext leaks | `plaintext_is_not_in_the_database_file`, `secret_bytes_debug_is_redacted` | store + redaction |
-| INV-4 agent cannot admin | open: no exhaustive agent-admin route test | — |
+| INV-4 agent cannot admin | `agent_listener_exposes_no_admin_routes` | exhaustive agent-listener route probe |
 | INV-5 grant bounds | `agent_grant_redeem_ttl_and_canary` | integration |
-| INV-6 memory hygiene | open: no `/proc` process-flag test | — |
+| INV-6 memory hygiene | `process_hardening_applies_core_and_dumpable_flags` | `/proc` flags; mlock asserted when the limit permits |
 | INV-7 tamper evidence | `detects_a_one_byte_edit`, `detects_reordering`, `detects_truncation_with_a_checkpoint` | audit verifier |
 | INV-8 explicit suites | `rejects_unknown_suite` | parser tests |
 | INV-9 reviewed crypto | dependency review | `cargo-deny`, `cargo-audit` |
@@ -528,7 +529,7 @@ Every v1 invariant has a passing test in CI. INV-10 is the exception and is not 
 stateful signer ships in v1, only the `Signer` trait. The restore drill refuses rollback. The
 release is reproducible and signed, with an SBOM. Signed releases are intentionally deferred
 until the operator says otherwise; this section describes the intended v1 bar, not the current
-0.18.9 build. `lotus-verify` validates an exported bundle
+0.18.10 build. `lotus-verify` validates an exported bundle
 without the daemon. The threat model has had an external review, and the GUI and agent API have
 had a penetration test. The user guide, agent integration guide and audit verification guide are
 written.

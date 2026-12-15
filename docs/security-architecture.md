@@ -317,9 +317,9 @@ IP/subnet allows any IP and port inside its CIDR; a domain allows that name (or 
 port. Legacy URL assets keep their scheme, host, port and path boundary. All require environment
 access to the asset. When no explicit proxy route exists, the daemon derives an ephemeral route
 from the credential's effective asset alignment: password credentials use form login (default
-`/login`, `username`/`password`, `rememberMe=true`) and tokens attach an `Authorization` header.
-The route is not persisted; every request re-evaluates the current group, credential and asset
-graph and audits `proxy.route`. Explicit routes remain the override for custom auth. Legacy
+`/login`, `username`/`password`, `rememberMe=true`); API tokens use a configurable header and
+optional prefix, defaulting to a raw `Authorization` token. The route is not persisted; every
+request re-evaluates the current group, credential and asset graph and audits `proxy.route`. Explicit routes remain the override for custom auth. Legacy
 host/path policies remain readable. The daemon attaches the secret and returns only the upstream
 response; the agent never sees the credential.
 

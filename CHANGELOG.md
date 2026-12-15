@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.18.10 — 2026-12-15
+
+API token auth and invariant coverage.
+
+- API token credentials can set a per-credential `header` and optional `prefix`. The automatic
+  proxy route sends `<prefix> <token>` in that header; empty header/prefix preserves the raw
+  `Authorization` behavior. Invalid header names and CR/LF prefixes are rejected at item creation.
+- Added a header/prefix editor to the credential sheet and returned both fields on reveal.
+- Added fault-injected audit sync failure coverage, an exhaustive agent-listener admin-route
+  probe, and `/proc` process-hardening flag coverage for core dumps, dumpable state and mlock.
+
 ## 0.18.9 — 2026-12-15
 
 Proxy input hardening.

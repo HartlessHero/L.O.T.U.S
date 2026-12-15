@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.18.9, pre-release.** The suite contains 155 tests; formatting and
+**Status: v0.18.10, pre-release.** The suite contains 159 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -56,8 +56,9 @@ audit, and the off-host audit anchor is still an open design decision.
   attaches the secret, and returns only the upstream response. When no explicit
   route exists, it builds an ephemeral route from the credential's effective
   asset alignment and the requested URL. Password credentials use form login;
-  tokens attach an `Authorization` header. The route is re-checked on every
-  request and never persisted.
+  tokens use a configurable header and optional prefix, defaulting to a raw
+  `Authorization` header. The route is re-checked on every request and never
+  persisted.
 - **Requests live in Activity.** SSH and proxy calls appear in the audit bloom:
   SSH petals are green, proxy petals gold, and denials red. Automatic route
   creation is logged as `proxy.route`; there is no separate Requests page.
@@ -195,7 +196,9 @@ request only.
 
 - **Password credentials** use form login. The automatic route defaults to
   `/login`, the `username` and `password` fields, and `rememberMe=true`.
-- **Token credentials** attach the token in the `Authorization` header.
+- **Token credentials** attach the token in a configurable header. The default
+  is a raw `Authorization` token; set `header` and optional `prefix` for APIs
+  such as `X-Api-Key` or `Authorization: Bearer`.
 - The requested method is the only method allowed by the generated route.
 - If an explicit proxy route exists, it is used instead; that is still the
   override for custom login paths, field names or headers.

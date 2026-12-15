@@ -237,6 +237,8 @@ pub struct AuditLog {
     head_hash: String,
     poisoned: bool,
     closed: bool,
+    #[cfg(test)]
+    fail_next_sync: bool,
 }
 
 impl AuditLog {
@@ -263,6 +265,8 @@ impl AuditLog {
             head_hash: ZERO_HASH.to_owned(),
             poisoned: false,
             closed: false,
+            #[cfg(test)]
+            fail_next_sync: false,
         };
         log.write_public_key()?;
         log.open_new_segment(0, 0, ZERO_HASH.to_owned(), true)?;
@@ -334,6 +338,8 @@ impl AuditLog {
             head_hash: last.head_hash.clone(),
             poisoned: false,
             closed: false,
+            #[cfg(test)]
+            fail_next_sync: false,
         };
         log.check_public_key()?;
 
@@ -362,6 +368,11 @@ impl AuditLog {
 
     pub fn head(&self) -> (Option<u64>, String) {
         (self.head_seq, self.head_hash.clone())
+    }
+
+    #[cfg(test)]
+    fn fail_next_sync_for_test(&mut self) {
+        self.fail_next_sync = true;
     }
 
     /// Read and decrypt every event in this log without changing it. The
@@ -435,10 +446,16 @@ impl AuditLog {
                 .as_mut()
                 .ok_or(AuditError::Invalid("audit log has no open segment"))?;
             let previous_len = segment.bytes;
+            #[cfg(test)]
+            let inject_sync_failure = std::mem::take(&mut self.fail_next_sync);
 
             let write = (|| -> std::io::Result<()> {
                 segment.file.write_all(&line)?;
                 segment.file.flush()?;
+                #[cfg(test)]
+                if inject_sync_failure {
+                    return Err(std::io::Error::other("injected audit sync failure"));
+                }
                 segment.file.sync_data()?;
                 Ok(())
             })();
@@ -942,6 +959,27 @@ mod tests {
         let bad = AuditLog::open(dir.path(), AuditKey::generate());
         assert!(bad.is_err());
         assert!(!public.is_empty());
+    }
+
+    #[test]
+    fn sync_failure_poisons_the_log_and_rolls_back_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = AuditKey::from_seed(&[9u8; 32]).unwrap();
+        let mut log = AuditLog::create(dir.path(), key).unwrap();
+        log.append(input(0)).unwrap();
+        let segment = segment_path(dir.path(), 0);
+        let bytes_before = fs::metadata(&segment).unwrap().len();
+        let head_before = log.head();
+        let count_before = log.event_count();
+
+        log.fail_next_sync_for_test();
+        let error = log.append(input(1)).unwrap_err();
+        assert!(matches!(error, AuditError::Io(_)), "{error}");
+
+        assert_eq!(log.event_count(), count_before);
+        assert_eq!(log.head(), head_before);
+        assert_eq!(fs::metadata(&segment).unwrap().len(), bytes_before);
+        assert!(matches!(log.append(input(2)), Err(AuditError::Poisoned)));
     }
 
     #[test]

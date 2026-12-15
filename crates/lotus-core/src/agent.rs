@@ -205,6 +205,9 @@ pub struct ProxyPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<FormLogin>,
     pub header: String,
+    /// Optional prefix prepended to a header token, for example `Bearer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 /// How the broker authenticates a proxied HTTP request.

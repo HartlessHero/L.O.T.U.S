@@ -565,7 +565,7 @@ fn tools() -> Value {
         ),
         tool(
             "proxy_request",
-            "Use a proxied credential without receiving it. Lotus sends the HTTP request, authenticates with the credential, and returns the response. If an explicit route exists it is used; otherwise Lotus resolves an ephemeral route from the credential's effective asset alignment for this URL. Password credentials use form login and tokens use an Authorization header; the secret is never returned.",
+            "Use a proxied credential without receiving it. Lotus sends the HTTP request, authenticates with the credential, and returns the response. If an explicit route exists it is used; otherwise Lotus resolves an ephemeral route from the credential's effective asset alignment for this URL. Password credentials use form login; API tokens use a configurable header and optional prefix, defaulting to a raw Authorization header; the secret is never returned.",
             json!({
                 "type":"object",
                 "properties":{

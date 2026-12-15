@@ -1766,10 +1766,11 @@ fn auto_proxy_policy(
     store: &Store,
     agent_id: &str,
     item_id: &ItemId,
-    item_type: ItemType,
+    item: &lotus_core::StoredItem,
     url: &reqwest::Url,
     method: &str,
 ) -> Result<ProxyPolicy, ApiError> {
+    let item_type = item.item_type;
     let assets = store
         .assets_for_agent_item(agent_id, item_id)
         .map_err(|error| internal(&error))?;
@@ -1795,7 +1796,15 @@ fn auto_proxy_policy(
             }),
             "authorization".to_owned(),
         ),
-        ItemType::Token => (ProxyAuth::Header, None, "authorization".to_owned()),
+        ItemType::Token => (
+            ProxyAuth::Header,
+            None,
+            item.payload
+                .header
+                .as_deref()
+                .unwrap_or("authorization")
+                .to_owned(),
+        ),
         _ => {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
@@ -1811,6 +1820,7 @@ fn auto_proxy_policy(
         auth,
         form,
         header,
+        prefix: item.payload.prefix.clone(),
     })
 }
 
@@ -1829,6 +1839,10 @@ struct ItemRequest {
     #[serde(default)]
     public_key: Option<String>,
     #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
     canary: Option<bool>,
 }
 
@@ -1837,6 +1851,42 @@ impl ItemRequest {
         if self.name.trim().is_empty() {
             return Err(api_error(StatusCode::BAD_REQUEST, "name is required"));
         }
+        let item_type = self.kind()?;
+        let header = self
+            .header
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let prefix = self
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if item_type != ItemType::Token && (header.is_some() || prefix.is_some()) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "header and prefix are only valid for API tokens",
+            ));
+        }
+        if let Some(header) = header.as_deref()
+            && HeaderName::from_bytes(header.as_bytes()).is_err()
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid API token header name",
+            ));
+        }
+        if prefix
+            .as_deref()
+            .is_some_and(|value| value.contains('\r') || value.contains('\n') || value.len() > 64)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid API token prefix",
+            ));
+        }
         Ok(ItemPayload {
             name: self.name.clone(),
             username: self.username.clone(),
@@ -1844,6 +1894,8 @@ impl ItemRequest {
             notes: self.notes.clone(),
             secret: self.secret.as_bytes().to_vec(),
             public_key: self.public_key.clone(),
+            header,
+            prefix,
             canary: self.canary.unwrap_or(false),
         })
     }
@@ -2036,6 +2088,8 @@ async fn reveal_item(
             "url": stored.payload.url,
             "notes": stored.payload.notes,
             "public_key": stored.payload.public_key,
+            "header": stored.payload.header,
+            "prefix": stored.payload.prefix,
             "asset_ids": asset_ids,
             "asset_group_ids": asset_group_ids,
         },
@@ -3652,6 +3706,7 @@ async fn set_policy(
             auth,
             form,
             header,
+            prefix: None,
         })
     } else {
         None
@@ -4576,7 +4631,7 @@ fn mcp_tools() -> Value {
         ),
         mcp_tool(
             "proxy_request",
-            "Ask the daemon to attach a secret and call an authorized destination. An explicit route is used when present; otherwise the daemon builds an ephemeral route from the credential's effective asset alignment. The secret is never returned.",
+            "Ask the daemon to attach a secret and call an authorized destination. An explicit route is used when present; otherwise the daemon builds an ephemeral route from the credential's effective asset alignment. Password credentials use form login; API tokens use a configurable header and optional prefix, defaulting to a raw Authorization header. The secret is never returned.",
             true
         ),
         mcp_tool("my_events", "List this agent's own audit events.", false),
@@ -5931,16 +5986,17 @@ async fn agent_proxy(
         let proxy = match explicit_proxy {
             Some(proxy) => proxy,
             None => {
-                let item_type = inner
-                    .store
-                    .list_items()
-                    .map_err(|error| internal(&error))?
-                    .into_iter()
-                    .find(|item| item.id == item_id)
-                    .map(|item| item.item_type)
-                    .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "request denied"))?;
-                let proxy =
-                    auto_proxy_policy(&inner.store, &agent_id, &item_id, item_type, &url, &method)?;
+                let proxy = {
+                    let vault = inner
+                        .vault
+                        .as_ref()
+                        .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+                    let item = inner
+                        .store
+                        .get_item(vault, &item_id)
+                        .map_err(|error| internal(&error))?;
+                    auto_proxy_policy(&inner.store, &agent_id, &item_id, &item, &url, &method)?
+                };
                 audit_agent(
                     &mut inner,
                     &agent_id,
@@ -6123,7 +6179,11 @@ async fn agent_proxy(
             ProxyAuth::Header => {
                 let header_name = HeaderName::from_bytes(proxy.header.as_bytes())
                     .map_err(|_| internal(&"proxy header"))?;
-                let Some(value) = HeaderValue::from_str(&secret).ok() else {
+                let value = match proxy.prefix.as_deref() {
+                    Some(prefix) if !prefix.trim().is_empty() => format!("{prefix} {secret}"),
+                    _ => secret,
+                };
+                let Some(value) = HeaderValue::from_str(&value).ok() else {
                     audit_agent(
                         &mut inner,
                         &agent_id,
@@ -6881,6 +6941,44 @@ mod tests {
     }
 
     #[test]
+    fn api_token_header_and_prefix_are_validated() {
+        let request = |item_type: &str, header: Option<&str>, prefix: Option<&str>| ItemRequest {
+            item_type: item_type.into(),
+            name: "API token".into(),
+            username: None,
+            url: None,
+            notes: None,
+            secret: "token".into(),
+            public_key: None,
+            header: header.map(str::to_owned),
+            prefix: prefix.map(str::to_owned),
+            canary: None,
+        };
+
+        let payload = request("token", Some("x-api-key"), Some("Token"))
+            .payload()
+            .expect("valid API token");
+        assert_eq!(payload.header.as_deref(), Some("x-api-key"));
+        assert_eq!(payload.prefix.as_deref(), Some("Token"));
+
+        assert!(
+            request("token", Some("bad header"), None)
+                .payload()
+                .is_err()
+        );
+        assert!(
+            request("token", None, Some("bad\nprefix"))
+                .payload()
+                .is_err()
+        );
+        assert!(
+            request("password", Some("x-api-key"), None)
+                .payload()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn proxy_asset_matching_handles_network_domain_url_and_host_assets() {
         let asset = |kind, address: &str, port| lotus_core::Asset {
             id: "asset".into(),
@@ -7186,6 +7284,8 @@ mod tests {
             notes: None,
             secret: b"test-secret".to_vec(),
             public_key: None,
+            header: None,
+            prefix: None,
             canary: false,
         };
 
@@ -9289,7 +9389,11 @@ mod tests {
             let authorized = headers
                 .get("authorization")
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value == "auto-route-secret");
+                .is_some_and(|value| value == "auto-route-secret")
+                || headers
+                    .get("x-api-key")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value == "Token api-token-secret");
             Json(json!({"authorized": authorized}))
         }
 
@@ -9463,6 +9567,155 @@ mod tests {
         assert!(
             upstream.contains("\"authorized\":true") || upstream.contains("\"authorized\": true"),
             "upstream did not receive the automatic Authorization header: {upstream}"
+        );
+
+        let api_token_item = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "token",
+                    "name": "API header token",
+                    "secret": "api-token-secret",
+                    "header": "x-api-key",
+                    "prefix": "Token"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui
+            .clone()
+            .oneshot(api_token_item)
+            .await
+            .expect("api token item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let api_token_id = body(response).await["id"]
+            .as_str()
+            .expect("api token id")
+            .to_owned();
+        let align_api_token = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{api_token_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(align_api_token)
+                .await
+                .expect("align api token")
+                .status(),
+            StatusCode::OK
+        );
+        let update_group = authed(
+            request(
+                Method::POST,
+                &format!("/api/groups/{group_id}"),
+                Some(json!({
+                    "name": "Auto proxy environment",
+                    "access_mode": "brokered",
+                    "item_ids": [item_id, api_token_id],
+                    "agent_ids": [agent_id],
+                    "asset_ids": [asset_id]
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(update_group)
+                .await
+                .expect("update group")
+                .status(),
+            StatusCode::OK
+        );
+        let apply_group = authed(
+            request(Method::POST, &format!("/api/groups/{group_id}/apply"), None),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(apply_group)
+                .await
+                .expect("reapply group")
+                .status(),
+            StatusCode::OK
+        );
+        let api_token_policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": api_token_id,
+                    "mode": "grant"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(api_token_policy)
+                .await
+                .expect("api token policy")
+                .status(),
+            StatusCode::OK
+        );
+        let api_token_grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: api_token_id,
+            mode: GrantMode::Proxy,
+            purpose: "custom API token header test".into(),
+            ttl_s: 60,
+            nonce: "api-token-header-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let api_token_grant = SignedAgentRequest {
+            signature: agent_key.sign(&api_token_grant_request).unwrap(),
+            request: api_token_grant_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(api_token_grant)))
+            .await
+            .expect("api token grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let api_token_grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("api token grant id")
+            .to_owned();
+        let api_token_proxy = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id: api_token_grant_id,
+            method: "POST".into(),
+            url: format!("http://127.0.0.1:{}/echo", address.port()),
+            body: Some("hello".into()),
+            nonce: "api-token-header-call".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let api_token_signed_proxy = SignedProxyRequest {
+            signature: agent_key.sign(&api_token_proxy).unwrap(),
+            request: api_token_proxy,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/proxy", json!(api_token_signed_proxy)))
+            .await
+            .expect("api token proxy");
+        let status = response.status();
+        let proxied = body(response).await;
+        assert_eq!(status, StatusCode::OK, "{proxied}");
+        let upstream = proxied["body"].as_str().expect("api token body");
+        assert!(
+            upstream.contains("\"authorized\":true") || upstream.contains("\"authorized\": true"),
+            "upstream did not receive X-Api-Key: Token api-token-secret: {upstream}"
         );
 
         let outside_grant_request = AgentRequest {
@@ -10171,6 +10424,93 @@ mod tests {
             grant["status"], "active",
             "a missing username must not spend the grant"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_listener_exposes_no_admin_routes() {
+        const ADMIN_PATHS: &[&str] = &[
+            "/",
+            "/app.js",
+            "/style.css",
+            "/assets/emblem.png",
+            "/assets/favicon.ico",
+            "/api/status",
+            "/api/session",
+            "/api/setup",
+            "/api/unlock",
+            "/api/recover",
+            "/api/lock",
+            "/api/backup",
+            "/api/backups",
+            "/api/backups/run",
+            "/api/tls",
+            "/api/tls/enable",
+            "/api/tls/disable",
+            "/api/tls/ca.pem",
+            "/api/gui",
+            "/api/items",
+            "/api/items/probe",
+            "/api/items/probe/delete",
+            "/api/items/probe/reveal",
+            "/api/items/probe/assets",
+            "/api/assets",
+            "/api/assets/probe",
+            "/api/assets/probe/delete",
+            "/api/asset-groups",
+            "/api/asset-groups/probe",
+            "/api/asset-groups/probe/delete",
+            "/api/ssh/generate",
+            "/api/agents",
+            "/api/enrollments",
+            "/api/enrollments/probe/approve",
+            "/api/enrollments/probe/deny",
+            "/api/agents/probe",
+            "/api/agents/probe/access",
+            "/api/agents/probe/revoke",
+            "/api/agents/probe/enabled",
+            "/api/agents/probe/delete",
+            "/api/agents/probe/season",
+            "/api/agents/probe/season/delete",
+            "/api/seasons",
+            "/api/events",
+            "/api/groups",
+            "/api/groups/probe",
+            "/api/groups/probe/delete",
+            "/api/groups/probe/apply",
+            "/api/groups/probe/season",
+            "/api/groups/probe/season/delete",
+            "/api/group-seasons",
+            "/api/policies",
+            "/api/policies/delete",
+            "/api/grants",
+            "/api/grants/probe/approve",
+            "/api/grants/probe/deny",
+            "/api/grants/probe/revoke",
+        ];
+
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = agent_router(state);
+        for path in ADMIN_PATHS {
+            for method in [Method::GET, Method::POST] {
+                let response = app
+                    .clone()
+                    .oneshot(request(method.clone(), path, None))
+                    .await
+                    .expect("admin route probe");
+                assert!(
+                    !response.status().is_success(),
+                    "{method} {path} was reachable on the agent listener"
+                );
+                assert!(
+                    matches!(
+                        response.status(),
+                        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                    ),
+                    "{method} {path} returned {} instead of a route miss",
+                    response.status()
+                );
+            }
+        }
     }
 
     #[tokio::test]

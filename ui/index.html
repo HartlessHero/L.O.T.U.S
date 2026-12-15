@@ -871,6 +871,19 @@
         <label for="item-url">Host or URL <span class="optional">optional</span></label>
         <input id="item-url" type="text" maxlength="512" placeholder="https://api.example.com">
       </div>
+      <div id="token-auth-panel" class="span-2" hidden>
+        <div class="form-grid">
+          <div>
+            <label for="item-header">API token header <span class="optional">optional</span></label>
+            <input id="item-header" type="text" maxlength="64" placeholder="Authorization">
+          </div>
+          <div>
+            <label for="item-prefix">Token prefix <span class="optional">optional</span></label>
+            <input id="item-prefix" type="text" maxlength="64" placeholder="Bearer">
+          </div>
+        </div>
+        <p class="field-hint">Sent as <code>Header: Prefix token</code>. Leave both empty for a raw <code>Authorization</code> token.</p>
+      </div>
       <div class="span-2">
         <label for="item-notes">Notes <span class="optional">optional</span></label>
         <textarea id="item-notes" rows="2" maxlength="1024"></textarea>

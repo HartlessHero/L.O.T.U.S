@@ -762,6 +762,12 @@ pub struct ItemPayload {
     pub secret: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// Optional header name for an API token. Defaults to `Authorization`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Optional prefix prepended to the token value, for example `Bearer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
     #[serde(default)]
     pub canary: bool,
 }
@@ -3832,6 +3838,8 @@ mod tests {
             notes: Some("a note".into()),
             secret: b"correct horse battery staple".to_vec(),
             public_key: None,
+            header: None,
+            prefix: None,
             canary: false,
         }
     }

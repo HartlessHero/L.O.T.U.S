@@ -4489,11 +4489,15 @@ async function selectItem(id) {
 function syncSshFields() {
   const type = el("item-type").value;
   const ssh = type === "ssh";
+  const token = type === "token";
   show("ssh-key-panel", ssh);
-  el("item-secret-label").textContent = ssh ? "Private key" : "Secret";
+  show("token-auth-panel", token);
+  el("item-secret-label").textContent = ssh ? "Private key" : token ? "API token" : "Secret";
   el("item-secret").placeholder = ssh
     ? "Generate a key, or paste an existing OpenSSH private key"
-    : "";
+    : token
+      ? "Token or API key"
+      : "";
 }
 
 let credentialSheetReturnFocus = null;
@@ -4561,6 +4565,8 @@ async function beginCredentialEdit() {
   el("item-notes").value = data.item.notes || "";
   el("item-secret").value = data.secret;
   el("item-public-key").value = data.item.public_key || "";
+  el("item-header").value = data.item.header || "";
+  el("item-prefix").value = data.item.prefix || "";
   syncSshFields();
   el("credential-form-title").textContent = "Edit credential";
   el("credential-submit").textContent = "Save changes";
@@ -4800,6 +4806,8 @@ el("create-form").addEventListener("submit", async (event) => {
         notes: el("item-notes").value || null,
         secret: el("item-secret").value,
         public_key: el("item-public-key").value.trim() || null,
+        header: el("item-type").value === "token" ? el("item-header").value.trim() || null : null,
+        prefix: el("item-type").value === "token" ? el("item-prefix").value.trim() || null : null,
       }),
     });
     resetCredentialForm();

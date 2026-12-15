@@ -11,6 +11,8 @@ fn payload() -> ItemPayload {
         notes: None,
         secret: b"a secret written before the kill".to_vec(),
         public_key: None,
+        header: None,
+        prefix: None,
         canary: false,
     }
 }
