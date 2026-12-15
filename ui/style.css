@@ -504,6 +504,7 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 
 /* Transfer lists */
 .transfer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; margin-top: 0.9rem; }
+.transfer-grid.single { grid-template-columns: minmax(0, 1fr); }
 .transfer-column {
   min-width: 0;
   padding: 0.6rem;
@@ -526,7 +527,12 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
   cursor: grab;
 }
 .transfer-item:hover { border-color: var(--teal); }
-.transfer-hint { color: var(--muted); font-size: 0.7rem; }
+.transfer-item-group { border-color: rgba(214, 168, 79, 0.55); background: var(--gold-soft); }
+.transfer-item-group > span:first-child { color: var(--gold); }
+.transfer-item-group:hover { border-color: var(--gold); }
+.transfer-hint { color: var(--muted); font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.04em; border: 1px solid currentColor; border-radius: 999px; padding: 0.05rem 0.35rem; }
+.transfer-item:hover .transfer-hint { color: var(--teal); }
+.transfer-item-group .transfer-hint { color: var(--gold); }
 .transfer-empty { padding: 0.4rem; color: var(--muted); font-size: 0.76rem; list-style: none; }
 .filter-spacer { height: 2.4rem; }
 .check-list { display: grid; gap: 0.35rem; max-height: 14rem; overflow: auto; padding: 0.5rem; border: 1px solid var(--line); border-radius: 0.5rem; background: var(--panel-2); }

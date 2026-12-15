@@ -1508,6 +1508,7 @@ function transferItem(kind, id, label, selected) {
 function transferAssetItem(kind, id, label, selected) {
   const item = document.createElement("li");
   item.className = "transfer-item";
+  if (kind === "assetgroup") item.classList.add("transfer-item-group");
   const text = document.createElement("span");
   text.textContent = label;
   const hint = document.createElement("span");
@@ -1526,15 +1527,18 @@ function transferAssetItem(kind, id, label, selected) {
 function fillAssetTransferList(list, selected, entries, query) {
   list.textContent = "";
   const needle = query.trim().toLowerCase();
-  for (const entry of entries) {
-    if (selected.has(entry.id)) continue;
+  const ordered = [...entries].sort((left, right) => {
+    if (left.kind !== right.kind) return left.kind === "assetgroup" ? -1 : 1;
+    return left.label.localeCompare(right.label, undefined, { numeric: true });
+  });
+  for (const entry of ordered) {
     if (needle && !entry.label.toLowerCase().includes(needle)) continue;
-    list.append(transferAssetItem(entry.kind, entry.id, entry.label, false));
+    list.append(transferAssetItem(entry.kind, entry.id, entry.label, selected.has(entry.id)));
   }
   if (!list.children.length) {
     const empty = document.createElement("li");
     empty.className = "transfer-empty";
-    empty.textContent = needle ? "No matches." : "Nothing left to add.";
+    empty.textContent = needle ? "No matches." : "No targets.";
     list.append(empty);
   }
 }
@@ -1561,15 +1565,14 @@ function fillTransferList(list, kind, selected, values, label, query) {
   );
   for (const value of ordered) {
     const isSelected = selected.has(value.id);
-    if (isSelected) continue;
     const text = label(value);
     if (needle && !text.toLowerCase().includes(needle)) continue;
-    list.append(transferItem(kind, value.id, text, false));
+    list.append(transferItem(kind, value.id, text, isSelected));
   }
   if (!list.children.length) {
     const empty = document.createElement("li");
     empty.className = "transfer-empty";
-    empty.textContent = needle ? "No matches." : "Nothing left to add.";
+    empty.textContent = needle ? "No matches." : "Nothing to show.";
     list.append(empty);
   }
 }
@@ -3218,10 +3221,10 @@ function renderGroups() {
   );
   fillSelectedList(selectedAgents, "agents", groupDraftAgents, selectableAgents, agentName);
 
-  el("group-item-count").textContent = `${state.items.length - groupDraftItems.size} available`;
+  el("group-item-count").textContent = `${state.items.length} total · ${groupDraftItems.size} assigned`;
   el("group-item-selected-count").textContent = `${groupDraftItems.size} selected`;
   el("group-agent-count").textContent =
-    `${selectableAgents.length - groupDraftAgents.size} available`;
+    `${selectableAgents.length} total · ${groupDraftAgents.size} assigned`;
   el("group-agent-selected-count").textContent = `${groupDraftAgents.size} selected`;
 
   const targetEntries = [
@@ -3253,7 +3256,7 @@ function renderGroups() {
     new Set(selectedEntries.map((entry) => entry.id)),
     selectedEntries,
   );
-  el("group-asset-count").textContent = `${targetEntries.length - selectedTargetCount} available`;
+  el("group-asset-count").textContent = `${targetEntries.length} total · ${selectedTargetCount} assigned`;
   el("group-asset-selected-count").textContent = `${selectedTargetCount} selected`;
 
   const list = el("group-list");

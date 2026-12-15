@@ -772,14 +772,14 @@
       <label for="group-name">Group name</label>
       <input id="group-name" type="text" maxlength="128" placeholder="Engineering, on-call, finance" required>
 
-      <div class="transfer-grid">
+      <div class="transfer-grid single">
         <section class="transfer-column">
-          <div class="transfer-head"><span>Available credentials</span><span id="group-item-count" class="count"></span></div>
-          <input id="group-item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter available credentials">
+          <div class="transfer-head"><span>Credentials</span><span id="group-item-count" class="count"></span></div>
+          <input id="group-item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter credentials">
           <ul id="group-items-available" class="transfer-list" data-drop="items-remove"></ul>
-          <p class="field-hint">Click or drag a credential into this group.</p>
+          <p class="field-hint">Shows every credential. Click Add or Remove to change group membership.</p>
         </section>
-        <section class="transfer-column">
+        <section class="transfer-column" hidden>
           <div class="transfer-head"><span>In this group</span><span id="group-item-selected-count" class="count"></span></div>
           <div class="filter-spacer" aria-hidden="true"></div>
           <ul id="group-items-selected" class="transfer-list selected-list" data-drop="items-add"></ul>
@@ -787,14 +787,14 @@
         </section>
       </div>
 
-      <div class="transfer-grid">
+      <div class="transfer-grid single">
         <section class="transfer-column">
-          <div class="transfer-head"><span>Available agents</span><span id="group-agent-count" class="count"></span></div>
-          <input id="group-agent-search" class="filter" type="search" placeholder="Filter agents" aria-label="Filter available agents">
+          <div class="transfer-head"><span>Agents</span><span id="group-agent-count" class="count"></span></div>
+          <input id="group-agent-search" class="filter" type="search" placeholder="Filter agents" aria-label="Filter agents">
           <ul id="group-agents-available" class="transfer-list" data-drop="agents-remove"></ul>
-          <p class="field-hint">Click or drag an active agent into this group.</p>
+          <p class="field-hint">Shows every active agent. Click Add or Remove to change group membership.</p>
         </section>
-        <section class="transfer-column">
+        <section class="transfer-column" hidden>
           <div class="transfer-head"><span>Agents in this group</span><span id="group-agent-selected-count" class="count"></span></div>
           <div class="filter-spacer" aria-hidden="true"></div>
           <ul id="group-agents-selected" class="transfer-list selected-list" data-drop="agents-add"></ul>
@@ -802,14 +802,14 @@
         </section>
       </div>
 
-      <div class="transfer-grid">
+      <div class="transfer-grid single">
         <section class="transfer-column">
-          <div class="transfer-head"><span>Available targets</span><span id="group-asset-count" class="count"></span></div>
-          <input id="group-asset-search" class="filter" type="search" placeholder="Filter assets and asset groups" aria-label="Filter available targets">
+          <div class="transfer-head"><span>Targets &amp; groups</span><span id="group-asset-count" class="count"></span></div>
+          <input id="group-asset-search" class="filter" type="search" placeholder="Filter targets and groups" aria-label="Filter targets and groups">
           <ul id="group-assets-available" class="transfer-list" data-drop="assets-remove"></ul>
-          <p class="field-hint">Click an IP/subnet, domain, or asset group to authorize it in this environment.</p>
+          <p class="field-hint">Shows every target and asset group. Click Add or Remove. Gold rows are asset groups.</p>
         </section>
-        <section class="transfer-column">
+        <section class="transfer-column" hidden>
           <div class="transfer-head"><span>Authorized targets</span><span id="group-asset-selected-count" class="count"></span></div>
           <div class="filter-spacer" aria-hidden="true"></div>
           <ul id="group-assets-selected" class="transfer-list selected-list" data-drop="assets-add"></ul>

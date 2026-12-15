@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.18.3 — 2026-12-15
+
+Editor clarity.
+
+- Environment group editing now shows every credential, agent, and target in one list with an
+  explicit Add or Remove action, instead of splitting entries between available and selected
+  columns.
+- Asset groups render in gold, and the target section is labeled **Targets & groups** so it is
+  obvious when a group is being assigned.
+
 ## 0.18.2 — 2026-12-15
 
 Authorized target lists.
