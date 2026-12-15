@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.1 — 2026-12-15
+
+Activity names.
+
+- Activity list and bloom targets show the enrolled agent's name instead of the raw audit
+  identifier; deleted agents fall back to a short identifier. Asset and credential targets use
+  their display names where available.
+
 ## 0.18.0 — 2026-12-15
 
 Network and domain asset scopes.

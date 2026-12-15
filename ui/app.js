@@ -1600,6 +1600,40 @@ function agentLabel(id) {
   return agent ? agent.name : "Agent";
 }
 
+function agentDisplayName(id, prefix = "Agent ") {
+  const agent = agentById(id);
+  if (agent && agent.name) return agent.name;
+  return id ? `${prefix}${id.slice(0, 8)}…` : prefix.trim();
+}
+
+function eventActorLabel(event) {
+  const surface = event.source && event.source.surface;
+  if (event.actor_type === "human" || surface === "gui") return "Admin GUI";
+  if (event.actor_type === "system") return "Vault";
+  return agentDisplayName(event.actor_id);
+}
+
+function eventTargetLabel(event) {
+  const target = String(event.target || "");
+  if (!target) return "";
+  if (target.startsWith("agent:")) {
+    const id = target.slice(6).split(":")[0];
+    return agentDisplayName(id);
+  }
+  if (target.startsWith("host:")) return target.slice(5);
+  if (target.startsWith("asset:")) {
+    const id = target.split(":")[1] || "";
+    const asset = (state.assets || []).find((entry) => entry.id === id);
+    return asset && asset.name ? asset.name : id ? `asset ${id.slice(0, 8)}…` : "asset";
+  }
+  if (target.startsWith("item:")) {
+    const id = target.slice(5).split(":")[0];
+    return itemLabel(id);
+  }
+  if (target.startsWith("grant:")) return `grant ${target.slice(6, 14)}…`;
+  return target.length > 34 ? `${target.slice(0, 31)}…` : target;
+}
+
 function hostForItem(item) {
   const listed = (item?.host || "").trim();
   if (listed) return listed;
@@ -3683,7 +3717,7 @@ function renderEvents() {
     head.append(seq, action, raw, decision);
     const meta = document.createElement("div");
     meta.className = "event-meta";
-    meta.textContent = [event.ts, event.actor_id, event.target, event.reason]
+    meta.textContent = [event.ts, eventActorLabel(event), eventTargetLabel(event), event.reason]
       .filter(Boolean)
       .join(" · ");
     row.append(head, meta);
@@ -3773,17 +3807,7 @@ function bloomFlow(event) {
 }
 
 function bloomTargetLabel(event) {
-  const target = String(event.target || "");
-  if (!target) return "";
-  if (target.startsWith("host:")) return target.slice(5);
-  if (target.startsWith("asset:")) {
-    const id = target.split(":")[1] || "";
-    return id ? `asset ${id}…` : "asset";
-  }
-  if (target.startsWith("item:")) return `credential ${target.slice(5, 13)}…`;
-  if (target.startsWith("agent:")) return `agent ${target.slice(6, 14)}…`;
-  if (target.startsWith("grant:")) return `grant ${target.slice(6, 14)}…`;
-  return target.length > 34 ? `${target.slice(0, 31)}…` : target;
+  return eventTargetLabel(event);
 }
 
 function bloomActorKey(event) {
