@@ -4576,7 +4576,7 @@ fn mcp_tools() -> Value {
         ),
         mcp_tool(
             "proxy_request",
-            "Ask the daemon to attach a secret and call an allowlisted destination. The secret is never returned.",
+            "Ask the daemon to attach a secret and call an authorized destination. An explicit route is used when present; otherwise the daemon builds an ephemeral route from the credential's effective asset alignment. The secret is never returned.",
             true
         ),
         mcp_tool("my_events", "List this agent's own audit events.", false),

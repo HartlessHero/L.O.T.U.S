@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.7 — 2026-12-15
+
+MCP route descriptions.
+
+- `proxy_request` now advertises automatic proxy routes: Lotus uses an explicit route when present,
+  otherwise resolves an ephemeral route from the credential's effective asset alignment. Password
+  credentials use form login and tokens use an `Authorization` header.
+
 ## 0.18.6 — 2026-12-15
 
 Activity actor names.
