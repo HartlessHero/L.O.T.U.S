@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.3 — 2026-12-15
+
+- Agents is now an inventory tree like Credentials and Assets: access groups are the branches, agents are the leaves, and the inspector carries lifecycle actions plus a link into Environment.
+- Remove credential nodes from the Assets page. Asset groups and assets are the only tree rows; alignment is not offered there.
+- Make Credentials, Assets and Agents inventory surfaces. All credential alignment and authorization lives in Environment; the page copy and subtitles now say so. Selecting an asset in Environment exposes both **Align credential** and **Align credential group**.
+
 ## 0.25.2 — 2026-12-15
 
 - Remove the synthetic Environment root and the Tree scope. Access groups are now the top level; groups that can open the vault carry an `admin · unlock` marker.

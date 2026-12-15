@@ -290,7 +290,7 @@
               <div class="env-focus-head">
                 <div>
                   <h3>Credential tree</h3>
-                  <p class="muted">Credential groups organize the vault. They do not grant access; Environment and asset alignment decide who can use a credential.</p>
+                  <p class="muted">Credential groups organize the vault. They do not grant access; align and authorize credentials in Environment.</p>
                 </div>
                 <div class="env-focus-head-actions">
                   <input id="item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter credentials">
@@ -361,7 +361,7 @@
               <div class="env-focus-head">
                 <div>
                   <h3>Asset tree</h3>
-                  <p class="muted">Groups hold assets; assets hold the credentials aligned to them. Select a branch to inspect or edit it.</p>
+                  <p class="muted">Asset groups are the branches; assets are the leaves. Align credentials in Environment.</p>
                 </div>
                 <div class="env-focus-head-actions">
                   <div class="env-focus-stats" aria-label="Asset totals">
@@ -376,7 +376,6 @@
               <div class="env-focus-foot">
                 <span class="env-focus-legend host"><i></i>Asset group</span>
                 <span class="env-focus-legend asset"><i></i>Asset</span>
-                <span class="env-focus-legend credential"><i></i>Credential</span>
                 <span class="env-focus-hint">The tree is a view over the same asset records; it is not a copy.</span>
               </div>
             </section>
@@ -414,16 +413,59 @@
         </section>
 
         <section id="tab-agents" class="tab-panel" role="tabpanel" aria-label="Agents" hidden>
-          <div class="section-head">
-            <div>
-              <h3>Agents</h3>
-              <p class="muted">Machine identities. Click an agent to see every path to credentials and targets.</p>
-            </div>
-            <span id="agent-count" class="count"></span>
+          <div class="env-focus">
+            <section class="card env-focus-canvas">
+              <div class="env-focus-head">
+                <div>
+                  <h3>Agent tree</h3>
+                  <p class="muted">Access groups are the branches; each agent hangs beneath the groups that grant it access.</p>
+                </div>
+                <div class="env-focus-stats" aria-label="Agent totals">
+                  <span><b id="agent-focus-agent-count">0</b> <span id="agent-focus-agent-label">agents</span></span>
+                  <span><b id="agent-focus-group-count">0</b> <span id="agent-focus-group-label">groups</span></span>
+                  <span><b id="agent-focus-active-count">0</b> active</span>
+                </div>
+              </div>
+              <div id="agent-focus-tree" class="env-focus-tree"></div>
+              <p id="agent-focus-empty" class="empty-state" hidden>No agents yet. Use + New agent to register one.</p>
+              <div class="env-focus-foot">
+                <span class="env-focus-legend group"><i></i>Access group</span>
+                <span class="env-focus-legend agent"><i></i>Agent</span>
+                <span class="env-focus-hint">Agents inherit credentials through their groups. Direct grants stay separate.</span>
+              </div>
+            </section>
+
+            <aside class="card env-focus-inspector" id="agent-focus-inspector" aria-live="polite">
+              <div class="env-focus-inspector-head">
+                <p class="eyebrow">Selected</p>
+                <div class="env-focus-inspector-title">
+                  <h2 id="agent-focus-title">Agent</h2>
+                  <span id="agent-focus-kind" class="env-focus-kind">Agent</span>
+                </div>
+                <p id="agent-focus-meta" class="muted">Select an agent in the tree.</p>
+              </div>
+              <div class="env-focus-inspector-body">
+                <section class="env-focus-section">
+                  <h3>What this is</h3>
+                  <p id="agent-focus-note" class="muted"></p>
+                </section>
+                <section class="env-focus-section">
+                  <h3>Access path</h3>
+                  <div id="agent-focus-path" class="env-focus-path"></div>
+                </section>
+                <section class="env-focus-section" id="agent-focus-related-section" hidden>
+                  <h3>Related</h3>
+                  <div id="agent-focus-related" class="env-focus-related"></div>
+                </section>
+                <section class="env-focus-section">
+                  <h3>Actions</h3>
+                  <div id="agent-focus-actions" class="env-focus-actions"></div>
+                </section>
+              </div>
+            </aside>
           </div>
+
           <p id="broker-warning" class="warning" role="status" hidden></p>
-          <ul id="agent-list" class="agent-grid"></ul>
-          <p id="agent-empty" class="empty-state" hidden>No agents yet. Use + Add agent to register one.</p>
 
           <section id="pending-enrollments-card" class="card" hidden>
             <div class="section-head">
@@ -1154,7 +1196,7 @@
       <textarea id="asset-group-description" rows="2" maxlength="512"></textarea>
       <label>Assets in this group</label>
       <div id="asset-group-members" class="check-list"></div>
-      <p class="field-hint">Click an asset to include it. A credential aligned to the group can open every asset in it.</p>
+      <p class="field-hint">Click an asset to include it. Asset groups are inventory shortcuts; align credentials in Environment.</p>
     </form>
     <div class="sheet-actions">
       <button id="asset-group-submit" type="submit" form="asset-group-form">Add asset group</button>
@@ -1177,7 +1219,7 @@
       <textarea id="credential-group-description" rows="2" maxlength="512"></textarea>
       <label>Credentials in this group</label>
       <div id="credential-group-members" class="check-list"></div>
-      <p class="field-hint">Click a credential to include it. Groups are organizational only; access comes from Environment and asset alignment.</p>
+      <p class="field-hint">Click a credential to include it. Groups are organizational only; access and alignment are managed in Environment.</p>
     </form>
     <div class="sheet-actions">
       <button id="credential-group-submit" type="submit" form="credential-group-form">Create group</button>
