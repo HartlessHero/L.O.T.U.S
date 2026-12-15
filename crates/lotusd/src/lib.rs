@@ -42,8 +42,8 @@ use lotus_core::{
     AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, FormLogin, Grant,
     GrantMode, GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
     ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest,
-    SignedProxyRequest, SignedRedeemRequest, Store, StoreError, Surface, UseMode, VaultKey,
-    create_bundle, verify_agent_signature,
+    SignedProxyRequest, Store, StoreError, Surface, UseMode, VaultKey, create_bundle,
+    verify_agent_signature,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -807,7 +807,6 @@ async fn unlock(
         .map_err(|error| internal(&error))?;
     let mut audit = open_audit(&inner.data_dir, audit_key)?;
     audit_event(&mut audit, "vault.unlock", Decision::Allow, None, None)?;
-    migrate_legacy_policies_at_unlock(&mut audit, &mut inner.store, &vault)?;
 
     let token = random_token(32);
     let csrf = random_token(32);
@@ -891,7 +890,6 @@ async fn recover(
         Some("recovery_phrase"),
         None,
     )?;
-    migrate_legacy_policies_at_unlock(&mut audit, &mut inner.store, &vault)?;
 
     let token = random_token(32);
     let csrf = random_token(32);
@@ -2147,7 +2145,8 @@ struct AgentRenameRequest {
 
 #[derive(Deserialize)]
 struct AgentAccessRequest {
-    access_mode: String,
+    #[serde(default)]
+    access_mode: Option<String>,
     unlock_mode: String,
 }
 
@@ -2199,12 +2198,6 @@ struct ItemAssetsRequest {
 }
 
 #[derive(Deserialize)]
-struct GroupApplyQuery {
-    #[serde(default)]
-    allow_redeem: Option<bool>,
-}
-
-#[derive(Deserialize)]
 struct SeasonRequest {
     #[serde(default = "default_season_mode")]
     mode: String,
@@ -2233,8 +2226,6 @@ struct PolicyRequest {
     mode: String,
     #[serde(default)]
     high_risk: bool,
-    #[serde(default)]
-    allow_redeem: bool,
     #[serde(default)]
     asset_id: Option<String>,
     #[serde(default)]
@@ -2815,8 +2806,6 @@ async fn set_agent_access(
     headers: HeaderMap,
     Json(request): Json<AgentAccessRequest>,
 ) -> Result<Response, ApiError> {
-    let access_mode = AgentAccessMode::parse(&request.access_mode)
-        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid access mode"))?;
     let unlock_mode = AgentUnlockMode::parse(&request.unlock_mode)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid unlock mode"))?;
     let mut inner = state.lock_inner();
@@ -2827,6 +2816,11 @@ async fn set_agent_access(
         StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "agent not found"),
         other => internal(&other),
     })?;
+    let access_mode = match request.access_mode.as_deref() {
+        Some(value) => AgentAccessMode::parse(value)
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid access mode"))?,
+        None => current.access_mode,
+    };
     if current.status == AgentStatus::Revoked {
         return Err(api_error(StatusCode::FORBIDDEN, "agent is revoked"));
     }
@@ -3483,7 +3477,6 @@ async fn delete_group(
 async fn apply_group(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Query(apply): Query<GroupApplyQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let mut inner = state.lock_inner();
@@ -3509,7 +3502,6 @@ async fn apply_group(
     let mut updated = 0u32;
     let mut skipped = 0u32;
     let mut revoked_agents = 0u32;
-    let group_plaintext = group.access_mode == GroupAccessMode::Plaintext;
     for agent_id in &group.agent_ids {
         let agent = inner
             .store
@@ -3529,25 +3521,11 @@ async fn apply_group(
             {
                 // Group membership grants access; there is no approval tier.
                 // Normalize any legacy high-risk grant policy to normal access.
-                // A deny or proxy policy is not converted here. With no
-                // allow_redeem query, preserve each existing rule; only an
-                // explicit query changes the plaintext setting.
-                let next_allow_redeem = apply.allow_redeem.unwrap_or(existing.allow_redeem);
-                let requested_change = apply
-                    .allow_redeem
-                    .is_some_and(|value| value != existing.allow_redeem);
-                if existing.mode == GrantMode::Grant && (existing.high_risk || requested_change) {
+                // A deny or proxy policy is not converted here.
+                if existing.mode == GrantMode::Grant && existing.high_risk {
                     inner
                         .store
-                        .set_policy(
-                            vault,
-                            agent_id,
-                            &item_id,
-                            GrantMode::Grant,
-                            false,
-                            next_allow_redeem,
-                            None,
-                        )
+                        .set_policy(vault, agent_id, &item_id, GrantMode::Grant, false, None)
                         .map_err(|error| internal(&error))?;
                     updated += 1;
                 } else {
@@ -3557,15 +3535,7 @@ async fn apply_group(
             }
             inner
                 .store
-                .set_policy(
-                    vault,
-                    agent_id,
-                    &item_id,
-                    GrantMode::Grant,
-                    false,
-                    apply.allow_redeem.unwrap_or(group_plaintext),
-                    None,
-                )
+                .set_policy(vault, agent_id, &item_id, GrantMode::Grant, false, None)
                 .map_err(|error| internal(&error))?;
             created += 1;
         }
@@ -3613,7 +3583,6 @@ async fn list_policies(
                 "item_id": policy.item_id,
                 "mode": policy.mode,
                 "high_risk": policy.high_risk,
-                "allow_redeem": policy.allow_redeem,
                 "version": policy.version,
                 "proxy": policy.proxy,
             })
@@ -3778,7 +3747,6 @@ async fn set_policy(
             &item_id,
             mode,
             request.high_risk,
-            request.allow_redeem,
             proxy,
         )
         .map_err(|error| internal(&error))?;
@@ -3788,7 +3756,6 @@ async fn set_policy(
         "item_id": policy.item_id,
         "mode": policy.mode,
         "high_risk": policy.high_risk,
-        "allow_redeem": policy.allow_redeem,
         "version": policy.version,
     }))
     .into_response())
@@ -3976,7 +3943,6 @@ pub fn agent_router(state: AppState) -> Router {
         .route("/agent/mcp", post(agent_mcp))
         .route("/agent/claim-seed", post(claim_agent_seed))
         .route("/agent/request", post(agent_request))
-        .route("/agent/redeem", post(agent_redeem))
         .route("/agent/exec", post(agent_exec))
         .route("/agent/proxy", post(agent_proxy))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -4183,15 +4149,7 @@ async fn approve_enrollment(
                     {
                         inner
                             .store
-                            .set_policy(
-                                vault,
-                                &agent.id,
-                                &item_id,
-                                GrantMode::Grant,
-                                false,
-                                false,
-                                None,
-                            )
+                            .set_policy(vault, &agent.id, &item_id, GrantMode::Grant, false, None)
                             .map_err(|error| internal(&error))?;
                         access_created += 1;
                     }
@@ -4452,11 +4410,10 @@ async fn agent_unlock(
             .map_err(|error| internal(&error))?;
         inner.audit = Some(open_audit(&inner.data_dir, audit_key)?);
     }
-    let mut audit = inner
+    let audit = inner
         .audit
         .take()
         .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit unavailable"))?;
-    migrate_legacy_policies_at_unlock(&mut audit, &mut inner.store, &vault)?;
     inner.audit = Some(audit);
     inner.signing_key = Some(signing_key);
     inner.vault = Some(vault);
@@ -4625,11 +4582,6 @@ fn mcp_tools() -> Value {
             true
         ),
         mcp_tool(
-            "redeem_grant",
-            "Redeem a grant once and return the secret. The request object and its signature are required.",
-            true
-        ),
-        mcp_tool(
             "proxy_request",
             "Ask the daemon to attach a secret and call an authorized destination. An explicit route is used when present; otherwise the daemon builds an ephemeral route from the credential's effective asset alignment. Password credentials use form login; API tokens use a configurable header and optional prefix, defaulting to a raw Authorization header. The secret is never returned.",
             true
@@ -4718,7 +4670,6 @@ async fn agent_mcp(
         "list_items" => (Method::GET, "/agent/items", Value::Null),
         "my_events" => (Method::GET, "/agent/events", Value::Null),
         "request_grant" => (Method::POST, "/agent/request", arguments),
-        "redeem_grant" => (Method::POST, "/agent/redeem", arguments),
         "proxy_request" => (Method::POST, "/agent/proxy", arguments),
         "claim_seed" => (Method::POST, "/agent/claim-seed", arguments),
         _ => return Ok(mcp_error(id, -32602, "unknown tool")),
@@ -5049,21 +5000,15 @@ async fn agent_request(
                 .item_has_asset_alignment(&item_id)
                 .map_err(|error| internal(&error))?)
     {
-        let allowed = inner
-            .store
-            .effective_allow_redeem(&agent_id, &item_id, policy.allow_redeem)
-            .map_err(|error| internal(&error))?;
-        if !allowed {
-            audit_agent(
-                &mut inner,
-                &agent_id,
-                "grant.request",
-                Decision::Deny,
-                Some("plaintext_not_allowed"),
-                Some(format!("item:{}", item_id.to_hex())),
-            )?;
-            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-        }
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "grant.request",
+            Decision::Deny,
+            Some("use_mode"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
     if request.ttl_s == 0 || request.ttl_s > lotus_core::agent::MAX_TTL_SECONDS {
         audit_agent(
@@ -5138,154 +5083,6 @@ async fn agent_request(
             .map(|key| key.verifying_key_hex())
             .unwrap_or_default(),
         "signature": grant.signature,
-    }))
-    .into_response())
-}
-
-async fn agent_redeem(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(signed): Json<SignedRedeemRequest>,
-) -> Result<Response, ApiError> {
-    let mut inner = state.lock_inner();
-    maybe_autolock(&mut inner);
-    if inner.vault.is_none() {
-        return Err(api_error(StatusCode::LOCKED, "locked"));
-    }
-    let agent_id = agent_header(&headers)?;
-    if agent_id != signed.request.agent_id {
-        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
-    }
-    let agent = match inner.store.get_agent(&agent_id) {
-        Ok(agent) => agent,
-        Err(_) => return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed")),
-    };
-    if agent.status != AgentStatus::Active
-        || !verify_agent_signature(&agent.public_key, &signed.request, &signed.signature)
-    {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.redeem",
-            Decision::Deny,
-            Some("authentication"),
-            Some(format!("grant:{}", signed.request.grant_id)),
-        )?;
-        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
-    }
-    if let Err(reason) = accept_agent_request(
-        &mut inner,
-        &agent_id,
-        &signed.request.nonce,
-        signed.request.issued_at,
-    ) {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.redeem",
-            Decision::Deny,
-            Some(reason),
-            Some(format!("grant:{}", signed.request.grant_id)),
-        )?;
-        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
-    }
-
-    let grant = match inner.store.get_grant(&signed.request.grant_id) {
-        Ok(grant) => grant,
-        Err(_) => return Err(api_error(StatusCode::FORBIDDEN, "request denied")),
-    };
-    if grant.agent_id != agent_id
-        || grant.status != GrantStatus::Active
-        || grant.mode != GrantMode::Grant
-    {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.redeem",
-            Decision::Deny,
-            Some("grant_unavailable"),
-            Some(format!("grant:{}", grant.id)),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-    }
-    let now = now_rfc3339().map_err(|_| internal(&"clock"))?;
-    let expires = OffsetDateTime::parse(&grant.expires_at, &Rfc3339)
-        .map_err(|_| internal(&"grant expiry"))?;
-    let current = OffsetDateTime::parse(&now, &Rfc3339).map_err(|_| internal(&"clock"))?;
-    if current >= expires || grant.uses_left == 0 {
-        let _ = inner
-            .store
-            .set_grant_status(&grant.id, GrantStatus::Expired);
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.redeem",
-            Decision::Deny,
-            Some("expired"),
-            Some(format!("grant:{}", grant.id)),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-    }
-
-    let item_id = ItemId::from_hex(&grant.item_id).map_err(|_| internal(&"grant item"))?;
-    group_access_allowed(&inner, &agent_id, &item_id)?;
-    let allow_redeem = {
-        let vault = inner
-            .vault
-            .as_ref()
-            .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
-        let policy = inner
-            .store
-            .policy_for(vault, &agent_id, &item_id)
-            .map_err(|error| internal(&error))?;
-        let policy_allow = policy.map(|policy| policy.allow_redeem).unwrap_or(false);
-        inner
-            .store
-            .effective_allow_redeem(&agent_id, &item_id, policy_allow)
-            .map_err(|error| internal(&error))?
-    };
-    if !allow_redeem {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.redeem",
-            Decision::Deny,
-            Some("plaintext_not_allowed"),
-            Some(format!("item:{}", item_id.to_hex())),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-    }
-
-    audit_agent(
-        &mut inner,
-        &agent_id,
-        "grant.redeem",
-        Decision::Allow,
-        Some("grant"),
-        Some(format!("grant:{}", grant.id)),
-    )?;
-    let grant = inner
-        .store
-        .redeem_grant(&grant.id, &now)
-        .map_err(|error| internal(&error))?;
-    let vault = inner
-        .vault
-        .as_ref()
-        .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
-    let item = inner
-        .store
-        .get_item(vault, &item_id)
-        .map_err(|error| internal(&error))?;
-    let (secret, encoding) = match String::from_utf8(item.payload.secret.clone()) {
-        Ok(text) => (text, "utf8"),
-        Err(_) => (URL_SAFE_NO_PAD.encode(&item.payload.secret), "base64"),
-    };
-    Ok(Json(json!({
-        "grant_id": grant.id,
-        "item_id": grant.item_id,
-        "uses_left": grant.uses_left,
-        "secret": secret,
-        "secret_encoding": encoding,
     }))
     .into_response())
 }
@@ -5681,7 +5478,7 @@ fn prepare_agent_exec(
     )?;
     let grant = inner
         .store
-        .redeem_grant(&grant.id, &now)
+        .consume_grant(&grant.id, &now)
         .map_err(|error| internal(&error))?;
     let secret = String::from_utf8(item.payload.secret)
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "secret is not text"))?;
@@ -6265,7 +6062,7 @@ async fn agent_proxy(
         )?;
         let grant = inner
             .store
-            .redeem_grant(&grant.id, &now)
+            .consume_grant(&grant.id, &now)
             .map_err(|error| internal(&error))?;
 
         audit_agent(
@@ -6701,38 +6498,6 @@ fn audit_event(
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit failed")
     })?;
     Ok(())
-}
-
-fn migrate_legacy_policies_at_unlock(
-    audit: &mut AuditLog,
-    store: &mut Store,
-    vault: &VaultKey,
-) -> Result<usize, ApiError> {
-    let count = store
-        .legacy_policy_count(vault)
-        .map_err(|error| internal(&error))?;
-    if count == 0 {
-        return Ok(0);
-    }
-    // Audit the intent before rewriting policy bodies. The mutex is held for
-    // the count and the migration, so the audit count and the effect match.
-    let event = EventInput::new(
-        ActorType::System,
-        "system:policy-migration",
-        "policy.migrate",
-        Decision::Allow,
-        format!("req:{}", random_token(8)),
-    )
-    .source(Surface::System, None::<String>)
-    .reason("legacy_plaintext")
-    .target(format!("policies:{count}"));
-    audit.append(event).map_err(|error| {
-        eprintln!("audit append failed: {error}");
-        api_error(StatusCode::INTERNAL_SERVER_ERROR, "audit failed")
-    })?;
-    store
-        .migrate_legacy_policies(vault)
-        .map_err(|error| internal(&error))
 }
 
 fn open_audit(data_dir: &Path, key: lotus_core::AuditKey) -> Result<AuditLog, ApiError> {
@@ -7272,163 +7037,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_policies_migrate_on_unlock() {
-        let (state, dir) = state_with(Duration::from_secs(900));
-        let app = router(state.clone());
-        let (cookie, csrf) = login_tokens(&app).await;
-
-        let make_payload = |name: &str| ItemPayload {
-            name: name.into(),
-            username: Some("admin".into()),
-            url: None,
-            notes: None,
-            secret: b"test-secret".to_vec(),
-            public_key: None,
-            header: None,
-            prefix: None,
-            canary: false,
-        };
-
-        let (agent_id, legacy_item, explicit_item, legacy_blob) = {
-            let inner = state.lock_inner();
-            let vault = inner.vault.as_ref().expect("vault");
-            let legacy_item = inner
-                .store
-                .insert_item(vault, ItemType::Password, &make_payload("Legacy"))
-                .expect("legacy item");
-            let explicit_item = inner
-                .store
-                .insert_item(vault, ItemType::Password, &make_payload("Explicit"))
-                .expect("explicit item");
-            let key = AgentKey::generate();
-            let agent = inner
-                .store
-                .create_agent("migration-agent", &key.verifying_key_hex())
-                .expect("agent");
-            inner
-                .store
-                .set_policy(
-                    vault,
-                    &agent.id,
-                    &legacy_item,
-                    GrantMode::Grant,
-                    false,
-                    true,
-                    None,
-                )
-                .expect("legacy policy");
-            inner
-                .store
-                .set_policy(
-                    vault,
-                    &agent.id,
-                    &explicit_item,
-                    GrantMode::Grant,
-                    false,
-                    true,
-                    None,
-                )
-                .expect("explicit policy");
-            let body = serde_json::json!({"mode": "grant", "high_risk": false});
-            let plaintext = serde_json::to_vec(&body).expect("legacy body");
-            let envelope =
-                lotus_core::vault::seal_secret(vault, b"lotus-bearer:policy:v1", &plaintext)
-                    .expect("seal legacy");
-            (
-                agent.id,
-                legacy_item,
-                explicit_item,
-                lotus_core::Envelope::Aead(envelope).encode(),
-            )
-        };
-
-        let database = rusqlite::Connection::open(dir.path().join("vault.db")).expect("database");
-        database
-            .busy_timeout(Duration::from_secs(5))
-            .expect("busy timeout");
-        database
-            .execute(
-                "UPDATE policies SET blob = ?1 WHERE agent_id = ?2 AND item_id = ?3",
-                rusqlite::params![
-                    legacy_blob.into_bytes(),
-                    agent_id,
-                    hex::decode(legacy_item.to_hex()).expect("item bytes")
-                ],
-            )
-            .expect("legacy policy body");
-
-        let lock = authed(request(Method::POST, "/api/lock", None), &cookie, &csrf);
-        let response = app.clone().oneshot(lock).await.expect("lock");
-        assert_eq!(response.status(), StatusCode::OK);
-        let status = app
-            .clone()
-            .oneshot(request(Method::GET, "/api/status", None))
-            .await
-            .expect("status after lock");
-        let login_csrf = body(status).await["login_csrf"]
-            .as_str()
-            .expect("login csrf")
-            .to_owned();
-        let unlock = add_header(
-            request(
-                Method::POST,
-                "/api/unlock",
-                Some(json!({"passphrase": "a sufficiently long passphrase"})),
-            ),
-            CSRF_HEADER,
-            &login_csrf,
-        );
-        let response = app.clone().oneshot(unlock).await.expect("unlock");
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("cookie")
-            .to_str()
-            .expect("cookie text")
-            .split(';')
-            .next()
-            .expect("cookie pair")
-            .to_owned();
-        let unlocked = body(response).await;
-        let csrf = unlocked["csrf_token"].as_str().expect("csrf").to_owned();
-
-        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
-        let response = app.clone().oneshot(policies).await.expect("policies");
-        let listed = body(response).await;
-        let find = |item: &ItemId| {
-            listed["policies"]
-                .as_array()
-                .expect("policies")
-                .iter()
-                .find(|policy| policy["item_id"] == item.to_hex())
-                .expect("policy")
-        };
-        let migrated = find(&legacy_item);
-        assert_eq!(migrated["allow_redeem"], false);
-        assert_eq!(migrated["version"], 2);
-        let explicit = find(&explicit_item);
-        assert_eq!(explicit["allow_redeem"], true);
-        assert_eq!(explicit["version"], 1);
-
-        let events = authed(
-            request(Method::GET, "/api/events?limit=50", None),
-            &cookie,
-            &csrf,
-        );
-        let response = app.oneshot(events).await.expect("events");
-        let events = body(response).await;
-        assert!(
-            events["events"]
-                .as_array()
-                .expect("events")
-                .iter()
-                .any(|event| event["action"] == "policy.migrate"),
-            "unlock must audit the policy migration"
-        );
-    }
-
-    #[tokio::test]
     async fn agent_access_settings_round_trip() {
         let (state, _dir) = state_with(Duration::from_secs(900));
         let app = router(state.clone());
@@ -7448,7 +7056,7 @@ mod tests {
                 request(
                     Method::POST,
                     &path,
-                    Some(json!({"access_mode":"plaintext","unlock_mode":"denied"})),
+                    Some(json!({"access_mode":"brokered","unlock_mode":"denied"})),
                 ),
                 &cookie,
                 &csrf,
@@ -7457,7 +7065,7 @@ mod tests {
             .expect("access");
         assert_eq!(response.status(), StatusCode::OK);
         let value = body(response).await;
-        assert_eq!(value["agent"]["access_mode"], "plaintext");
+        assert_eq!(value["agent"]["access_mode"], "brokered");
         assert_eq!(value["agent"]["unlock_mode"], "denied");
 
         let response = app
@@ -7476,7 +7084,7 @@ mod tests {
             .iter()
             .find(|entry| entry["id"] == agent.id)
             .expect("agent listed");
-        assert_eq!(listed_agent["access_mode"], "plaintext");
+        assert_eq!(listed_agent["access_mode"], "brokered");
         assert_eq!(listed_agent["unlock_mode"], "denied");
 
         let response = app
@@ -7713,77 +7321,18 @@ mod tests {
         let response = app.clone().oneshot(policies).await.expect("policies");
         assert_eq!(response.status(), StatusCode::OK);
         let listed = body(response).await;
+        assert_eq!(
+            listed["policies"].as_array().expect("policies").len(),
+            2,
+            "group apply creates one use policy per agent/item pair"
+        );
         assert!(
             listed["policies"]
                 .as_array()
                 .expect("policies")
                 .iter()
-                .all(|policy| policy["allow_redeem"] == false),
-            "group apply must default to brokered access"
-        );
-
-        let set_plaintext = authed(
-            request(
-                Method::POST,
-                "/api/policies",
-                Some(json!({
-                    "agent_id": agent_id,
-                    "item_id": first_id,
-                    "mode": "grant",
-                    "high_risk": false,
-                    "allow_redeem": true
-                })),
-            ),
-            &cookie,
-            &csrf,
-        );
-        let response = app.clone().oneshot(set_plaintext).await.expect("plaintext");
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let preserve = authed(
-            request(Method::POST, &format!("/api/groups/{group_id}/apply"), None),
-            &cookie,
-            &csrf,
-        );
-        let response = app.clone().oneshot(preserve).await.expect("preserve apply");
-        assert_eq!(response.status(), StatusCode::OK);
-        let preserved = body(response).await;
-        assert_eq!(preserved["skipped"], 2);
-        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
-        let response = app.clone().oneshot(policies).await.expect("mixed policies");
-        let mixed = body(response).await;
-        let allow: Vec<bool> = mixed["policies"]
-            .as_array()
-            .expect("policies")
-            .iter()
-            .map(|policy| policy["allow_redeem"].as_bool().expect("allow_redeem"))
-            .collect();
-        assert!(allow.contains(&true) && allow.contains(&false));
-
-        let downgrade = authed(
-            request(
-                Method::POST,
-                &format!("/api/groups/{group_id}/apply?allow_redeem=false"),
-                None,
-            ),
-            &cookie,
-            &csrf,
-        );
-        let response = app.clone().oneshot(downgrade).await.expect("downgrade");
-        assert_eq!(response.status(), StatusCode::OK);
-        let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);
-        let response = app
-            .clone()
-            .oneshot(policies)
-            .await
-            .expect("brokered policies");
-        let brokered = body(response).await;
-        assert!(
-            brokered["policies"]
-                .as_array()
-                .expect("policies")
-                .iter()
-                .all(|policy| policy["allow_redeem"] == false)
+                .all(|policy| policy.get("allow_redeem").is_none()),
+            "plaintext disclosure is not part of the policy surface"
         );
 
         let apply = authed(
@@ -8002,6 +7551,27 @@ mod tests {
             .expect("item id")
             .to_owned();
 
+        let asset = authed(
+            request(
+                Method::POST,
+                "/api/assets",
+                Some(json!({
+                    "name": "Unlock target",
+                    "kind": "domain",
+                    "address": "example.com",
+                    "port": 0
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(asset).await.expect("asset");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let asset_id = body(response).await["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+
         let group = authed(
             request(
                 Method::POST,
@@ -8010,7 +7580,8 @@ mod tests {
                     "name": "Unlock group",
                     "can_unlock": true,
                     "item_ids": [item_id],
-                    "agent_ids": [agent_id.clone()]
+                    "agent_ids": [agent_id.clone()],
+                    "asset_ids": [asset_id]
                 })),
             ),
             &cookie,
@@ -8039,8 +7610,7 @@ mod tests {
                     "agent_id": agent_id,
                     "item_id": item_id,
                     "mode": "grant",
-                    "high_risk": false,
-                    "allow_redeem": true
+                    "high_risk": false
                 })),
             ),
             &cookie,
@@ -8103,7 +7673,7 @@ mod tests {
         let req = lotus_core::AgentRequest {
             agent_id: agent_id.clone(),
             item_id,
-            mode: lotus_core::GrantMode::Grant,
+            mode: lotus_core::GrantMode::Proxy,
             purpose: "test".into(),
             ttl_s: 60,
             nonce: "abcdefabcdefabcdefabcdefabcdef12".into(),
@@ -8390,8 +7960,7 @@ mod tests {
                     "agent_id": agent_id,
                     "item_id": item_id,
                     "mode": "grant",
-                    "high_risk": false,
-                    "allow_redeem": true
+                    "high_risk": false
                 })),
             ),
             &cookie,
@@ -8787,249 +8356,6 @@ mod tests {
         let no_csrf = add_header(request(Method::POST, "/api/lock", None), "cookie", &cookie);
         let response = app.oneshot(no_csrf).await.expect("csrf");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn agent_grant_redeem_ttl_and_canary() {
-        use lotus_core::agent::{AgentRequest, GrantMode, RedeemRequest};
-        use lotus_core::{SignedAgentRequest, SignedRedeemRequest};
-
-        let (state, _dir) = state_with(Duration::from_secs(900));
-        let gui = router(state.clone());
-        let agent_api = agent_router(state.clone());
-        let (cookie, csrf) = login_tokens(&gui).await;
-
-        let create_item = |name: &'static str, canary: bool| {
-            authed(
-                request(
-                    Method::POST,
-                    "/api/items",
-                    Some(json!({
-                        "type": "password",
-                        "name": name,
-                        "secret": "agent-visible-secret",
-                        "canary": canary
-                    })),
-                ),
-                &cookie,
-                &csrf,
-            )
-        };
-        let response = gui
-            .clone()
-            .oneshot(create_item("Agent item", false))
-            .await
-            .expect("create");
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let item_id = body(response).await["id"].as_str().expect("id").to_owned();
-
-        let enroll = authed(
-            request(
-                Method::POST,
-                "/api/agents",
-                Some(json!({"name": "example-agent"})),
-            ),
-            &cookie,
-            &csrf,
-        );
-        let response = gui.clone().oneshot(enroll).await.expect("enroll");
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let enrolled = body(response).await;
-        let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
-        let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
-        let agent_key = AgentKey::from_seed(&seed).unwrap();
-
-        let request_grant = |ttl_s: u64, nonce: &str| {
-            let request = AgentRequest {
-                agent_id: agent_id.clone(),
-                item_id: item_id.clone(),
-                mode: GrantMode::Grant,
-                purpose: "integration test".into(),
-                ttl_s,
-                nonce: nonce.to_owned(),
-                issued_at: now_unix().expect("clock"),
-            };
-            let signature = agent_key.sign(&request).unwrap();
-            SignedAgentRequest { request, signature }
-        };
-        let post_agent = |path: &str, body: Value| {
-            add_header(
-                request(Method::POST, path, Some(body)),
-                "x-lotus-agent",
-                &agent_id,
-            )
-        };
-
-        let response = agent_api
-            .clone()
-            .oneshot(post_agent(
-                "/agent/request",
-                json!(request_grant(60, "nonce-default")),
-            ))
-            .await
-            .expect("default deny");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        let policy = authed(
-            request(
-                Method::POST,
-                "/api/policies",
-                Some(json!({
-                    "agent_id": agent_id,
-                    "item_id": item_id,
-                    "mode": "grant",
-                    "high_risk": false,
-                    "allow_redeem": true
-                })),
-            ),
-            &cookie,
-            &csrf,
-        );
-        let response = gui.clone().oneshot(policy).await.expect("policy");
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let response = agent_api
-            .clone()
-            .oneshot(post_agent(
-                "/agent/request",
-                json!(request_grant(60, "nonce-grant")),
-            ))
-            .await
-            .expect("grant");
-        assert_eq!(response.status(), StatusCode::OK);
-        let grant = body(response).await;
-        let grant_id = grant["grant_id"].as_str().expect("grant id").to_owned();
-        assert_eq!(grant["status"], "active");
-
-        let redeem_request = RedeemRequest {
-            agent_id: agent_id.clone(),
-            grant_id: grant_id.clone(),
-            nonce: "redeem-1".into(),
-            issued_at: now_unix().expect("clock"),
-        };
-        let redeem_signature = agent_key.sign(&redeem_request).unwrap();
-        let redeem = SignedRedeemRequest {
-            request: redeem_request,
-            signature: redeem_signature,
-        };
-        let response = agent_api
-            .clone()
-            .oneshot(post_agent("/agent/redeem", json!(redeem)))
-            .await
-            .expect("redeem");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body(response).await["secret"], "agent-visible-secret");
-
-        let second = SignedRedeemRequest {
-            request: RedeemRequest {
-                agent_id: agent_id.clone(),
-                grant_id: grant_id.clone(),
-                nonce: "redeem-2".into(),
-                issued_at: now_unix().expect("clock"),
-            },
-            signature: String::new(),
-        };
-        let mut second = second;
-        second.signature = agent_key.sign(&second.request).unwrap();
-        let response = agent_api
-            .clone()
-            .oneshot(post_agent("/agent/redeem", json!(second)))
-            .await
-            .expect("second redeem");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        let response = agent_api
-            .clone()
-            .oneshot(post_agent(
-                "/agent/request",
-                json!(request_grant(1, "nonce-ttl")),
-            ))
-            .await
-            .expect("ttl grant");
-        assert_eq!(response.status(), StatusCode::OK);
-        let ttl_grant = body(response).await["grant_id"]
-            .as_str()
-            .expect("ttl grant id")
-            .to_owned();
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        let ttl_request = RedeemRequest {
-            agent_id: agent_id.clone(),
-            grant_id: ttl_grant,
-            nonce: "redeem-ttl".into(),
-            issued_at: now_unix().expect("clock"),
-        };
-        let ttl_redeem = SignedRedeemRequest {
-            signature: agent_key.sign(&ttl_request).unwrap(),
-            request: ttl_request,
-        };
-        let response = agent_api
-            .clone()
-            .oneshot(post_agent("/agent/redeem", json!(ttl_redeem)))
-            .await
-            .expect("ttl redeem");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        let response = gui
-            .clone()
-            .oneshot(create_item("Canary item", true))
-            .await
-            .expect("canary");
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let canary_id = body(response).await["id"].as_str().expect("id").to_owned();
-        let policy = authed(
-            request(
-                Method::POST,
-                "/api/policies",
-                Some(json!({
-                    "agent_id": agent_id,
-                    "item_id": canary_id,
-                    "mode": "grant",
-                    "high_risk": false,
-                    "allow_redeem": true
-                })),
-            ),
-            &cookie,
-            &csrf,
-        );
-        assert_eq!(
-            gui.clone()
-                .oneshot(policy)
-                .await
-                .expect("canary policy")
-                .status(),
-            StatusCode::OK
-        );
-        let canary_request = AgentRequest {
-            agent_id: agent_id.clone(),
-            item_id: canary_id,
-            mode: GrantMode::Grant,
-            purpose: "canary test".into(),
-            ttl_s: 60,
-            nonce: "nonce-canary".into(),
-            issued_at: now_unix().expect("clock"),
-        };
-        let canary_signed = SignedAgentRequest {
-            signature: agent_key.sign(&canary_request).unwrap(),
-            request: canary_request,
-        };
-        let response = agent_api
-            .clone()
-            .oneshot(post_agent("/agent/request", json!(canary_signed)))
-            .await
-            .expect("canary request");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let status = gui
-            .clone()
-            .oneshot(request(Method::GET, "/api/status", None))
-            .await
-            .expect("status");
-        assert_eq!(body(status).await["canary_alerts"], 1);
-
-        let admin_attempt = agent_api
-            .oneshot(request(Method::POST, "/api/lock", None))
-            .await
-            .expect("admin attempt");
-        assert_eq!(admin_attempt.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -9511,6 +8837,79 @@ mod tests {
             gui.clone().oneshot(apply).await.expect("apply").status(),
             StatusCode::OK
         );
+
+        let post_agent = |path: &str, body: Value| {
+            add_header(
+                request(Method::POST, path, Some(body)),
+                "x-lotus-agent",
+                &agent_id,
+            )
+        };
+
+        for (ttl_s, nonce) in [
+            (0u64, "auto-proxy-ttl-zero"),
+            (3601u64, "auto-proxy-ttl-long"),
+        ] {
+            let bounded = AgentRequest {
+                agent_id: agent_id.clone(),
+                item_id: item_id.clone(),
+                mode: GrantMode::Proxy,
+                purpose: "ttl bounds".into(),
+                ttl_s,
+                nonce: nonce.into(),
+                issued_at: now_unix().expect("clock"),
+            };
+            let signed = SignedAgentRequest {
+                signature: agent_key.sign(&bounded).unwrap(),
+                request: bounded,
+            };
+            let response = agent_api
+                .clone()
+                .oneshot(post_agent("/agent/request", json!(signed)))
+                .await
+                .expect("ttl request");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let canary_item = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "token",
+                    "name": "Canary token",
+                    "secret": "canary-secret",
+                    "canary": true
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(canary_item).await.expect("canary item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let canary_id = body(response).await["id"]
+            .as_str()
+            .expect("canary id")
+            .to_owned();
+        let canary_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: canary_id,
+            mode: GrantMode::Proxy,
+            purpose: "canary test".into(),
+            ttl_s: 60,
+            nonce: "auto-proxy-canary".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedAgentRequest {
+            signature: agent_key.sign(&canary_request).unwrap(),
+            request: canary_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(signed)))
+            .await
+            .expect("canary request");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         let grant_request = AgentRequest {
             agent_id: agent_id.clone(),
@@ -10511,10 +9910,16 @@ mod tests {
                 );
             }
         }
+
+        let response = app
+            .oneshot(request(Method::POST, "/agent/redeem", None))
+            .await
+            .expect("removed redeem route probe");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
-    async fn brokered_policy_refuses_plaintext_grant() {
+    async fn grant_mode_requires_ssh_alignment() {
         use lotus_core::SignedAgentRequest;
         use lotus_core::agent::{AgentRequest, GrantMode};
 
@@ -10648,9 +10053,12 @@ mod tests {
                 Some(json!({
                     "agent_id": agent_id,
                     "item_id": item_id,
-                    "mode": "grant",
+                    "mode": "proxy",
                     "high_risk": false,
-                    "allow_redeem": true
+                    "allowed_hosts": ["example.com"],
+                    "allowed_paths": ["/"],
+                    "allowed_methods": ["GET"],
+                    "proxy_header": "authorization"
                 })),
             ),
             &cookie,
@@ -10664,7 +10072,7 @@ mod tests {
         let agent_request = AgentRequest {
             agent_id: agent_id.clone(),
             item_id: item_id.clone(),
-            mode: GrantMode::Grant,
+            mode: GrantMode::Proxy,
             purpose: "parity".into(),
             ttl_s: 60,
             nonce: "parity-rest".into(),
@@ -10700,7 +10108,7 @@ mod tests {
         let old_request = AgentRequest {
             agent_id: agent_id.clone(),
             item_id: item_id.clone(),
-            mode: GrantMode::Grant,
+            mode: GrantMode::Proxy,
             purpose: "stale".into(),
             ttl_s: 60,
             nonce: "outside-window".into(),
@@ -10744,7 +10152,7 @@ mod tests {
                 .as_array()
                 .expect("use modes")
                 .iter()
-                .any(|mode| mode == "redeem")
+                .any(|mode| mode == "proxy")
         );
 
         let response = agent_api
@@ -10780,7 +10188,7 @@ mod tests {
         let other_request = AgentRequest {
             agent_id: other_id.clone(),
             item_id: item_id.clone(),
-            mode: GrantMode::Grant,
+            mode: GrantMode::Proxy,
             purpose: "no policy".into(),
             ttl_s: 60,
             nonce: "other-denied".into(),
@@ -10863,7 +10271,6 @@ mod tests {
                 "whoami",
                 "list_items",
                 "request_grant",
-                "redeem_grant",
                 "proxy_request",
                 "my_events",
                 "claim_seed"
@@ -10899,52 +10306,6 @@ mod tests {
         assert_eq!(
             list["result"]["structuredContent"]["items"][0]["id"],
             item_id
-        );
-
-        let mcp_request = AgentRequest {
-            agent_id: agent_id.clone(),
-            item_id,
-            mode: GrantMode::Grant,
-            purpose: "mcp parity".into(),
-            ttl_s: 60,
-            nonce: "parity-mcp".into(),
-            issued_at: now_unix().expect("clock"),
-        };
-        let signed = SignedAgentRequest {
-            signature: key.sign(&mcp_request).unwrap(),
-            request: mcp_request,
-        };
-        let response = agent_api
-            .clone()
-            .oneshot(call(5, "request_grant", json!(signed)))
-            .await
-            .expect("mcp grant");
-        let grant = body(response).await;
-        assert_eq!(grant["result"]["isError"], false);
-        let grant_id = grant["result"]["structuredContent"]["grant_id"]
-            .as_str()
-            .expect("grant id")
-            .to_owned();
-
-        let redeem = lotus_core::agent::RedeemRequest {
-            agent_id: agent_id.clone(),
-            grant_id,
-            nonce: "mcp-redeem".into(),
-            issued_at: now_unix().expect("clock"),
-        };
-        let signed_redeem = lotus_core::agent::SignedRedeemRequest {
-            signature: key.sign(&redeem).unwrap(),
-            request: redeem,
-        };
-        let response = agent_api
-            .oneshot(call(6, "redeem_grant", json!(signed_redeem)))
-            .await
-            .expect("mcp redeem");
-        let redeemed = body(response).await;
-        assert_eq!(redeemed["result"]["isError"], false);
-        assert_eq!(
-            redeemed["result"]["structuredContent"]["secret"],
-            "parity-secret"
         );
     }
 

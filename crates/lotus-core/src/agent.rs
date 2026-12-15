@@ -103,7 +103,6 @@ pub enum AgentAccessMode {
     #[default]
     Inherit,
     Brokered,
-    Plaintext,
 }
 
 impl AgentAccessMode {
@@ -111,7 +110,6 @@ impl AgentAccessMode {
         match self {
             Self::Inherit => "inherit",
             Self::Brokered => "brokered",
-            Self::Plaintext => "plaintext",
         }
     }
 
@@ -119,7 +117,8 @@ impl AgentAccessMode {
         match value {
             "inherit" => Ok(Self::Inherit),
             "brokered" => Ok(Self::Brokered),
-            "plaintext" => Ok(Self::Plaintext),
+            // Legacy rows or clients: reveal is no longer an available mode.
+            "plaintext" => Ok(Self::Brokered),
             _ => Err(Error::UnsupportedSuite("unknown agent access mode".into())),
         }
     }
@@ -176,18 +175,9 @@ pub struct Policy {
     pub item_id: String,
     pub mode: GrantMode,
     pub high_risk: bool,
-    /// Whether the agent may receive the raw secret. New policies default to
-    /// brokered access; a legacy policy body without this field remains
-    /// readable as plaintext access.
-    #[serde(default = "default_allow_redeem")]
-    pub allow_redeem: bool,
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyPolicy>,
-}
-
-fn default_allow_redeem() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,14 +333,6 @@ pub struct SignedExecRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedeemRequest {
-    pub agent_id: String,
-    pub grant_id: String,
-    pub nonce: String,
-    pub issued_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyRequest {
     pub agent_id: String,
     pub grant_id: String,
@@ -365,12 +347,6 @@ pub struct ProxyRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedProxyRequest {
     pub request: ProxyRequest,
-    pub signature: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedRedeemRequest {
-    pub request: RedeemRequest,
     pub signature: String,
 }
 

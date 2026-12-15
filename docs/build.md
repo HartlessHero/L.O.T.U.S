@@ -311,14 +311,13 @@ default; optional TCP `127.0.0.1:8711` or LAN with mutual TLS and `X25519MLKEM76
 | GET | `/agent/whoami` | identity and scopes |
 | GET | `/agent/items` | items the caller has a non-deny policy for |
 | GET | `/agent/events` | own events only |
-| POST | `/agent/request` | ask for a grant (item, mode, purpose, ttl) |
-| POST | `/agent/redeem` | spend a grant; signed request |
+| POST | `/agent/request` | ask for a use grant (item, mode, purpose, ttl) |
 | POST | `/agent/proxy` | daemon attaches the secret and calls an authorized IP/subnet or domain asset |
 | POST | `/agent/mcp` | MCP JSON-RPC 2.0 over the agent listener |
 
-MCP tools are `whoami`, `list_items`, `request_grant`, `redeem_grant`, `proxy_request`,
-`my_events` on the agent listener, plus `enroll`, `enrollment_status`, `unlock`,
-`request_credential`, and `redeem_credential` in the local `lotus-mcp` broker. The broker owns
+MCP tools are `whoami`, `list_items`, `request_grant`, `proxy_request`,
+`my_events` on the agent listener, plus `enroll`, `enrollment_status`, `unlock` in the local
+`lotus-mcp` broker. The broker owns
 the agent's ML-DSA-65 and ML-KEM-768 keys; enrollment is pending until the Bearer approves it in
 the GUI. No create, delete, policy, approval, or admin tool exists on the agent surface. MCP is
 served as streamable HTTP on the agent listener; `lotus mcp-stdio` remains a thin bridge, and
@@ -359,9 +358,8 @@ A denial with no event is a bug. Every action in the catalogue in
    approval queue in v0.12.0.
 4. The daemon issues a signed grant with `ttl_s` and `uses_left`, audits `grant.issue`, and
    returns the grant id — not the secret.
-5. Redeem requires a fresh signature over `{grant_id, nonce}`. The daemon checks status,
-   expiry, uses, and signature; decrements uses; audits `grant.redeem`; then returns the secret
-   encrypted to the agent's hybrid key.
+5. The grant is consumed by a signed `/agent/exec` or `/agent/proxy` call. There is no redeem
+   endpoint and no agent-facing path returns the secret.
 6. Proxy requests never return the secret. The daemon validates the grant and the agent's
    environment access to the policy's IP/subnet or domain asset, checks a network target's address or
    the domain/wildcard match, attaches the secret, applies method and header allowlists, a body cap and a
@@ -379,11 +377,11 @@ denials raise an alert. Authentication failures return one uniform body and are 
 
 | Invariant | Test | Layer |
 | --- | --- | --- |
-| INV-1 deny by default | `agent_grant_redeem_ttl_and_canary` | core policy + integration |
+| INV-1 deny by default | `grant_mode_requires_ssh_alignment`, `agent_proxy_auto_route_uses_asset_alignment_without_a_proxy_policy` | core policy + integration |
 | INV-2 fail closed | `sync_failure_poisons_the_log_and_rolls_back_the_line` | audit chain + injected sync failure |
 | INV-3 no plaintext leaks | `plaintext_is_not_in_the_database_file`, `secret_bytes_debug_is_redacted` | store + redaction |
 | INV-4 agent cannot admin | `agent_listener_exposes_no_admin_routes` | exhaustive agent-listener route probe |
-| INV-5 grant bounds | `agent_grant_redeem_ttl_and_canary` | integration |
+| INV-5 grant bounds | `agent_proxy_auto_route_uses_asset_alignment_without_a_proxy_policy` | integration (TTL and canary) |
 | INV-6 memory hygiene | `process_hardening_applies_core_and_dumpable_flags` | `/proc` flags; mlock asserted when the limit permits |
 | INV-7 tamper evidence | `detects_a_one_byte_edit`, `detects_reordering`, `detects_truncation_with_a_checkpoint` | audit verifier |
 | INV-8 explicit suites | `rejects_unknown_suite` | parser tests |
@@ -416,8 +414,9 @@ implemented.
   the tail; each is detected at the correct sequence.
 - **M4** — GUI unlocks, lists, reveals and locks; a locked daemon refuses every secret path;
   auto-lock fires; Host/Origin/CSRF probes fail.
-- **M5** — an agent enrolls, requests, is denied by default, is granted one item, redeems once,
-  is refused the second time, and cannot exceed its TTL. A canary read alerts.
+- **M5** — an agent enrolls, requests, is denied by default, is granted one use item, exercises it
+  through the proxy or SSH executor, is refused the second time, and cannot exceed its TTL. A
+  canary read alerts.
 - **M6** — every agent action has a REST and MCP path; every GUI verb is absent from both;
   parity test enumerates the surface.
 - **M7** — backup and restore work; restoring an older database is refused because the audit
@@ -529,7 +528,7 @@ Every v1 invariant has a passing test in CI. INV-10 is the exception and is not 
 stateful signer ships in v1, only the `Signer` trait. The restore drill refuses rollback. The
 release is reproducible and signed, with an SBOM. Signed releases are intentionally deferred
 until the operator says otherwise; this section describes the intended v1 bar, not the current
-0.18.10 build. `lotus-verify` validates an exported bundle
+0.19.0 build. `lotus-verify` validates an exported bundle
 without the daemon. The threat model has had an external review, and the GUI and agent API have
 had a penetration test. The user guide, agent integration guide and audit verification guide are
 written.

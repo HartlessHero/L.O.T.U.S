@@ -41,32 +41,16 @@ const RECOVERY_META: &str = "recovery_envelope";
 struct PolicyBody {
     mode: GrantMode,
     high_risk: bool,
-    #[serde(default = "allow_redeem_for_legacy_policy")]
-    allow_redeem: bool,
     #[serde(default)]
     proxy: Option<crate::agent::ProxyPolicy>,
 }
 
-fn allow_redeem_for_legacy_policy() -> bool {
-    true
-}
-
-#[derive(Debug)]
-struct LegacyPolicyMigration {
-    id: String,
-    version: u32,
-    blob: Vec<u8>,
-}
-
-/// A group's default disclosure policy. `Inherit` keeps the historical
-/// per-rule setting; new groups start brokered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupAccessMode {
     #[default]
     Inherit,
     Brokered,
-    Plaintext,
 }
 
 impl GroupAccessMode {
@@ -74,7 +58,6 @@ impl GroupAccessMode {
         match self {
             Self::Inherit => "inherit",
             Self::Brokered => "brokered",
-            Self::Plaintext => "plaintext",
         }
     }
 
@@ -82,7 +65,8 @@ impl GroupAccessMode {
         match value {
             "inherit" => Ok(Self::Inherit),
             "brokered" => Ok(Self::Brokered),
-            "plaintext" => Ok(Self::Plaintext),
+            // Legacy rows: reveal is no longer an available mode.
+            "plaintext" => Ok(Self::Brokered),
             _ => Err(StoreError::Corrupt("group access mode")),
         }
     }
@@ -680,12 +664,11 @@ impl fmt::Display for ItemId {
     }
 }
 
-/// The ways a credential can be exercised. Redeem is the universal fallback;
-/// proxy and SSH exec are protocol-specific capabilities.
+/// The ways a credential can be exercised. Proxy and SSH exec are
+/// protocol-specific capabilities; agents never receive the secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UseMode {
-    Redeem,
     Proxy,
     SshExec,
 }
@@ -693,7 +676,6 @@ pub enum UseMode {
 impl UseMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Redeem => "redeem",
             Self::Proxy => "proxy",
             Self::SshExec => "ssh_exec",
         }
@@ -725,10 +707,10 @@ impl ItemType {
     /// advertise a mode the item type cannot support.
     pub fn use_modes(self) -> &'static [UseMode] {
         match self {
-            Self::Password => &[UseMode::Redeem, UseMode::Proxy, UseMode::SshExec],
-            Self::Token => &[UseMode::Redeem, UseMode::Proxy],
-            Self::SshKey => &[UseMode::Redeem, UseMode::SshExec],
-            Self::RecoveryCode | Self::Note => &[UseMode::Redeem],
+            Self::Password => &[UseMode::Proxy, UseMode::SshExec],
+            Self::Token => &[UseMode::Proxy],
+            Self::SshKey => &[UseMode::SshExec],
+            Self::RecoveryCode | Self::Note => &[],
         }
     }
 
@@ -1546,55 +1528,6 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         self.get_agent(id)
-    }
-
-    /// Access-mode settings for every group that contains both this agent and
-    /// this credential. Used to resolve inherited disclosure.
-    pub fn group_access_modes_for(
-        &self,
-        agent_id: &str,
-        item_id: &ItemId,
-    ) -> Result<Vec<GroupAccessMode>, StoreError> {
-        let mut statement = self.conn.prepare(
-            "SELECT g.access_mode
-             FROM groups g
-             JOIN group_agents ga ON ga.group_id = g.id
-             JOIN group_items gi ON gi.group_id = g.id
-             WHERE ga.agent_id = ?1 AND gi.item_id = ?2
-             ORDER BY g.name COLLATE NOCASE, g.id",
-        )?;
-        let rows = statement.query_map(params![agent_id, &item_id.0[..]], |row| {
-            row.get::<_, String>(0)
-        })?;
-        let mut modes = Vec::new();
-        for row in rows {
-            modes.push(GroupAccessMode::parse(&row?)?);
-        }
-        Ok(modes)
-    }
-
-    /// Resolve the effective plaintext decision for one agent/credential.
-    /// The policy must already permit redemption; group and agent modes can
-    /// only restrict it. An explicit agent override outranks group defaults;
-    /// otherwise any Brokered group wins over a Plaintext one.
-    pub fn effective_allow_redeem(
-        &self,
-        agent_id: &str,
-        item_id: &ItemId,
-        policy_allow: bool,
-    ) -> Result<bool, StoreError> {
-        if !policy_allow {
-            return Ok(false);
-        }
-        let agent = self.get_agent(agent_id)?;
-        match agent.access_mode {
-            AgentAccessMode::Brokered => Ok(false),
-            AgentAccessMode::Plaintext => Ok(true),
-            AgentAccessMode::Inherit => {
-                let modes = self.group_access_modes_for(agent_id, item_id)?;
-                Ok(!modes.contains(&GroupAccessMode::Brokered))
-            }
-        }
     }
 
     /// Rename an agent without changing its identity or key material.
@@ -3087,7 +3020,6 @@ impl Store {
         item_id: &ItemId,
         mode: GrantMode,
         high_risk: bool,
-        allow_redeem: bool,
         proxy: Option<crate::agent::ProxyPolicy>,
     ) -> Result<Policy, StoreError> {
         let agent = self.get_agent(agent_id)?;
@@ -3126,7 +3058,6 @@ impl Store {
         let body = PolicyBody {
             mode,
             high_risk,
-            allow_redeem,
             proxy: proxy.clone(),
         };
         let plaintext = serde_json::to_vec(&body)?;
@@ -3162,7 +3093,6 @@ impl Store {
             item_id: item_id.to_hex(),
             mode,
             high_risk,
-            allow_redeem,
             version,
             proxy,
         })
@@ -3224,97 +3154,6 @@ impl Store {
             )?);
         }
         Ok(policies)
-    }
-
-    /// Count policy bodies that predate the `allow_redeem` field. The count is
-    /// used to audit the migration before any row changes; a legacy body is
-    /// identified by the field's absence, not by its defaulted value.
-    pub fn legacy_policy_count(&self, vault: &VaultKey) -> Result<usize, StoreError> {
-        Ok(self.legacy_policy_migrations(vault)?.len())
-    }
-
-    /// Rewrite legacy policy bodies so their stored `allow_redeem` is false.
-    /// The migration is idempotent: bodies that already carry the field are
-    /// left untouched, including an explicit plaintext opt-in.
-    pub fn migrate_legacy_policies(&mut self, vault: &VaultKey) -> Result<usize, StoreError> {
-        let migrations = self.legacy_policy_migrations(vault)?;
-        if migrations.is_empty() {
-            return Ok(0);
-        }
-        let now = now_rfc3339()?;
-        let transaction = self.conn.transaction()?;
-        for migration in &migrations {
-            transaction.execute(
-                "UPDATE policies SET version = ?1, updated_at = ?2, blob = ?3 WHERE id = ?4",
-                params![
-                    i64::from(migration.version),
-                    now,
-                    migration.blob,
-                    migration.id
-                ],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(migrations.len())
-    }
-
-    fn legacy_policy_migrations(
-        &self,
-        vault: &VaultKey,
-    ) -> Result<Vec<LegacyPolicyMigration>, StoreError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, mode, high_risk, version, blob FROM policies")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-            ))
-        })?;
-        let mut migrations = Vec::new();
-        for row in rows {
-            let (id, mode, high_risk, version, blob) = row?;
-            let clear_mode =
-                GrantMode::parse(&mode).map_err(|_| StoreError::Corrupt("policy mode"))?;
-            let clear_high_risk = high_risk != 0;
-            let text =
-                std::str::from_utf8(&blob).map_err(|_| StoreError::Corrupt("policy blob"))?;
-            let envelope = Envelope::parse(text)?;
-            let envelope = match envelope {
-                Envelope::Aead(envelope) => envelope,
-                _ => return Err(StoreError::Corrupt("wrong policy envelope")),
-            };
-            let plaintext = open_secret(vault, POLICY_AAD, &envelope)?;
-            let value: serde_json::Value = serde_json::from_slice(&plaintext)?;
-            let Some(object) = value.as_object() else {
-                return Err(StoreError::Corrupt("policy body"));
-            };
-            if object.contains_key("allow_redeem") {
-                continue;
-            }
-            let body: PolicyBody = serde_json::from_value(value)?;
-            if body.mode != clear_mode || body.high_risk != clear_high_risk {
-                return Err(StoreError::Corrupt("policy mode mismatch"));
-            }
-            let body = PolicyBody {
-                allow_redeem: false,
-                ..body
-            };
-            let plaintext = serde_json::to_vec(&body)?;
-            let envelope = seal_secret(vault, POLICY_AAD, &plaintext)?;
-            let version = u32::try_from(version)
-                .map_err(|_| StoreError::Corrupt("policy version"))?
-                .saturating_add(1);
-            migrations.push(LegacyPolicyMigration {
-                id,
-                version,
-                blob: Envelope::Aead(envelope).encode().into_bytes(),
-            });
-        }
-        Ok(migrations)
     }
 
     #[allow(clippy::type_complexity)]
@@ -3445,9 +3284,9 @@ impl Store {
         Ok(())
     }
 
-    /// Spend one use of a grant. Expired or inactive grants are refused and
-    /// marked expired without revealing anything.
-    pub fn redeem_grant(&mut self, id: &str, now: &str) -> Result<Grant, StoreError> {
+    /// Consume one use of a grant for a brokered SSH or proxy call. Expired or
+    /// inactive grants are refused and marked expired without returning a secret.
+    pub fn consume_grant(&mut self, id: &str, now: &str) -> Result<Grant, StoreError> {
         let mut grant = self.get_grant(id)?;
         if grant.status != GrantStatus::Active {
             return Err(StoreError::GrantUnavailable);
@@ -3551,7 +3390,6 @@ fn policy_from_row(
         item_id: hex::encode(item_id),
         mode: clear_mode,
         high_risk: clear_high_risk,
-        allow_redeem: body.allow_redeem,
         version,
         proxy: body.proxy,
     })
@@ -3896,7 +3734,6 @@ mod tests {
                 &direct_item,
                 GrantMode::Grant,
                 false,
-                true,
                 None,
             )
             .expect("direct policy");
@@ -3969,111 +3806,23 @@ mod tests {
     }
 
     #[test]
-    fn agent_and_group_access_modes_resolve_plaintext() {
-        let (store, vault) = initialized();
-        let item = store
-            .insert_item(&vault, ItemType::Password, &payload())
-            .expect("item");
-        let key = crate::AgentKey::generate();
-        let agent = store
-            .create_agent("mode-agent", &key.verifying_key_hex())
-            .expect("agent");
-        let brokered = store
-            .create_group(
-                "Brokered",
-                false,
-                false,
-                GroupAccessMode::Brokered,
-                std::slice::from_ref(&item),
-                std::slice::from_ref(&agent.id),
-                &[],
-                &[],
-            )
-            .expect("brokered group");
-        store
-            .set_policy(
-                &vault,
-                &agent.id,
-                &item,
-                GrantMode::Grant,
-                false,
-                true,
-                None,
-            )
-            .expect("policy");
-        assert!(
-            !store
-                .effective_allow_redeem(&agent.id, &item, true)
-                .expect("brokered effective")
+    fn legacy_plaintext_access_modes_normalize_to_brokered() {
+        assert_eq!(
+            AgentAccessMode::parse("plaintext").expect("legacy agent mode"),
+            AgentAccessMode::Brokered
         );
-        store
-            .set_agent_access(
-                &agent.id,
-                AgentAccessMode::Plaintext,
-                AgentUnlockMode::Inherit,
-            )
-            .expect("agent plaintext");
-        assert!(
-            store
-                .effective_allow_redeem(&agent.id, &item, true)
-                .expect("agent override")
+        assert_eq!(
+            GroupAccessMode::parse("plaintext").expect("legacy group mode"),
+            GroupAccessMode::Brokered
         );
-        store
-            .set_agent_access(
-                &agent.id,
-                AgentAccessMode::Brokered,
-                AgentUnlockMode::Inherit,
-            )
-            .expect("agent brokered");
-        assert!(
-            !store
-                .effective_allow_redeem(&agent.id, &item, true)
-                .expect("agent brokered")
+        assert_eq!(
+            AgentAccessMode::parse("inherit").expect("inherit"),
+            AgentAccessMode::Inherit
         );
-
-        let plain_item = store
-            .insert_item(&vault, ItemType::Password, &payload())
-            .expect("plain item");
-        let plain_agent = store
-            .create_agent("plain-agent", &key.verifying_key_hex())
-            .expect("plain agent");
-        let plaintext = store
-            .create_group(
-                "Plaintext",
-                false,
-                false,
-                GroupAccessMode::Plaintext,
-                std::slice::from_ref(&plain_item),
-                std::slice::from_ref(&plain_agent.id),
-                &[],
-                &[],
-            )
-            .expect("plaintext group");
-        assert!(
-            store
-                .effective_allow_redeem(&plain_agent.id, &plain_item, true)
-                .expect("plaintext effective")
+        assert_eq!(
+            GroupAccessMode::parse("brokered").expect("brokered"),
+            GroupAccessMode::Brokered
         );
-        let second = store
-            .create_group(
-                "Second brokered",
-                false,
-                false,
-                GroupAccessMode::Brokered,
-                std::slice::from_ref(&plain_item),
-                std::slice::from_ref(&plain_agent.id),
-                &[],
-                &[],
-            )
-            .expect("second group");
-        assert!(
-            !store
-                .effective_allow_redeem(&plain_agent.id, &plain_item, true)
-                .expect("most restrictive")
-        );
-        assert_eq!(brokered.access_mode, GroupAccessMode::Brokered);
-        assert_eq!(plaintext.access_mode, GroupAccessMode::Plaintext);
-        assert_eq!(second.access_mode, GroupAccessMode::Brokered);
     }
 
     #[test]
@@ -4610,7 +4359,7 @@ mod tests {
         assert!(!ItemType::Token.supports_use_mode(UseMode::SshExec));
         assert!(ItemType::SshKey.supports_use_mode(UseMode::SshExec));
         assert!(!ItemType::SshKey.supports_use_mode(UseMode::Proxy));
-        assert_eq!(ItemType::Note.use_modes(), &[UseMode::Redeem]);
+        assert_eq!(ItemType::Note.use_modes(), &[]);
         assert_eq!(UseMode::SshExec.as_str(), "ssh_exec");
     }
 
@@ -4651,8 +4400,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_policy_bodies_migrate_to_brokered() {
-        let (mut store, vault) = initialized();
+    fn legacy_policy_body_allow_redeem_is_ignored() {
+        let (store, vault) = initialized();
         let item = store
             .insert_item(&vault, ItemType::Password, &payload())
             .expect("item");
@@ -4661,17 +4410,10 @@ mod tests {
             .create_agent("legacy-agent", &key.verifying_key_hex())
             .expect("agent");
         let policy = store
-            .set_policy(
-                &vault,
-                &agent.id,
-                &item,
-                GrantMode::Grant,
-                false,
-                true,
-                None,
-            )
+            .set_policy(&vault, &agent.id, &item, GrantMode::Grant, false, None)
             .expect("policy");
-        let legacy_body = serde_json::json!({"mode": "grant", "high_risk": false});
+        let legacy_body =
+            serde_json::json!({"mode": "grant", "high_risk": false, "allow_redeem": true});
         let plaintext = serde_json::to_vec(&legacy_body).expect("legacy body");
         let envelope = seal_secret(&vault, POLICY_AAD, &plaintext).expect("seal legacy");
         store
@@ -4685,79 +4427,12 @@ mod tests {
             )
             .expect("write legacy body");
 
-        assert_eq!(store.legacy_policy_count(&vault).expect("count"), 1);
-        assert_eq!(store.migrate_legacy_policies(&vault).expect("migrate"), 1);
         let migrated = store
             .policy_for(&vault, &agent.id, &item)
             .expect("policy")
             .expect("present");
-        assert!(!migrated.allow_redeem);
-        assert_eq!(migrated.version, 2);
-        assert_eq!(store.legacy_policy_count(&vault).expect("count"), 0);
-        assert_eq!(
-            store.migrate_legacy_policies(&vault).expect("idempotent"),
-            0
-        );
-
-        let explicit_item = store
-            .insert_item(&vault, ItemType::Password, &payload())
-            .expect("explicit item");
-        store
-            .set_policy(
-                &vault,
-                &agent.id,
-                &explicit_item,
-                GrantMode::Grant,
-                false,
-                true,
-                None,
-            )
-            .expect("explicit policy");
-        assert_eq!(store.legacy_policy_count(&vault).expect("count"), 0);
-        assert_eq!(store.migrate_legacy_policies(&vault).expect("no-op"), 0);
-    }
-
-    #[test]
-    fn policy_allow_redeem_round_trips() {
-        let (store, vault) = initialized();
-        let item = store
-            .insert_item(&vault, ItemType::Password, &payload())
-            .expect("item");
-        let key = crate::AgentKey::generate();
-        let agent = store
-            .create_agent("brokered", &key.verifying_key_hex())
-            .expect("agent");
-        let brokered = store
-            .set_policy(
-                &vault,
-                &agent.id,
-                &item,
-                GrantMode::Grant,
-                false,
-                false,
-                None,
-            )
-            .expect("brokered policy");
-        assert!(!brokered.allow_redeem);
-        assert!(
-            !store
-                .policy_for(&vault, &agent.id, &item)
-                .expect("policy")
-                .expect("present")
-                .allow_redeem
-        );
-        let plaintext = store
-            .set_policy(
-                &vault,
-                &agent.id,
-                &item,
-                GrantMode::Grant,
-                false,
-                true,
-                None,
-            )
-            .expect("plaintext policy");
-        assert!(plaintext.allow_redeem);
+        assert_eq!(migrated.mode, GrantMode::Grant);
+        assert!(!migrated.high_risk);
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {

@@ -75,12 +75,12 @@ named test is missing; an open row is a known gap, not a passing guarantee.
 
 | ID | Invariant | Verified by |
 | --- | --- | --- |
-| INV-1 | Deny by default: an item with no policy granting the caller is unreadable, and an unknown action is refused. | `agent_grant_redeem_ttl_and_canary` |
-| INV-2 | Fail closed: if the audit record cannot be durably written, the action is not performed. | open: no fault-injected `fsync` test |
+| INV-1 | Deny by default: an item with no policy granting the caller is unreadable, and an unknown action is refused. | `grant_mode_requires_ssh_alignment`, `agent_proxy_auto_route_uses_asset_alignment_without_a_proxy_policy` |
+| INV-2 | Fail closed: if the audit record cannot be durably written, the action is not performed. | `sync_failure_poisons_the_log_and_rolls_back_the_line` |
 | INV-3 | No plaintext secret appears in logs, errors, metrics, panic messages or core dumps. | `plaintext_is_not_in_the_database_file`, `secret_bytes_debug_is_redacted` |
-| INV-4 | Only the GUI surface can unlock, lock, change policy, or approve. The agent surface can do none of these. | open: no exhaustive agent-admin route test |
-| INV-5 | Every agent action is scoped to one item (or group), one mode, a TTL and a use count. | `agent_grant_redeem_ttl_and_canary` |
-| INV-6 | Keys are held in mlocked memory, zeroized on drop, never swapped, and core dumps are disabled. | open: no `/proc` process-flag test |
+| INV-4 | Only the GUI surface can unlock, lock, change policy, or approve. The agent surface can do none of these. | `agent_listener_exposes_no_admin_routes` |
+| INV-5 | Every agent action is scoped to one item (or group), one mode, a TTL and a use count. | `agent_proxy_auto_route_uses_asset_alignment_without_a_proxy_policy` |
+| INV-6 | Keys are held in mlocked memory, zeroized on drop, never swapped, and core dumps are disabled. | `process_hardening_applies_core_and_dumpable_flags` |
 | INV-7 | The audit log is append-only and hash-chained; any edit, deletion or reorder is detectable. | `detects_a_one_byte_edit`, `detects_reordering`, `detects_truncation_with_a_checkpoint` |
 | INV-8 | Every ciphertext carries a suite identifier and parameters; no implicit algorithm. | `rejects_unknown_suite` |
 | INV-9 | Only audited crypto libraries are linked; no hand-rolled primitives. | dependency review + `cargo-deny` |
@@ -156,7 +156,7 @@ The canonical schema is `docs/audit-event.schema.json`. Every record carries:
   "ts": "2026-12-11T18:04:22Z",
   "actor_type": "agent",
   "actor_id": "example-agent",
-  "action": "grant.redeem",
+  "action": "proxy.allow",
   "target": "item:9f2c…",
   "decision": "allow",
   "reason": "policy:research-read",
@@ -187,7 +187,7 @@ Rules:
 - `item.create`, `item.update`, `item.delete`, `item.metadata_read`, `item.reveal`
 - `policy.create`, `policy.update`, `policy.delete`
 - `agent.enroll`, `agent.revoke`, `agent.key_rotate`
-- `grant.request`, `grant.approve`, `grant.deny`, `grant.issue`, `grant.redeem`,
+- `grant.request`, `grant.approve`, `grant.deny`, `grant.issue`,
   `grant.expire`, `grant.revoke`
 - `proxy.request`, `proxy.route`, `proxy.allow`, `proxy.deny`, `proxy.upstream_error`
 - `sign.request`, `sign.allow`, `sign.deny`, `sign.complete`
@@ -262,23 +262,19 @@ Supporting controls:
 
 - Per-agent keypairs; requests are signed, and capability tokens are bound to the key
   (proof of possession). A token copied from an MCP config file is useless alone.
-- Policies are deny-by-default **and brokered-by-default**, versioned, and audited. New policies
-  created by group apply, direct grants or enrollment set `allow_redeem = false`; plaintext access
-  requires an explicit `allow_redeem = true`. A legacy policy without the field remains plaintext
-  for compatibility until an unlock runs the idempotent migration, which rewrites the body to
-  brokered access, bumps its version and records `policy.migrate`; an explicit plaintext opt-in is
-  left untouched. The redeem route re-checks the policy, so a grant cannot return a secret for
-  a brokered policy. Changing policy access requires the GUI.
+- Policies are deny-by-default **and use-only**, versioned, and audited. New policies created by
+  group apply, direct grants or enrollment grant only brokered use; no policy field permits raw
+  secret delivery, and there is no agent-facing secret-return endpoint. An agent exercises a credential through
+  `ssh_exec` or `proxy_request`. Changing policy access requires the GUI. The Bearer can still
+  reveal an item in the admin GUI for vault management; that route is not exposed to agents.
 - Group membership grants access. The legacy `high_risk` field is metadata only; there is no
-  approval queue in v0.12.0. A membership-only apply preserves each existing grant's plaintext
-  setting; only an explicit `allow_redeem` query changes it. New policies default to brokered.
-- **Group and agent access modes add inheritance without weakening the policy check.** A group
-  selects `brokered`, `plaintext` or `inherit`; an agent selects `inherit`, `brokered` or
-  `plaintext`. An explicit agent override wins; otherwise any brokered group wins over a
-  plaintext one. The policy's `allow_redeem` must still permit redemption, so these modes can
-  restrict plaintext but never grant it. An agent may also set `unlock_mode = allowed` for a
-  direct per-agent ML-KEM wrap, `inherit` for group unlock wraps, or `denied`; group membership
-  is no longer required for an allowed agent.
+  approval queue in v0.12.0. Group apply creates missing use policies and never changes a
+  credential's disclosure setting because disclosure is not configurable.
+- **Access modes no longer affect disclosure.** A group or agent may be marked `inherit` or
+  `brokered`; both resolve to brokered use. Legacy `plaintext` rows normalize to `brokered` on
+  read. An agent may set `unlock_mode = allowed` for a direct per-agent ML-KEM wrap, `inherit`
+  for group unlock wraps, or `denied`; group membership is no longer required for an allowed
+  agent.
 - **Group schedules gate group-derived access.** A group may carry the same recurring window,
   expiry and auto-delete fields as an agent. The schedule gates credentials granted through that
   group and the group's unlock path; direct agent grants are unaffected. An item reachable through
@@ -300,7 +296,7 @@ environment authorizes, so adding an IP/subnet, domain or asset group does not l
 credentials stranded. A network asset authorizes any IP and any port inside its CIDR; the agent
 chooses the concrete target at execution.
 
-For an SSH or password credential, the agent cannot redeem the secret; it calls `ssh_exec` with
+For an SSH or password credential, the agent cannot receive the secret; it calls `ssh_exec` with
 an `asset_id`, a target (for a network asset), an optional port, and a command. The daemon checks
 the signed `ExecRequest`, including its `issued_at` and nonce, before spending a one-use grant, then
 verifies `access_asset_allows(agent, item, asset)` and that the target is inside the network CIDR.
@@ -323,10 +319,10 @@ request re-evaluates the current group, credential and asset graph and audits `p
 host/path policies remain readable. The daemon attaches the secret and returns only the upstream
 response; the agent never sees the credential.
 
-Item types declare their supported use modes. `password` supports redeem, proxy and SSH exec;
-`token` supports redeem and proxy; `ssh` supports redeem and SSH exec; notes and recovery codes
-support redeem only. `GET /api/items` and the detail response expose `use_modes`, and proxy policy
-creation rejects a type that cannot be proxied.
+Item types declare their supported use modes. `password` supports proxy and SSH exec;
+`token` supports proxy; `ssh` supports SSH exec; notes and recovery codes expose no use mode. `GET
+/api/items` and the detail response expose `use_modes`, and proxy policy creation rejects a type
+that cannot be proxied.
 
 ## 9. Memory and process hygiene
 

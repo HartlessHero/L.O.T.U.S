@@ -57,7 +57,7 @@ Tools exposed after discovery:
 - `enroll`, `enrollment_status`
 - `whoami`, `list_credentials`
 - `unlock`
-- `request_credential`, `redeem_credential`
+- `ssh_exec`, `proxy_request`
 
 The model never sees a private key or an unlock group key.
 
@@ -99,13 +99,13 @@ wraps for the group.
 
 ## Credential use
 
-The agent lists metadata with `list_credentials`, then calls
-`request_credential` with an item id. Group membership creates an active one-use
-grant; there is no approval queue. `redeem_credential` returns the secret once
-and the grant is spent. `proxy_request` does not return the secret: the broker
-resolves the credential's effective assets, builds an ephemeral route for the
-requested URL, and records `proxy.route` in the audit trail. See Activity for
-the request and route events.
+The agent lists metadata with `list_credentials`, then calls `ssh_exec` or
+`proxy_request` with an item id. Group membership creates an active one-use use
+grant; there is no approval queue and no redeem tool. The secret stays in the
+daemon. `proxy_request` does not return the secret: the broker resolves the
+credential's effective assets, builds an ephemeral route for the requested URL,
+and records `proxy.route` in the audit trail. See Activity for the request and
+route events.
 
 Never ask the Bearer to paste a seed, claim token, group key, or vault
 passphrase into chat. The vault cannot recreate a lost seed; revoke and

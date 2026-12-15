@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.19.0 — 2026-12-15
+
+Agent plaintext reveal removed.
+
+- Credential disclosure to agents is no longer configurable. `AgentAccessMode` and
+  `GroupAccessMode` no longer have a `plaintext` variant, `allow_redeem` is removed from policies,
+  `UseMode::Redeem` is removed, and `/agent/redeem` plus the MCP `request_credential` and
+  `redeem_credential` tools are gone. Agents use `ssh_exec` or `proxy_request`.
+- The admin GUI can still reveal an item for vault management; that route is not exposed on the
+  agent listener.
+- Legacy `plaintext` access-mode values normalize to `brokered`. Legacy encrypted policy bodies
+  that contain `allow_redeem` remain readable and the field is ignored.
+- The pre-removal implementation is archived at tag `archive/plaintext-reveal-0.18.10`.
+
 ## 0.18.10 — 2026-12-15
 
 API token auth and invariant coverage.

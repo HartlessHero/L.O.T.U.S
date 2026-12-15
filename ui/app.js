@@ -1783,25 +1783,6 @@ function timeLockBadgeIcon(titleText = "Time-locked") {
   return svg;
 }
 
-function plaintextBadgeIcon(titleText = "Plaintext reveal") {
-  const namespace = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(namespace, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("class", "tree-icon plaintext-icon");
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", titleText);
-  const outline = document.createElementNS(namespace, "path");
-  outline.setAttribute("d", "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z");
-  const pupil = document.createElementNS(namespace, "circle");
-  pupil.setAttribute("cx", "12");
-  pupil.setAttribute("cy", "12");
-  pupil.setAttribute("r", "3");
-  const title = document.createElementNS(namespace, "title");
-  title.textContent = titleText;
-  svg.append(title, outline, pupil);
-  return svg;
-}
-
 function stateBadge(kind, active, label) {
   const badge = document.createElement("span");
   badge.className = `state-badge ${kind}${active ? " active" : ""}`;
@@ -1809,8 +1790,7 @@ function stateBadge(kind, active, label) {
   let icon;
   if (kind === "time") icon = timeLockBadgeIcon(label);
   else if (kind === "unlock") icon = unlockBadgeIcon();
-  else if (kind === "brokered") icon = keyBadgeIcon(label);
-  else icon = plaintextBadgeIcon(label);
+  else icon = keyBadgeIcon(label);
   icon.setAttribute("aria-label", `${label}: ${active ? "active" : "inactive"}`);
   badge.append(icon);
   return badge;
@@ -1826,14 +1806,9 @@ function badgeStrip(states) {
 }
 
 function agentDisclosureState(agent) {
-  if (agent.access_mode === "brokered" || agent.access_mode === "plaintext") {
-    return agent.access_mode;
-  }
-  const modes = groupsForAgent(agent.id)
-    .map((group) => groupAccessModeValue(group))
-    .filter((mode) => mode === "brokered" || mode === "plaintext");
-  if (modes.includes("brokered")) return "brokered";
-  return modes.includes("plaintext") ? "plaintext" : "inherit";
+  if (agent.access_mode === "brokered") return "brokered";
+  const modes = groupsForAgent(agent.id).map((group) => groupAccessModeValue(group));
+  return modes.includes("brokered") ? "brokered" : "inherit";
 }
 
 function agentBadgeStates(agent) {
@@ -1850,12 +1825,10 @@ function agentBadgeStates(agent) {
       label: "Vault unlock",
     },
     { kind: "brokered", active: disclosure === "brokered", label: "Brokered use" },
-    { kind: "plaintext", active: disclosure === "plaintext", label: "Plaintext reveal" },
   ];
 }
 
 function groupBadgeStates(group) {
-  const disclosure = groupAccessModeValue(group);
   return [
     {
       kind: "time",
@@ -1869,8 +1842,7 @@ function groupBadgeStates(group) {
       active: Boolean(group.can_unlock),
       label: "Vault unlock",
     },
-    { kind: "brokered", active: disclosure === "brokered", label: "Brokered use" },
-    { kind: "plaintext", active: disclosure === "plaintext", label: "Plaintext reveal" },
+    { kind: "brokered", active: true, label: "Brokered use" },
   ];
 }
 
@@ -1884,11 +1856,18 @@ function itemSupportsSsh(itemId) {
   return Array.isArray(item?.use_modes) && item.use_modes.includes("ssh_exec");
 }
 
+function itemSupportsBrokered(itemId) {
+  const item = itemById(itemId);
+  return (
+    Array.isArray(item?.use_modes) &&
+    (item.use_modes.includes("proxy") || item.use_modes.includes("ssh_exec"))
+  );
+}
+
 function policyNeedsUsePolicy(policy) {
   return (
     policy.mode === "grant" &&
-    policy.allow_redeem === false &&
-    itemSupportsSsh(policy.item_id) &&
+    itemSupportsBrokered(policy.item_id) &&
     !itemHasAssetAlignment(policy.item_id)
   );
 }
@@ -1902,8 +1881,7 @@ function agentHasBrokeredAccess(agentId) {
     (policy) =>
       policy.mode === "proxy" ||
       (policy.mode === "grant" &&
-        policy.allow_redeem === false &&
-        itemSupportsSsh(policy.item_id) &&
+        itemSupportsBrokered(policy.item_id) &&
         itemHasAssetAlignment(policy.item_id)),
   );
 }
@@ -1937,7 +1915,7 @@ function renderBrokerWarning() {
   warning.textContent = "";
   if (!stranded.length) return;
   const text = document.createElement("span");
-  text.textContent = `No target: ${stranded.join("; ")}. Align the credential to an asset or allow plaintext in the agent's access settings.`;
+  text.textContent = `No target: ${stranded.join("; ")}. Align the credential to an asset for brokered use.`;
   const action = document.createElement("button");
   action.type = "button";
   action.className = "quiet";
@@ -2091,21 +2069,8 @@ function renderAgentDirectEditor(agentId) {
     name.textContent = item.name || item.id;
     const meta = document.createElement("span");
     meta.className = "muted";
-    const policy = state.policies.find(
-      (entry) => entry.agent_id === agentId && entry.item_id === id && entry.mode === "grant",
-    );
-    const access = policy?.allow_redeem ? "plaintext" : "brokered";
-    meta.textContent = `${item.type} · ${hostForItem(item)} · ${access}`;
+    meta.textContent = `${item.type} · ${hostForItem(item)} · brokered`;
     text.append(name, meta);
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "quiet";
-    toggle.textContent = policy?.allow_redeem ? "Broker only" : "Allow plaintext";
-    toggle.addEventListener("click", () => {
-      setDirectRedemption(agent, item, !policy?.allow_redeem).catch((error) =>
-        message(error.message),
-      );
-    });
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "danger";
@@ -2113,7 +2078,7 @@ function renderAgentDirectEditor(agentId) {
     remove.addEventListener("click", () => {
       removeDirectAccess(agent, item).catch((error) => message(error.message));
     });
-    row.append(text, toggle, remove);
+    row.append(text, remove);
     list.append(row);
   }
   fillSelect(select, available, (item) => item.name || item.id);
@@ -2143,7 +2108,6 @@ async function grantDirectAccess() {
       item_id: item.id,
       mode: "grant",
       high_risk: false,
-      allow_redeem: el("agent-direct-plaintext").checked,
     }),
   });
   await loadManagement();
@@ -2160,7 +2124,6 @@ async function saveAgentAccessSettings() {
     await api(`/api/agents/${agent.id}/access`, {
       method: "POST",
       body: JSON.stringify({
-        access_mode: el("agent-access-mode").value,
         unlock_mode: el("agent-unlock-mode").value,
       }),
     });
@@ -2172,26 +2135,6 @@ async function saveAgentAccessSettings() {
   } finally {
     button.disabled = false;
   }
-}
-
-async function setDirectRedemption(agent, item, allowRedeem) {
-  await api("/api/policies", {
-    method: "POST",
-    body: JSON.stringify({
-      agent_id: agent.id,
-      item_id: item.id,
-      mode: "grant",
-      high_risk: false,
-      allow_redeem: allowRedeem,
-    }),
-  });
-  await loadManagement();
-  renderAgentSheet(agent.id);
-  message(
-    allowRedeem
-      ? `${agent.name} can now receive ${item.name || "that credential"} in plaintext.`
-      : `${agent.name} must use ${item.name || "that credential"} through a broker.`,
-  );
 }
 
 function renderAgentSheet(agentId) {
@@ -2208,8 +2151,6 @@ function renderAgentSheet(agentId) {
     const direct = directItemsForAgent(agentId);
     meta.textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
   }
-  const accessMode = el("agent-access-mode");
-  if (accessMode) accessMode.value = agent.access_mode || "inherit";
   const unlockMode = el("agent-unlock-mode");
   if (unlockMode) unlockMode.value = agent.unlock_mode || "inherit";
   const scheduleSummary = el("agent-schedule-summary");
@@ -2348,23 +2289,7 @@ async function handleEnvironmentDrop(targetKind, targetId, raw) {
 }
 
 function groupAccessModeValue(group) {
-  if (["inherit", "brokered", "plaintext"].includes(group.access_mode)) {
-    return group.access_mode;
-  }
-  return groupPlaintextState(group);
-}
-
-function groupPlaintextState(group) {
-  const policies = state.policies.filter(
-    (policy) =>
-      policy.mode === "grant" &&
-      group.item_ids.includes(policy.item_id) &&
-      group.agent_ids.includes(policy.agent_id),
-  );
-  if (policies.length === 0) return "brokered";
-  const plaintext = policies.every((policy) => policy.allow_redeem === true);
-  const brokered = policies.every((policy) => policy.allow_redeem === false);
-  return plaintext ? "plaintext" : brokered ? "brokered" : "inherit";
+  return group.access_mode === "inherit" ? "inherit" : "brokered";
 }
 
 async function saveGroupMembership(group, itemIds, agentIds) {
@@ -2374,7 +2299,6 @@ async function saveGroupMembership(group, itemIds, agentIds) {
       name: group.name,
       high_risk: false,
       can_unlock: Boolean(group.can_unlock),
-      access_mode: group.access_mode || "inherit",
       item_ids: itemIds,
       agent_ids: agentIds,
     }),
@@ -3641,7 +3565,6 @@ function beginGroupEdit(id, opener = null) {
   state.selectedEnvironment = { kind: "group", id };
   el("group-name").value = group.name;
   el("group-unlock").checked = Boolean(group.can_unlock);
-  el("group-access-mode").value = groupAccessModeValue(group);
   const groupSeason = groupSchedule(group.id);
   el("group-schedule-summary").textContent = groupSeason
     ? `${groupSeason.summary} · ${groupSeason.active_now ? "open now" : "closed now"}`
@@ -3664,7 +3587,6 @@ function resetGroupForm() {
   groupDraftAssets = new Set();
   groupDraftAssetGroups = new Set();
   el("group-form").reset();
-  el("group-access-mode").value = "brokered";
   el("group-form-title").textContent = "New access group";
   el("group-submit").textContent = "Save and apply access";
   const tree = el("group-tree-panel");
@@ -5244,7 +5166,6 @@ el("group-form").addEventListener("submit", async (event) => {
   const payload = {
     name: el("group-name").value,
     can_unlock: el("group-unlock").checked,
-    access_mode: el("group-access-mode").value,
     item_ids: [...groupDraftItems],
     agent_ids: [...groupDraftAgents],
     asset_ids: [...groupDraftAssets],
@@ -5261,14 +5182,9 @@ el("group-form").addEventListener("submit", async (event) => {
     let applied = null;
     let applyError = "";
     if (groupId) {
-      const accessMode = el("group-access-mode").value;
-      const applyQuery =
-        accessMode === "inherit"
-          ? ""
-          : `?allow_redeem=${accessMode === "plaintext" ? "true" : "false"}`;
       try {
         applied = await api(
-          `/api/groups/${groupId}/apply${applyQuery}`,
+          `/api/groups/${groupId}/apply`,
           { method: "POST" },
         );
       } catch (error) {

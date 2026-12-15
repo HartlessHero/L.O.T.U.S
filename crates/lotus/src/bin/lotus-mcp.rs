@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lotus_core::aead;
 use lotus_core::agent::{
-    AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, ProxyRequest, RedeemRequest,
-    SignedAgentRequest, SignedExecRequest, SignedProxyRequest, SignedRedeemRequest,
+    AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, ProxyRequest,
+    SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
 };
 use lotus_core::kem::AgentKemKey;
 use serde_json::{Value, json};
@@ -279,23 +279,6 @@ impl Broker {
         )
     }
 
-    fn request_credential(&self, args: &Value) -> Result<Value, String> {
-        let item_id = args
-            .get("item_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "item_id is required".to_owned())?;
-        let purpose = args
-            .get("purpose")
-            .and_then(Value::as_str)
-            .unwrap_or("credential access");
-        let ttl_s = args
-            .get("ttl_s")
-            .and_then(Value::as_u64)
-            .unwrap_or(300)
-            .min(3600);
-        self.request_grant(item_id, GrantMode::Grant, purpose, ttl_s)
-    }
-
     fn request_grant(
         &self,
         item_id: &str,
@@ -452,36 +435,6 @@ impl Broker {
         let signed = SignedProxyRequest { request, signature };
         self.request("POST", "/agent/proxy", Some(json!(signed)), true)
     }
-
-    fn redeem_credential(&self, args: &Value) -> Result<Value, String> {
-        let agent_id = self
-            .state
-            .get("agent_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
-            .to_owned();
-        let grant_id = args
-            .get("grant_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "grant_id is required".to_owned())?;
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
-        let request = RedeemRequest {
-            agent_id,
-            grant_id: grant_id.to_owned(),
-            nonce: hex::encode(nonce),
-            issued_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "clock".to_owned())?
-                .as_secs() as i64,
-        };
-        let signature = self
-            .signing_key()?
-            .sign(&request)
-            .map_err(|error| error.to_string())?;
-        let signed = SignedRedeemRequest { request, signature };
-        self.request("POST", "/agent/redeem", Some(json!(signed)), true)
-    }
 }
 
 fn read_state(dir: &Path) -> Option<Value> {
@@ -535,16 +488,6 @@ fn tools() -> Value {
             "unlock",
             "Unlock the vault using this agent's ML-KEM-768 unlock-group wrap.",
             json!({"type":"object","properties":{"group_id":{"type":"string"}},"additionalProperties":false})
-        ),
-        tool(
-            "request_credential",
-            "Request a one-use grant for redeem mode. Use ssh_exec or proxy_request for brokered modes.",
-            json!({"type":"object","properties":{"item_id":{"type":"string"},"purpose":{"type":"string"},"ttl_s":{"type":"integer"}},"required":["item_id"],"additionalProperties":false})
-        ),
-        tool(
-            "redeem_credential",
-            "Redeem an active grant and return the secret.",
-            json!({"type":"object","properties":{"grant_id":{"type":"string"}},"required":["grant_id"],"additionalProperties":false})
         ),
         tool(
             "ssh_exec",
@@ -681,10 +624,8 @@ fn main() {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                     ),
-                    "request_credential" => broker.request_credential(&arguments),
                     "ssh_exec" => broker.ssh_exec(&arguments),
                     "proxy_request" => broker.proxy_request(&arguments),
-                    "redeem_credential" => broker.redeem_credential(&arguments),
                     other => Err(format!("unknown tool {other}")),
                 };
                 response(id, tool_result(value))
@@ -710,6 +651,8 @@ mod tests {
         assert!(names.contains(&"proxy_request".to_owned()));
         assert!(names.contains(&"ssh_exec".to_owned()));
         assert!(names.contains(&"list_credentials".to_owned()));
-        assert_eq!(names.len(), 9);
+        assert!(!names.contains(&"request_credential".to_owned()));
+        assert!(!names.contains(&"redeem_credential".to_owned()));
+        assert_eq!(names.len(), 7);
     }
 }

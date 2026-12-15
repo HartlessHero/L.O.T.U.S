@@ -816,13 +816,7 @@
 
       <label class="inline"><input id="group-unlock" type="checkbox"> Allow members to unlock the vault</label>
       <p class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
-      <label for="group-access-mode">Credential disclosure</label>
-      <select id="group-access-mode">
-        <option value="brokered">Brokered Use — agents use credentials without receiving them</option>
-        <option value="plaintext">Plaintext Reveal — agents may receive the raw secret</option>
-        <option value="inherit">Inherit existing rule settings</option>
-      </select>
-      <p class="field-hint">Brokered is the default. Plaintext is an explicit exception and is still limited to credentials whose rule permits redemption. Inherit preserves each existing rule and is used by legacy groups.</p>
+      <p class="field-hint">Agents use credentials through the proxy or SSH executor; raw secrets are not exposed.</p>
       <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group and aligns each credential to the group's targets; removing a member does not revoke access already granted.</p>
       <div class="agent-schedule-editor">
         <div class="section-head">
@@ -1039,13 +1033,7 @@
           <p class="muted">Inherit from groups or set an individual override.</p>
         </div>
       </div>
-      <label for="agent-access-mode">Credential disclosure</label>
-      <select id="agent-access-mode">
-        <option value="inherit">Inherit from groups</option>
-        <option value="brokered">Brokered Use</option>
-        <option value="plaintext">Plaintext Reveal</option>
-      </select>
-      <p class="field-hint">Brokered lets the agent use credentials without receiving them. Plaintext only applies where a credential rule already permits redemption. An individual override outranks group defaults.</p>
+      <p class="field-hint">Agents use credentials through the proxy or SSH executor and never receive the raw secret.</p>
       <label for="agent-unlock-mode">Vault unlock</label>
       <select id="agent-unlock-mode">
         <option value="inherit">Inherit from groups</option>
@@ -1082,8 +1070,7 @@
           <select id="agent-direct-select"></select>
           <button id="agent-direct-add" type="button">Grant</button>
         </div>
-        <label class="inline"><input id="agent-direct-plaintext" type="checkbox"> Allow plaintext redemption</label>
-        <p class="field-hint">Off by default. Brokered access works through the proxy or SSH executor; plaintext lets this agent receive the raw secret.</p>
+        <p class="field-hint">Direct access is brokered through the proxy or SSH executor; the agent never receives the secret.</p>
       </div>
     </div>
   </aside>

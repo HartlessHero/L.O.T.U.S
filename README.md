@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.18.10, pre-release.** The suite contains 159 tests; formatting and
+**Status: v0.19.0, pre-release.** The suite contains 156 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -46,8 +46,8 @@ audit, and the off-host audit anchor is still an open design decision.
   there is no approval queue and no per-agent policy form.
 - **Editable agent access.** Selecting an agent in Environment opens its access
   sheet, where direct credentials can be granted or removed in place.
-- **One-use grants.** An authorized agent asks for a credential, receives a
-  short-lived grant, redeems it once, and gets only that secret.
+- **One-use use grants.** An authorized agent asks for a short-lived grant, then
+  exercises it through `ssh_exec` or `proxy_request`; the secret stays in the daemon.
 - **Brokered SSH.** An SSH or password credential is aligned to an IP/subnet or domain asset.
   The agent receives command output only; `lotus-exec` holds the key or password
   and opens the connection. It requires the separate executor service.
@@ -67,9 +67,9 @@ audit, and the off-host audit anchor is still an open design decision.
   without ever receiving the passphrase.
 - **MCP-native brokering.** `lotus-mcp` is a local stdio MCP server that owns the
   agent's private keys. An MCP client calls `enroll`, `unlock`,
-  `list_credentials`, `request_credential`, `redeem_credential`, `ssh_exec` and
-  `proxy_request`; key material stays inside the broker process.
-- **A tamper-evident local audit trail.** Every request, denial, issue, redeem,
+  `list_credentials`, `ssh_exec` and `proxy_request`; key material stays inside
+  the broker process and credential secrets never leave the daemon.
+- **A tamper-evident local audit trail.** Every request, denial, issue, use,
   enrollment, and revocation is appended to a hash-chained, signed, encrypted
   audit log before the action takes effect. The local chain is not a substitute
   for an off-host anchor; that work is still open.
@@ -163,7 +163,7 @@ mcp_servers:
     connect_timeout: 20
 ```
 
-The broker exposes nine tools:
+The broker exposes seven tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -172,8 +172,6 @@ The broker exposes nine tools:
 | `whoami` | Confirm the enrolled agent identity |
 | `list_credentials` | List metadata for credentials this agent may request |
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
-| `request_credential` | Ask for a one-use grant for an item |
-| `redeem_credential` | Redeem the grant and return the secret once |
 | `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password |
 | `proxy_request` | Make an HTTP request without receiving the token. An explicit route is used when present; otherwise the broker builds an ephemeral route from the credential's effective asset alignment. |
 

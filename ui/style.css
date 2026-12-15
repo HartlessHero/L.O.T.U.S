@@ -497,7 +497,6 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .state-badge.time.active .tree-icon { stroke: var(--gold); }
 .state-badge.unlock.active .tree-icon { stroke: var(--green); }
 .state-badge.brokered.active .tree-icon { stroke: #6fb3e8; }
-.state-badge.plaintext.active .tree-icon { stroke: var(--danger); }
 .agent-name .tree-icon { margin-left: 0.25rem; vertical-align: -0.1em; }
 .env-card-title .tree-icon { margin-left: auto; }
 .env-card-title .time-icon { margin-left: 0.25rem; }
