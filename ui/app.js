@@ -2337,7 +2337,11 @@ function transferItem(kind, id, label, selected) {
   hint.textContent = selected ? "Remove" : "Add";
   item.append(text, hint);
   item.addEventListener("click", () => {
-    const target = kind === "items" ? groupDraftItems : groupDraftAgents;
+    const target = kind === "items"
+      ? groupDraftItems
+      : kind === "credentialgroups"
+        ? groupDraftCredentialGroups
+        : groupDraftAgents;
     if (target.has(id)) target.delete(id);
     else target.add(id);
     renderGroups();
@@ -2822,11 +2826,33 @@ function groupTreeRoot(group) {
   const agentNodes = agents.map((agent) =>
     treeNode(agent.name, "agent", [], agent.status, agentCanUnlock(agent.id) ? "unlock" : ""),
   );
-  const itemNodes = items.map((item) =>
-    treeNode(item.name || item.id, itemTypeLabel(item.type), [
-      treeNode(hostForItem(item), "host"),
-    ]),
-  );
+  const itemNode = (item) => treeNode(item.name || item.id, itemTypeLabel(item.type), [
+    treeNode(hostForItem(item), "host"),
+  ]);
+  const credentialGroups = state.credentialGroups
+    .map((credentialGroup) => ({
+      credentialGroup,
+      members: credentialGroup.item_ids
+        .map((id) => itemById(id))
+        .filter((item) => item && group.item_ids.includes(item.id)),
+    }))
+    .filter((entry) => entry.members.length > 0);
+  const groupedItemIds = new Set(credentialGroups.flatMap((entry) => entry.members.map((item) => item.id)));
+  const ungroupedItems = items.filter((item) => !groupedItemIds.has(item.id));
+  const itemNodes = [
+    ...credentialGroups.map(({ credentialGroup, members }) => treeNode(
+      credentialGroup.name,
+      "credential group",
+      members.map(itemNode),
+    )),
+    ...(ungroupedItems.length
+      ? [treeNode(
+        credentialGroups.length ? `Ungrouped (${ungroupedItems.length})` : `Credentials (${ungroupedItems.length})`,
+        "branch",
+        ungroupedItems.map(itemNode),
+      )]
+      : []),
+  ];
   const directAssetNodes = (group.asset_ids || [])
     .map((id) => assetById(id))
     .filter(Boolean)
@@ -3408,6 +3434,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     group: "G",
     agent: "A",
     credential: "C",
+    credentialgroup: "CG",
     credentials: "C",
     host: "H",
     asset: "T",
@@ -3566,8 +3593,8 @@ function credentialUsesAsset(item, assetId) {
   );
 }
 
-function focusAssetItem(asset, groupId) {
-  const item = focusNode(
+function focusAssetItem(asset) {
+  return focusNode(
     "asset",
     asset.id,
     asset.name,
@@ -3575,32 +3602,58 @@ function focusAssetItem(asset, groupId) {
     assetKindLabel(asset.kind),
     { movable: false },
   );
-  const credentials = groupById(groupId)?.item_ids
-    .map((id) => itemById(id))
-    .filter(Boolean)
-    .filter((entry) => credentialUsesAsset(entry, asset.id)) || [];
-  if (credentials.length) {
-    const children = focusList(`focus:asset:${groupId}:${asset.id}`);
-    credentials.forEach((entry) => children.append(focusCredentialItem(entry).li));
-    attachFocusChildren(item.li, item.node, children);
-  }
-  return item;
 }
 
-function focusGroupCredentials(group, items) {
+function focusGroupCredentials(group, items, label = "Credentials", key = String(group.id)) {
   const { li, node } = focusNode(
     "credentials",
-    `credentials:${group.id}`,
-    "Credentials",
+    `credentials:${key}`,
+    label,
     `${plural(items.length, "credential", "credentials")} owned by this group`,
     "",
     { movable: false, selectKind: "group", selectId: group.id },
   );
-  const children = focusList(`focus:group:${group.id}:credentials`);
-  focusOrdered(`focus:group:${group.id}:credentials`, items, (item) => item.id)
+  const children = focusList(`focus:group:${key}:credentials`);
+  focusOrdered(`focus:group:${key}:credentials`, items, (item) => item.id)
     .forEach((item) => children.append(focusCredentialItem(item).li));
   attachFocusChildren(li, node, children);
   return { li, node };
+}
+
+function appendGroupCredentialGroups(group, items, parent, key) {
+  const entries = state.credentialGroups
+    .map((credentialGroup) => ({
+      credentialGroup,
+      members: credentialGroup.item_ids
+        .map((id) => itemById(id))
+        .filter((item) => item && group.item_ids.includes(item.id)),
+    }))
+    .filter((entry) => entry.members.length > 0);
+  const grouped = new Set(entries.flatMap((entry) => entry.members.map((item) => item.id)));
+  for (const { credentialGroup, members } of entries) {
+    const node = focusNode(
+      "credentialgroup",
+      `${key}:credentialgroup:${credentialGroup.id}`,
+      credentialGroup.name,
+      `${plural(members.length, "credential", "credentials")} · credential group`,
+      "credential group",
+      { movable: false, selectKind: "group", selectId: group.id },
+    );
+    const children = focusList(`focus:${key}:credentialgroup:${credentialGroup.id}`);
+    focusOrdered(`focus:${key}:credentialgroup:${credentialGroup.id}`, members, (item) => item.id)
+      .forEach((item) => children.append(focusCredentialItem(item).li));
+    attachFocusChildren(node.li, node.node, children);
+    parent.append(node.li);
+  }
+  const ungrouped = items.filter((item) => !grouped.has(item.id));
+  if (ungrouped.length) {
+    parent.append(focusGroupCredentials(
+      group,
+      ungrouped,
+      entries.length ? "Ungrouped credentials" : "Credentials",
+      `${key}:ungrouped`,
+    ).li);
+  }
 }
 
 function focusGroupItem(group) {
@@ -3620,15 +3673,9 @@ function focusGroupItem(group) {
   focusOrdered(`focus:group:${group.id}`, agents, (agent) => agent.id)
     .forEach((agent) => children.append(focusAgentItem(agent, "group").li));
 
-  const linkedItemIds = new Set();
   const assetNodes = [];
   for (const asset of directAssets) {
-    const assetNode = focusAssetItem(asset, group.id);
-    assetNodes.push(assetNode);
-    for (const itemId of group.item_ids) {
-      const item = itemById(itemId);
-      if (item && credentialUsesAsset(item, asset.id)) linkedItemIds.add(itemId);
-    }
+    assetNodes.push(focusAssetItem(asset));
   }
   for (const assetGroup of assetGroups) {
     const branch = focusNode(
@@ -3643,11 +3690,7 @@ function focusGroupItem(group) {
     for (const assetId of assetGroup.asset_ids) {
       const asset = assetById(assetId);
       if (!asset) continue;
-      inner.append(focusAssetItem(asset, group.id).li);
-      for (const itemId of group.item_ids) {
-        const item = itemById(itemId);
-        if (item && credentialUsesAsset(item, asset.id)) linkedItemIds.add(itemId);
-      }
+      inner.append(focusAssetItem(asset).li);
     }
     if (inner.children.length) attachFocusChildren(branch.li, branch.node, inner);
     assetNodes.push(branch);
@@ -3666,8 +3709,7 @@ function focusGroupItem(group) {
     attachFocusChildren(assetsBranch.li, assetsBranch.node, inner);
     children.append(assetsBranch.li);
   }
-  const unlinked = items.filter((item) => !linkedItemIds.has(item.id));
-  if (unlinked.length) children.append(focusGroupCredentials(group, unlinked).li);
+  appendGroupCredentialGroups(group, items, children, `group:${group.id}`);
   if (children.children.length) attachFocusChildren(li, node, children);
   return { li, node };
 }
@@ -4006,8 +4048,7 @@ function focusGroupScopedItem(group, scope) {
         { unlockIcon: agentCanUnlock(agent.id) },
       ).li));
   } else if (scope === "credentials") {
-    focusOrdered(children.dataset.scope, items, (item) => item.id)
-      .forEach((item) => children.append(focusCredentialItem(item).li));
+    appendGroupCredentialGroups(group, items, children, `scope:credentials:${group.id}`);
   } else {
     assets.forEach((asset) => children.append(focusNode(
       "asset",
@@ -4196,8 +4237,12 @@ function setupDropTargets() {
       const data = event.dataTransfer.getData("text/plain").split(":");
       if (data.length !== 2) return;
       const [kind, id] = data;
-      if (kind !== "items" && kind !== "agents") return;
-      const target = kind === "items" ? groupDraftItems : groupDraftAgents;
+      if (kind !== "items" && kind !== "agents" && kind !== "credentialgroups") return;
+      const target = kind === "items"
+        ? groupDraftItems
+        : kind === "credentialgroups"
+          ? groupDraftCredentialGroups
+          : groupDraftAgents;
       if (list.dataset.drop === `${kind}-add`) target.add(id);
       if (list.dataset.drop === `${kind}-remove`) target.delete(id);
       renderGroups();
@@ -4225,15 +4270,23 @@ function renderGroups() {
     el("group-item-search").value,
   );
   fillSelectedList(selectedItems, "items", groupDraftItems, state.items, itemName);
-  checkList(
-    el("group-credential-groups"),
-    state.credentialGroups.map((group) => ({
-      value: group.id,
-      label: `${group.name} · ${plural(group.item_ids.length, "credential", "credentials")}`,
-    })),
+  fillTransferList(
+    el("group-credential-groups-available"),
+    "credentialgroups",
     groupDraftCredentialGroups,
-    "group-credential-groups",
+    state.credentialGroups,
+    (group) => `${group.name} · ${plural(group.item_ids.length, "credential", "credentials")}`,
+    el("group-credential-group-search").value,
   );
+  fillSelectedList(
+    el("group-credential-groups-selected"),
+    "credentialgroups",
+    groupDraftCredentialGroups,
+    state.credentialGroups,
+    (group) => `${group.name} · ${plural(group.item_ids.length, "credential", "credentials")}`,
+  );
+  el("group-credential-group-count").textContent = `${state.credentialGroups.length} total · ${groupDraftCredentialGroups.size} assigned`;
+  el("group-credential-group-selected-count").textContent = `${groupDraftCredentialGroups.size} selected`;
   fillTransferList(
     availableAgents,
     "agents",
@@ -4250,37 +4303,37 @@ function renderGroups() {
     `${selectableAgents.length} total · ${groupDraftAgents.size} assigned`;
   el("group-agent-selected-count").textContent = `${groupDraftAgents.size} selected`;
 
-  const targetEntries = [
-    ...state.assets.map((asset) => ({
-      kind: "asset",
-      id: asset.id,
-      label: assetLabel(asset),
-    })),
-    ...state.assetGroups.map((group) => ({
-      kind: "assetgroup",
-      id: group.id,
-      label: `${group.name} · asset group · ${plural(group.asset_ids.length, "asset", "assets")}`,
-    })),
-  ];
-  const selectedTargetCount = groupDraftAssets.size + groupDraftAssetGroups.size;
+  const assetEntries = state.assets.map((asset) => ({
+    kind: "asset",
+    id: asset.id,
+    label: assetLabel(asset),
+  }));
+  const assetGroupEntries = state.assetGroups.map((group) => ({
+    kind: "assetgroup",
+    id: group.id,
+    label: `${group.name} · ${plural(group.asset_ids.length, "asset", "assets")}`,
+  }));
   fillAssetTransferList(
     el("group-assets-available"),
-    new Set([...groupDraftAssets, ...groupDraftAssetGroups]),
-    targetEntries,
+    groupDraftAssets,
+    assetEntries,
     el("group-asset-search").value,
   );
-  const selectedEntries = targetEntries.filter(
-    (entry) =>
-      (entry.kind === "asset" && groupDraftAssets.has(entry.id)) ||
-      (entry.kind === "assetgroup" && groupDraftAssetGroups.has(entry.id)),
+  const selectedAssets = assetEntries.filter((entry) => groupDraftAssets.has(entry.id));
+  fillAssetSelectedList(el("group-assets-selected"), groupDraftAssets, selectedAssets);
+  el("group-asset-count").textContent = `${assetEntries.length} total · ${groupDraftAssets.size} assigned`;
+  el("group-asset-selected-count").textContent = `${groupDraftAssets.size} selected`;
+
+  fillAssetTransferList(
+    el("group-asset-groups-available"),
+    groupDraftAssetGroups,
+    assetGroupEntries,
+    el("group-asset-group-search").value,
   );
-  fillAssetSelectedList(
-    el("group-assets-selected"),
-    new Set(selectedEntries.map((entry) => entry.id)),
-    selectedEntries,
-  );
-  el("group-asset-count").textContent = `${targetEntries.length} total · ${selectedTargetCount} assigned`;
-  el("group-asset-selected-count").textContent = `${selectedTargetCount} selected`;
+  const selectedAssetGroups = assetGroupEntries.filter((entry) => groupDraftAssetGroups.has(entry.id));
+  fillAssetSelectedList(el("group-asset-groups-selected"), groupDraftAssetGroups, selectedAssetGroups);
+  el("group-asset-group-count").textContent = `${assetGroupEntries.length} total · ${groupDraftAssetGroups.size} assigned`;
+  el("group-asset-group-selected-count").textContent = `${groupDraftAssetGroups.size} selected`;
 
   const list = el("group-list");
   list.textContent = "";
@@ -4653,7 +4706,13 @@ function beginGroupEdit(id, opener = null) {
   groupDraftAgents = new Set(group.agent_ids);
   groupDraftAssets = new Set(group.asset_ids || []);
   groupDraftAssetGroups = new Set(group.asset_group_ids || []);
-  groupDraftCredentialGroups = new Set();
+  groupDraftCredentialGroups = new Set(
+    state.credentialGroups
+      .filter((credentialGroup) =>
+        credentialGroup.item_ids.length > 0
+        && credentialGroup.item_ids.every((id) => group.item_ids.includes(id)))
+      .map((credentialGroup) => credentialGroup.id),
+  );
   state.selectedEnvironment = { kind: "group", id };
   el("group-name").value = group.name;
   el("group-unlock").checked = Boolean(group.can_unlock);
@@ -6600,13 +6659,8 @@ document.addEventListener("keydown", (event) => {
 el("group-item-search").addEventListener("input", renderGroups);
 el("group-agent-search").addEventListener("input", renderGroups);
 el("group-asset-search").addEventListener("input", renderGroups);
-el("group-credential-groups").addEventListener("change", (event) => {
-  const input = event.target.closest("input[type=checkbox]");
-  if (!input) return;
-  if (input.checked) groupDraftCredentialGroups.add(input.value);
-  else groupDraftCredentialGroups.delete(input.value);
-  renderGroups();
-});
+el("group-asset-group-search").addEventListener("input", renderGroups);
+el("group-credential-group-search").addEventListener("input", renderGroups);
 
 el("group-schedule-edit").addEventListener("click", () => {
   if (editingGroup) beginGroupSchedule(editingGroup);

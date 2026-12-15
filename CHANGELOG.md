@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.4 — 2026-12-15
+
+- Reorder the Environment group branch as **agents → assets → credentials**, so the tree reads who acts, where, then with what.
+- Show credential groups inside Environment: each group’s **Credentials** branch now holds credential groups, with their member credentials nested underneath. Ungrouped credentials keep their own branch. The group edit access tree uses the same shape.
+- Rework the group editor: Credential groups use the same searchable Add/Remove transfer list as Credentials, and targets split into separate **Assets** and **Asset groups** sections.
+
 ## 0.25.3 — 2026-12-15
 
 - Agents is now an inventory tree like Credentials and Assets: access groups are the branches, agents are the leaves, and the inspector carries lifecycle actions plus a link into Environment.

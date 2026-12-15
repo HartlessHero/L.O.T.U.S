@@ -853,6 +853,12 @@ body.sheet-open { overflow: hidden; }
 .env-focus-group > .env-focus-node { border-left-color: var(--gold); }
 .env-focus-group > .env-focus-node .env-focus-title strong { color: var(--gold); }
 .env-focus-group > .env-focus-node .env-focus-mark { color: var(--gold); background: transparent; border-color: rgba(214, 168, 79, 0.5); }
+.env-focus-credentialgroup > .env-focus-node { border-left-color: #76b9e8; }
+.env-focus-credentialgroup > .env-focus-node .env-focus-mark {
+  color: #76b9e8;
+  background: rgba(118, 185, 232, 0.12);
+  border-color: rgba(118, 185, 232, 0.35);
+}
 .env-focus-agent > .env-focus-node { border-left-color: #76b9e8; }
 .env-focus-credential > .env-focus-node { border-left-color: var(--gold); }
 .env-focus-credentials > .env-focus-node {

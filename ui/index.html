@@ -933,8 +933,20 @@
         </section>
       </div>
 
-      <label>Credential groups</label>
-      <div id="group-credential-groups" class="check-list"></div>
+      <div class="transfer-grid single">
+        <section class="transfer-column">
+          <div class="transfer-head"><span>Credential groups</span><span id="group-credential-group-count" class="count"></span></div>
+          <input id="group-credential-group-search" class="filter" type="search" placeholder="Filter credential groups" aria-label="Filter credential groups">
+          <ul id="group-credential-groups-available" class="transfer-list" data-drop="credentialgroups-remove"></ul>
+          <p class="field-hint">Shows every credential group. Click Add or Remove to change membership.</p>
+        </section>
+        <section class="transfer-column" hidden>
+          <div class="transfer-head"><span>Credential groups in this environment</span><span id="group-credential-group-selected-count" class="count"></span></div>
+          <div class="filter-spacer" aria-hidden="true"></div>
+          <ul id="group-credential-groups-selected" class="transfer-list selected-list" data-drop="credentialgroups-add"></ul>
+          <p class="field-hint">Click a credential group here to remove it.</p>
+        </section>
+      </div>
       <p class="field-hint">Adding a credential group adds its current members to this environment. The group is a shortcut, not a stored permission; re-save after changing the group.</p>
 
       <div class="transfer-grid single">
@@ -954,16 +966,31 @@
 
       <div class="transfer-grid single">
         <section class="transfer-column">
-          <div class="transfer-head"><span>Targets &amp; groups</span><span id="group-asset-count" class="count"></span></div>
-          <input id="group-asset-search" class="filter" type="search" placeholder="Filter targets and groups" aria-label="Filter targets and groups">
+          <div class="transfer-head"><span>Assets</span><span id="group-asset-count" class="count"></span></div>
+          <input id="group-asset-search" class="filter" type="search" placeholder="Filter assets" aria-label="Filter assets">
           <ul id="group-assets-available" class="transfer-list" data-drop="assets-remove"></ul>
-          <p class="field-hint">Shows every target and asset group. Click Add or Remove. Gold rows are asset groups.</p>
+          <p class="field-hint">Shows every asset. Click Add or Remove.</p>
         </section>
         <section class="transfer-column" hidden>
-          <div class="transfer-head"><span>Authorized targets</span><span id="group-asset-selected-count" class="count"></span></div>
+          <div class="transfer-head"><span>Authorized assets</span><span id="group-asset-selected-count" class="count"></span></div>
           <div class="filter-spacer" aria-hidden="true"></div>
           <ul id="group-assets-selected" class="transfer-list selected-list" data-drop="assets-add"></ul>
-          <p class="field-hint">Click a target here to remove it.</p>
+          <p class="field-hint">Click an asset here to remove it.</p>
+        </section>
+      </div>
+
+      <div class="transfer-grid single">
+        <section class="transfer-column">
+          <div class="transfer-head"><span>Asset groups</span><span id="group-asset-group-count" class="count"></span></div>
+          <input id="group-asset-group-search" class="filter" type="search" placeholder="Filter asset groups" aria-label="Filter asset groups">
+          <ul id="group-asset-groups-available" class="transfer-list" data-drop="assetgroups-remove"></ul>
+          <p class="field-hint">Shows every asset group. Click Add or Remove.</p>
+        </section>
+        <section class="transfer-column" hidden>
+          <div class="transfer-head"><span>Authorized asset groups</span><span id="group-asset-group-selected-count" class="count"></span></div>
+          <div class="filter-spacer" aria-hidden="true"></div>
+          <ul id="group-asset-groups-selected" class="transfer-list selected-list" data-drop="assetgroups-add"></ul>
+          <p class="field-hint">Click an asset group here to remove it.</p>
         </section>
       </div>
 
