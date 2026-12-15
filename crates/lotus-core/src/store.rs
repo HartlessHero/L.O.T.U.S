@@ -800,6 +800,7 @@ pub enum ProposalStatus {
     Rejected,
     Withdrawn,
     Failed,
+    Deleted,
 }
 
 impl ProposalStatus {
@@ -810,6 +811,7 @@ impl ProposalStatus {
             Self::Rejected => "rejected",
             Self::Withdrawn => "withdrawn",
             Self::Failed => "failed",
+            Self::Deleted => "deleted",
         }
     }
 
@@ -820,6 +822,7 @@ impl ProposalStatus {
             "rejected" => Ok(Self::Rejected),
             "withdrawn" => Ok(Self::Withdrawn),
             "failed" => Ok(Self::Failed),
+            "deleted" => Ok(Self::Deleted),
             _ => Err(StoreError::Corrupt("proposal status")),
         }
     }
@@ -1502,13 +1505,17 @@ impl Store {
         Ok(())
     }
 
-    /// Delete a proposal regardless of its status. The proposal row contains
-    /// only its encrypted document and lifecycle metadata; deleting it never
-    /// changes the credential or asset it may have proposed.
+    /// Mark a proposal deleted regardless of its status. The row and its
+    /// encrypted payload stay for the GUI's Deleted section, but the proposal is
+    /// no longer pending and deleting it never changes the credential or asset
+    /// it may have proposed. A decided proposal keeps its original decision
+    /// metadata and any applied change.
     pub fn delete_proposal(&self, id: &str) -> Result<(), StoreError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM proposals WHERE id = ?1", params![id])?;
+        let now = now_rfc3339()?;
+        let changed = self.conn.execute(
+            "UPDATE proposals SET status = 'deleted', updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
         if changed == 0 {
             return Err(StoreError::NotFound);
         }

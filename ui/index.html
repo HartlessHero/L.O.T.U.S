@@ -432,6 +432,11 @@
                   <span id="proposal-count" class="count"></span>
                 </div>
               </div>
+              <nav class="proposal-filters" role="tablist" aria-label="Proposal status">
+                <button class="proposal-filter" type="button" role="tab" data-proposal-filter="pending" aria-selected="true">Proposed <span id="proposal-proposed-count" class="count">0</span></button>
+                <button class="proposal-filter" type="button" role="tab" data-proposal-filter="approved" aria-selected="false">Approved <span id="proposal-approved-count" class="count">0</span></button>
+                <button class="proposal-filter" type="button" role="tab" data-proposal-filter="deleted" aria-selected="false" title="Deleted, rejected, withdrawn, or failed proposals">Deleted <span id="proposal-deleted-count" class="count">0</span></button>
+              </nav>
               <div id="proposal-bulk" class="proposal-bulk" hidden>
                 <span id="proposal-selected-count" class="muted"></span>
                 <button id="proposal-bulk-approve" type="button">Approve selected</button>

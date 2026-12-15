@@ -1008,8 +1008,25 @@ body.sheet-open { overflow: hidden; }
 .proposal-detail-card { min-width: 0; }
 .proposal-list { list-style: none; margin: 0.8rem 0 0; padding: 0; display: grid; gap: 0.4rem; }
 .proposal-item { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.45rem; align-items: start; }
+.proposal-item-archived { grid-template-columns: minmax(0, 1fr); }
 .proposal-select { width: auto; flex: none; margin: 0.8rem 0 0 0.15rem; }
 .proposal-list-tools { display: flex; flex-direction: column; align-items: flex-end; gap: 0.35rem; }
+.proposal-filters { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.75rem; }
+.proposal-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0.32rem 0.62rem;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.proposal-filter:hover { border-color: var(--line); color: var(--text); }
+.proposal-filter[aria-selected="true"] { border-color: var(--teal); background: var(--teal-soft); color: var(--text); }
+.proposal-filter .count { font-size: 0.72rem; }
 .proposal-select-all { margin: 0; font-size: 0.78rem; color: var(--muted); }
 .proposal-bulk {
   display: flex;

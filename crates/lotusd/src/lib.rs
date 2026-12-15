@@ -4945,9 +4945,9 @@ async fn reject_proposal(
     Ok(Json(proposal_json(inner, vault, &proposal)).into_response())
 }
 
-/// Delete a proposal from the admin surface. Deletion never applies a pending
-/// change and never rolls back an approved one; it only removes the proposal
-/// record and any encrypted payload it still holds.
+/// Archive a proposal from the admin surface. Deletion never applies a pending
+/// change and never rolls back an approved one; it marks the proposal deleted
+/// and keeps its scrubbed record for the GUI's Deleted section.
 async fn delete_proposal(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4978,6 +4978,7 @@ async fn delete_proposal(
         .store
         .delete_proposal(&id)
         .map_err(|error| internal(&error))?;
+    scrub_proposal_secret(inner, &id).map_err(|error| internal(&error))?;
     Ok(Json(json!({ "deleted": true, "id": id })).into_response())
 }
 
@@ -11376,7 +11377,10 @@ mod tests {
             ))
             .await
             .expect("get deleted approved");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::OK);
+        let deleted = body(response).await;
+        assert_eq!(deleted["status"], "deleted");
+        assert!(deleted["applied_at"].is_string());
     }
 
     #[tokio::test]
@@ -11465,7 +11469,10 @@ mod tests {
             .expect("list");
         let listed = body(response).await;
         assert_eq!(listed["pending"], 0);
-        assert_eq!(listed["proposals"].as_array().expect("proposals").len(), 0);
+        let proposals = listed["proposals"].as_array().expect("proposals");
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0]["id"], proposal_id);
+        assert_eq!(proposals[0]["status"], "deleted");
 
         let response = app
             .clone()
@@ -11476,7 +11483,8 @@ mod tests {
             ))
             .await
             .expect("get deleted");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["status"], "deleted");
 
         let response = app
             .clone()

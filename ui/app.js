@@ -12,6 +12,7 @@ const state = {
   assetGroups: [],
   enrollments: [],
   proposals: [],
+  proposalFilter: "pending",
   seasons: [],
   groupSeasons: [],
   backups: null,
@@ -518,59 +519,110 @@ function renderProposalDetail() {
     }
   }
   const actions = el("proposal-actions");
-  actions.hidden = false;
   const pending = proposal.status === "pending";
+  const canDelete = state.proposalFilter !== "deleted" && proposal.status !== "deleted";
+  actions.hidden = !pending && !canDelete;
   el("proposal-approve").hidden = !pending;
   el("proposal-reject").hidden = !pending;
+  el("proposal-delete").hidden = !canDelete;
   el("proposal-approve").disabled = false;
   el("proposal-reject").disabled = false;
   el("proposal-delete").disabled = false;
 }
 
+function proposalMatchesFilter(proposal, filter = state.proposalFilter) {
+  if (filter === "pending") return proposal.status === "pending";
+  if (filter === "approved") return proposal.status === "approved";
+  return ["deleted", "rejected", "withdrawn", "failed"].includes(proposal.status);
+}
+
+function visibleProposals() {
+  return state.proposals.filter((proposal) => proposalMatchesFilter(proposal));
+}
+
+function proposalCounts() {
+  return {
+    pending: state.proposals.filter((proposal) => proposalMatchesFilter(proposal, "pending")).length,
+    approved: state.proposals.filter((proposal) => proposalMatchesFilter(proposal, "approved")).length,
+    deleted: state.proposals.filter((proposal) => proposalMatchesFilter(proposal, "deleted")).length,
+  };
+}
+
+function setProposalFilter(filter) {
+  if (!["pending", "approved", "deleted"].includes(filter)) return;
+  state.proposalFilter = filter;
+  selectedProposalIds.clear();
+  selectedProposalId = null;
+  renderProposals();
+}
+
 function syncProposalSelection() {
-  const total = state.proposals.length;
-  const selected = state.proposals.filter((proposal) => selectedProposalIds.has(proposal.id)).length;
+  const visible = visibleProposals();
+  const selectable = state.proposalFilter !== "deleted";
+  const selected = visible.filter((proposal) => selectedProposalIds.has(proposal.id)).length;
   const selectAll = el("proposal-select-all");
   if (selectAll) {
-    selectAll.disabled = total === 0;
-    selectAll.checked = total > 0 && selected === total;
-    selectAll.indeterminate = selected > 0 && selected < total;
+    selectAll.disabled = !selectable || visible.length === 0;
+    selectAll.checked = selectable && visible.length > 0 && selected === visible.length;
+    selectAll.indeterminate = selectable && selected > 0 && selected < visible.length;
+    const label = selectAll.closest("label");
+    if (label) label.hidden = !selectable;
   }
   const bulk = el("proposal-bulk");
-  if (bulk) bulk.hidden = selected === 0;
+  if (bulk) bulk.hidden = !selectable || selected === 0;
   const count = el("proposal-selected-count");
   if (count) count.textContent = `${selected} selected`;
+  const approve = el("proposal-bulk-approve");
+  if (approve) approve.hidden = state.proposalFilter !== "pending";
 }
 
 function renderProposals() {
   const list = el("proposal-list");
   list.textContent = "";
+  const visible = visibleProposals();
+  const visibleIds = new Set(visible.map((proposal) => proposal.id));
   for (const id of [...selectedProposalIds]) {
-    if (!state.proposals.some((proposal) => proposal.id === id)) selectedProposalIds.delete(id);
+    if (!visibleIds.has(id)) selectedProposalIds.delete(id);
   }
-  const pending = state.proposals.filter((proposal) => proposal.status === "pending");
-  el("proposal-count").textContent = `${pending.length} pending`;
-  el("proposal-empty").hidden = state.proposals.length > 0;
-  if (selectedProposalId && !state.proposals.some((proposal) => proposal.id === selectedProposalId)) {
+  const counts = proposalCounts();
+  el("proposal-proposed-count").textContent = String(counts.pending);
+  el("proposal-approved-count").textContent = String(counts.approved);
+  el("proposal-deleted-count").textContent = String(counts.deleted);
+  el("proposal-count").textContent = `${counts.pending} pending`;
+  for (const button of document.querySelectorAll("[data-proposal-filter]")) {
+    button.setAttribute("aria-selected", button.dataset.proposalFilter === state.proposalFilter ? "true" : "false");
+  }
+  const emptyText = {
+    pending: "No proposals waiting.",
+    approved: "No approved proposals.",
+    deleted: "No deleted proposals.",
+  }[state.proposalFilter];
+  el("proposal-empty").textContent = emptyText;
+  el("proposal-empty").hidden = visible.length > 0;
+  if (selectedProposalId && !visibleIds.has(selectedProposalId)) {
     selectedProposalId = null;
   }
-  if (!selectedProposalId && state.proposals.length) {
-    selectedProposalId = state.proposals[0].id;
+  if (!selectedProposalId && visible.length) {
+    selectedProposalId = visible[0].id;
   }
-  for (const proposal of state.proposals) {
+  const selectable = state.proposalFilter !== "deleted";
+  for (const proposal of visible) {
     const item = document.createElement("li");
-    item.className = "proposal-item";
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.className = "proposal-select";
-    checkbox.checked = selectedProposalIds.has(proposal.id);
-    checkbox.setAttribute("aria-label", `Select ${proposal.title || "proposal"}`);
-    checkbox.addEventListener("click", (event) => event.stopPropagation());
-    checkbox.addEventListener("change", () => {
-      if (checkbox.checked) selectedProposalIds.add(proposal.id);
-      else selectedProposalIds.delete(proposal.id);
-      syncProposalSelection();
-    });
+    item.className = selectable ? "proposal-item" : "proposal-item proposal-item-archived";
+    if (selectable) {
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "proposal-select";
+      checkbox.checked = selectedProposalIds.has(proposal.id);
+      checkbox.setAttribute("aria-label", `Select ${proposal.title || "proposal"}`);
+      checkbox.addEventListener("click", (event) => event.stopPropagation());
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) selectedProposalIds.add(proposal.id);
+        else selectedProposalIds.delete(proposal.id);
+        syncProposalSelection();
+      });
+      item.append(checkbox);
+    }
     const button = document.createElement("button");
     button.type = "button";
     button.className = "proposal-row";
@@ -586,7 +638,7 @@ function renderProposals() {
       selectedProposalId = proposal.id;
       renderProposals();
     });
-    item.append(checkbox, button);
+    item.append(button);
     list.append(item);
   }
   syncProposalSelection();
@@ -747,10 +799,13 @@ async function deleteProposal() {
 el("proposal-approve").addEventListener("click", () => decideProposal("approve"));
 el("proposal-reject").addEventListener("click", () => decideProposal("reject"));
 el("proposal-delete").addEventListener("click", deleteProposal);
+for (const button of document.querySelectorAll("[data-proposal-filter]")) {
+  button.addEventListener("click", () => setProposalFilter(button.dataset.proposalFilter));
+}
 el("proposal-select-all").addEventListener("change", (event) => {
   selectedProposalIds.clear();
   if (event.target.checked) {
-    for (const proposal of state.proposals) selectedProposalIds.add(proposal.id);
+    for (const proposal of visibleProposals()) selectedProposalIds.add(proposal.id);
   }
   renderProposals();
 });

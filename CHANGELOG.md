@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.23.0 — 2026-12-15
+
+- Split proposals into **Proposed**, **Approved**, and **Deleted** sections, with Proposed selected by default and per-section counts.
+- Admin delete now archives a proposal as `deleted` instead of removing the row, so the Deleted section is durable; rejected, withdrawn, and failed proposals also live there for review. Deleted is read-only.
+- Scrubbing a deleted proposal removes any staged secret before it appears in the archive.
 ## 0.22.1 — 2026-12-15
 
 - Mask proposal secrets as `***` in the GUI diff; the server continues to return only the `set`/`replace` marker, never the value.
