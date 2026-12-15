@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.25.5 — 2026-12-15
+
+- Rebuild Environment as three relationship views: **Agents**, **Assets**, and **Credentials**.
+- Agents is the default view: agent groups contain agents, and each agent expands to its asset groups/assets plus its credential groups/credentials.
+- Assets shows asset groups, their assets, and the credential groups/credentials aligned to each asset.
+- Credentials shows credential groups and their credentials, with an ungrouped branch.
+- Remove the combined **All groups** scope and keep every branch fully expanded by default.
+
 ## 0.25.4 — 2026-12-15
 
 - Reorder the Environment group branch as **Agents → Assets → Credentials**, so the tree reads who acts, where, then with what.

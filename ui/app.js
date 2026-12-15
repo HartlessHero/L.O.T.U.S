@@ -56,28 +56,22 @@ let environmentLens = loadEnvironmentLens();
 function loadEnvironmentLens() {
   try {
     const stored = localStorage.getItem(ENV_LENS_KEY);
-    if (stored === "tree" || stored === "groups") return "all";
-    return ["all", "agents", "credentials", "assets"].includes(stored) ? stored : "all";
+    if (stored === "tree" || stored === "groups" || stored === "all") return "agents";
+    return ["agents", "assets", "credentials"].includes(stored) ? stored : "agents";
   } catch {
-    return "all";
+    return "agents";
   }
 }
 
 function setEnvironmentLens(lens) {
-  if (!["all", "agents", "credentials", "assets"].includes(lens)) return;
+  if (!["agents", "assets", "credentials"].includes(lens)) return;
   environmentLens = lens;
   try {
     localStorage.setItem(ENV_LENS_KEY, lens);
   } catch {
     // Storage can be disabled; the lens still applies for this session.
   }
-  const first = {
-    all: state.groups[0] && { kind: "group", id: state.groups[0].id },
-    agents: state.agents[0] && { kind: "agent", id: state.agents[0].id },
-    credentials: state.items[0] && { kind: "credential", id: state.items[0].id },
-    assets: state.assets[0] && { kind: "asset", id: state.assets[0].id },
-  }[lens];
-  state.selectedEnvironment = first || null;
+  state.selectedEnvironment = environmentSelectionForLens(lens);
   renderEnvironmentFocus();
 }
 
@@ -3866,9 +3860,9 @@ function renderEnvironmentFocusInspector() {
 
   el("env-focus-title").textContent = title;
   el("env-focus-kind").textContent = kind === "none"
-    ? (environmentLens === "all" ? "All groups" : environmentLens)
+    ? environmentLens.charAt(0).toUpperCase() + environmentLens.slice(1)
     : kind === "direct" ? "Exceptions"
-      : kind === "group" ? "Access group"
+      : kind === "group" ? (environmentLens === "agents" ? "Agent group" : "Access group")
         : kind === "assetgroup" ? "Asset group"
           : kind === "credentialgroup" ? "Credential group"
             : kind;
@@ -3888,7 +3882,9 @@ function renderEnvironmentFocusInspector() {
 
   if (group) {
     el("env-focus-meta").textContent = `${plural(group.agent_ids.length, "agent", "agents")} · ${plural(group.item_ids.length, "credential", "credentials")}${group.can_unlock ? " · can unlock the vault" : ""}`;
-    el("env-focus-note").textContent = "A named bundle of credentials and agents. Membership is the access boundary.";
+    el("env-focus-note").textContent = environmentLens === "agents"
+      ? "An agent group. Each agent below shows the assets and credentials it can reach."
+      : "A named bundle of credentials and agents. Membership is the access boundary.";
     renderFocusRelated([
       ...group.agent_ids.map((id) => agentById(id)).filter(Boolean).map((entry) => `Agent ${entry.name}`),
       ...group.item_ids.map((id) => itemById(id)).filter(Boolean).map((entry) => entry.name || entry.id),
@@ -4170,45 +4166,302 @@ function focusDirectScope(scope) {
   return { li, node };
 }
 
-function environmentLensRoot() {
-  const roots = {
-    all: () => {
-      const entries = state.groups.map((group) => ({ id: group.id, node: focusGroupItem(group).li }));
-      const direct = focusDirectBranch();
-      if (direct) entries.push({ id: "direct", node: direct.li });
-      return { entries, scope: "focus:root" };
-    },
-    agents: () => {
-      const entries = state.groups.map((group) => ({ id: group.id, node: focusGroupScopedItem(group, "agents").li }));
-      const direct = focusDirectScope("agents");
-      if (direct) entries.push({ id: "direct", node: direct.li });
-      return { entries, scope: "focus:scope:agents" };
-    },
-    credentials: () => {
-      const entries = state.groups.map((group) => ({
-        id: group.id,
-        node: focusGroupScopedItem(group, "credentials").li,
-      }));
-      return { entries, scope: "focus:scope:credentials" };
-    },
-    assets: () => {
-      const entries = state.groups.map((group) => ({
-        id: group.id,
-        node: focusGroupScopedItem(group, "assets").li,
-      }));
-      return { entries, scope: "focus:scope:assets" };
-    },
+function credentialsForAgent(agentId) {
+  const ids = new Set([
+    ...groupsForAgent(agentId).flatMap((group) => group.item_ids),
+    ...directItemsForAgent(agentId),
+  ]);
+  return state.items.filter((item) => ids.has(item.id));
+}
+
+function assetsForAgent(agentId) {
+  const ids = new Set();
+  const add = (assetId) => {
+    if (assetById(assetId)) ids.add(assetId);
   };
-  return roots[environmentLens]();
+  const addGroup = (assetGroupId) => {
+    (assetGroupById(assetGroupId)?.asset_ids || []).forEach(add);
+  };
+  for (const group of groupsForAgent(agentId)) {
+    (group.asset_ids || []).forEach(add);
+    (group.asset_group_ids || []).forEach(addGroup);
+  }
+  for (const item of credentialsForAgent(agentId)) {
+    (item.asset_ids || []).forEach(add);
+    (item.asset_group_ids || []).forEach(addGroup);
+  }
+  return state.assets.filter((asset) => ids.has(asset.id));
+}
+
+function assetGroupsForAssets(assets) {
+  const ids = new Set(assets.map((asset) => asset.id));
+  return state.assetGroups
+    .map((assetGroup) => ({
+      assetGroup,
+      members: assetGroup.asset_ids.map((id) => assetById(id)).filter((asset) => asset && ids.has(asset.id)),
+    }))
+    .filter((entry) => entry.members.length > 0);
+}
+
+function credentialGroupsForItems(items) {
+  const ids = new Set(items.map((item) => item.id));
+  return state.credentialGroups
+    .map((credentialGroup) => ({
+      credentialGroup,
+      members: credentialGroup.item_ids.map((id) => itemById(id)).filter((item) => item && ids.has(item.id)),
+    }))
+    .filter((entry) => entry.members.length > 0);
+}
+
+function appendEnvironmentAssetGroups(parent, assets, key) {
+  const groups = assetGroupsForAssets(assets);
+  const grouped = new Set(groups.flatMap((entry) => entry.members.map((asset) => asset.id)));
+  for (const { assetGroup, members } of groups) {
+    const branch = focusNode(
+      "assetgroup",
+      assetGroup.id,
+      assetGroup.name,
+      `${plural(members.length, "asset", "assets")} · asset group`,
+      "asset group",
+      { movable: false },
+    );
+    const children = focusList(`focus:environment:${key}:assetgroup:${assetGroup.id}`);
+    focusOrdered(children.dataset.scope, members, (asset) => asset.id)
+      .forEach((asset) => children.append(focusAssetItem(asset).li));
+    attachFocusChildren(branch.li, branch.node, children);
+    parent.append(branch.li);
+  }
+  const direct = assets.filter((asset) => !grouped.has(asset.id));
+  if (direct.length) {
+    if (!groups.length) {
+      direct.forEach((asset) => parent.append(focusAssetItem(asset).li));
+    } else {
+      const branch = focusNode(
+        "assets",
+        `ungrouped:assets:${key}`,
+        "Ungrouped assets",
+        plural(direct.length, "asset", "assets"),
+        "",
+        { movable: false },
+      );
+      const children = focusList(`focus:environment:${key}:assets:ungrouped`);
+      direct.forEach((asset) => children.append(focusAssetItem(asset).li));
+      attachFocusChildren(branch.li, branch.node, children);
+      parent.append(branch.li);
+    }
+  }
+}
+
+function appendEnvironmentCredentials(parent, items, key) {
+  const groups = credentialGroupsForItems(items);
+  const grouped = new Set(groups.flatMap((entry) => entry.members.map((item) => item.id)));
+  for (const { credentialGroup, members } of groups) {
+    const branch = focusNode(
+      "credentialgroup",
+      credentialGroup.id,
+      credentialGroup.name,
+      `${plural(members.length, "credential", "credentials")} · credential group`,
+      "credential group",
+      { movable: false },
+    );
+    const children = focusList(`focus:environment:${key}:credentialgroup:${credentialGroup.id}`);
+    focusOrdered(children.dataset.scope, members, (item) => item.id)
+      .forEach((item) => children.append(focusCredentialItem(item).li));
+    attachFocusChildren(branch.li, branch.node, children);
+    parent.append(branch.li);
+  }
+  const direct = items.filter((item) => !grouped.has(item.id));
+  if (!direct.length) return;
+  if (!groups.length) {
+    direct.forEach((item) => parent.append(focusCredentialItem(item).li));
+    return;
+  }
+  const branch = focusNode(
+    "credentials",
+    `ungrouped:credentials:${key}`,
+    "Ungrouped credentials",
+    plural(direct.length, "credential", "credentials"),
+    "",
+    { movable: false },
+  );
+  const children = focusList(`focus:environment:${key}:credentials:ungrouped`);
+  direct.forEach((item) => children.append(focusCredentialItem(item).li));
+  attachFocusChildren(branch.li, branch.node, children);
+  parent.append(branch.li);
+}
+
+function focusEnvironmentAgent(agent) {
+  const items = credentialsForAgent(agent.id);
+  const assets = assetsForAgent(agent.id);
+  const { li, node } = focusNode(
+    "agent",
+    agent.id,
+    agent.name,
+    `${plural(assets.length, "asset", "assets")} · ${plural(items.length, "credential", "credentials")}`,
+    agent.status,
+    { unlockIcon: agentCanUnlock(agent.id) },
+  );
+  const children = focusList(`focus:environment:agent:${agent.id}`);
+  appendEnvironmentAssetGroups(children, assets, `agent:${agent.id}`);
+  appendEnvironmentCredentials(children, items, `agent:${agent.id}`);
+  if (children.children.length) attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusEnvironmentAgentGroup(group) {
+  const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
+  if (!agents.length) return null;
+  const { li, node } = focusNode(
+    "group",
+    group.id,
+    group.name,
+    plural(agents.length, "agent", "agents"),
+    group.can_unlock ? "admin · unlock" : "agent group",
+    { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
+  );
+  const children = focusList(`focus:environment:agentgroup:${group.id}`);
+  focusOrdered(children.dataset.scope, agents, (agent) => agent.id)
+    .forEach((agent) => children.append(focusEnvironmentAgent(agent).li));
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusEnvironmentUngroupedAgents() {
+  const agents = state.agents.filter((agent) => groupsForAgent(agent.id).length === 0);
+  if (!agents.length) return null;
+  const { li, node } = focusNode(
+    "direct",
+    "environment:ungrouped:agents",
+    "Ungrouped agents",
+    plural(agents.length, "agent", "agents"),
+    "exceptions",
+    { movable: false, badgeClass: "direct" },
+  );
+  const children = focusList("focus:environment:ungrouped:agents");
+  agents.forEach((agent) => children.append(focusEnvironmentAgent(agent).li));
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusEnvironmentAsset(asset) {
+  const items = state.items.filter((item) => credentialUsesAsset(item, asset.id));
+  const { li, node } = focusNode(
+    "asset",
+    asset.id,
+    asset.name,
+    `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)} · ${plural(items.length, "credential", "credentials")}`,
+    assetKindLabel(asset.kind),
+    { movable: false },
+  );
+  const children = focusList(`focus:environment:asset:${asset.id}`);
+  appendEnvironmentCredentials(children, items, `asset:${asset.id}`);
+  if (children.children.length) attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusEnvironmentAssetGroup(assetGroup) {
+  const assets = assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean);
+  const { li, node } = focusNode(
+    "assetgroup",
+    assetGroup.id,
+    assetGroup.name,
+    plural(assets.length, "asset", "assets"),
+    "asset group",
+    { movable: false },
+  );
+  const children = focusList(`focus:environment:assetgroup:${assetGroup.id}`);
+  focusOrdered(children.dataset.scope, assets, (asset) => asset.id)
+    .forEach((asset) => children.append(focusEnvironmentAsset(asset).li));
+  if (children.children.length) attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusEnvironmentUngroupedAssets() {
+  const assets = state.assets.filter((asset) => !state.assetGroups.some((assetGroup) => assetGroup.asset_ids.includes(asset.id)));
+  if (!assets.length) return null;
+  const { li, node } = focusNode(
+    "direct",
+    "environment:ungrouped:assets",
+    "Ungrouped assets",
+    plural(assets.length, "asset", "assets"),
+    "exceptions",
+    { movable: false, badgeClass: "direct" },
+  );
+  const children = focusList("focus:environment:ungrouped:assets");
+  assets.forEach((asset) => children.append(focusEnvironmentAsset(asset).li));
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusEnvironmentCredentialGroup(credentialGroup) {
+  const members = credentialGroup.item_ids.map((id) => itemById(id)).filter(Boolean);
+  const { li, node } = focusNode(
+    "credentialgroup",
+    credentialGroup.id,
+    credentialGroup.name,
+    plural(members.length, "credential", "credentials"),
+    "credential group",
+    { movable: false },
+  );
+  const children = focusList(`focus:environment:credentialgroup:${credentialGroup.id}`);
+  focusOrdered(children.dataset.scope, members, (item) => item.id)
+    .forEach((item) => children.append(focusCredentialItem(item).li));
+  if (children.children.length) attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function focusEnvironmentUngroupedCredentials() {
+  const grouped = new Set(state.credentialGroups.flatMap((credentialGroup) => credentialGroup.item_ids));
+  const items = state.items.filter((item) => !grouped.has(item.id));
+  if (!items.length) return null;
+  const { li, node } = focusNode(
+    "direct",
+    "environment:ungrouped:credentials",
+    "Ungrouped credentials",
+    plural(items.length, "credential", "credentials"),
+    "exceptions",
+    { movable: false, badgeClass: "direct" },
+  );
+  const children = focusList("focus:environment:ungrouped:credentials");
+  items.forEach((item) => children.append(focusCredentialItem(item).li));
+  attachFocusChildren(li, node, children);
+  return { li, node };
+}
+
+function environmentLensRoot() {
+  if (environmentLens === "agents") {
+    const entries = state.groups
+      .map((group) => ({ id: group.id, node: focusEnvironmentAgentGroup(group)?.li }))
+      .filter((entry) => entry.node);
+    const ungrouped = focusEnvironmentUngroupedAgents();
+    if (ungrouped) entries.push({ id: "ungrouped", node: ungrouped.li });
+    return { entries, scope: "focus:environment:agents" };
+  }
+  if (environmentLens === "assets") {
+    const entries = state.assetGroups.map((assetGroup) => ({
+      id: assetGroup.id,
+      node: focusEnvironmentAssetGroup(assetGroup).li,
+    }));
+    const ungrouped = focusEnvironmentUngroupedAssets();
+    if (ungrouped) entries.push({ id: "ungrouped", node: ungrouped.li });
+    return { entries, scope: "focus:environment:assets" };
+  }
+  const entries = state.credentialGroups.map((credentialGroup) => ({
+    id: credentialGroup.id,
+    node: focusEnvironmentCredentialGroup(credentialGroup).li,
+  }));
+  const ungrouped = focusEnvironmentUngroupedCredentials();
+  if (ungrouped) entries.push({ id: "ungrouped", node: ungrouped.li });
+  return { entries, scope: "focus:environment:credentials" };
 }
 
 function environmentSelectionForLens(lens) {
-  if (lens === "all" && state.groups.length) return { kind: "group", id: state.groups[0].id };
+  if (lens === "agents" && state.groups.length) return { kind: "group", id: state.groups[0].id };
   if (lens === "agents" && state.agents.length) return { kind: "agent", id: state.agents[0].id };
-  if (lens === "credentials" && state.credentialGroups.length) return { kind: "credentialgroup", id: state.credentialGroups[0].id };
-  if (lens === "credentials" && state.items.length) return { kind: "credential", id: state.items[0].id };
   if (lens === "assets" && state.assetGroups.length) return { kind: "assetgroup", id: state.assetGroups[0].id };
   if (lens === "assets" && state.assets.length) return { kind: "asset", id: state.assets[0].id };
+  if (lens === "credentials" && state.credentialGroups.length) return { kind: "credentialgroup", id: state.credentialGroups[0].id };
+  if (lens === "credentials" && state.items.length) return { kind: "credential", id: state.items[0].id };
   return null;
 }
 
@@ -4231,8 +4484,7 @@ function renderEnvironmentFocus() {
     button.setAttribute("aria-pressed", active ? "true" : "false");
   }
   const lensActions = {
-    all: ["env-focus-new-group"],
-    agents: ["env-focus-new-agent"],
+    agents: ["env-focus-new-group", "env-focus-new-agent"],
     credentials: ["env-focus-add-credential", "credential-focus-new-group"],
     assets: ["env-focus-new-asset", "asset-focus-new-group"],
   }[environmentLens] || [];
@@ -4241,13 +4493,15 @@ function renderEnvironmentFocus() {
   }
 
   const current = state.selectedEnvironment;
-  const validForLens = current?.kind === "group" && groupById(current.id)
-    || current?.kind === "agent" && agentById(current.id)
-    || current?.kind === "credential" && itemById(current.id)
-    || current?.kind === "asset" && assetById(current.id)
-    || current?.kind === "assetgroup" && assetGroupById(current.id)
-    || current?.kind === "credentialgroup" && credentialGroupById(current.id)
-    || current?.kind === "direct";
+  const validForLens = environmentLens === "agents"
+    ? current?.kind === "group" && groupById(current.id)
+      || current?.kind === "agent" && agentById(current.id)
+      || current?.kind === "direct"
+    : environmentLens === "assets"
+      ? current?.kind === "assetgroup" && assetGroupById(current.id)
+        || current?.kind === "asset" && assetById(current.id)
+      : current?.kind === "credentialgroup" && credentialGroupById(current.id)
+        || current?.kind === "credential" && itemById(current.id);
   if (!validForLens) {
     state.selectedEnvironment = environmentSelectionForLens(environmentLens);
   }
@@ -6647,7 +6901,7 @@ el("env-focus-new-asset").addEventListener("click", () => {
 for (const button of document.querySelectorAll("#env-focus-lens [data-env-lens]")) {
   button.addEventListener("click", () => {
     const next = button.dataset.envLens;
-    setEnvironmentLens(environmentLens === next ? "all" : next);
+    setEnvironmentLens(next);
   });
 }
 el("env-focus-up").addEventListener("click", () => moveFocusSelected(-1));
