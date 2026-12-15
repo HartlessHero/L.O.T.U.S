@@ -5168,6 +5168,7 @@ el("group-form").addEventListener("submit", async (event) => {
       body: JSON.stringify(payload),
     });
     const groupId = editing || saved.group?.id;
+    const autoAligned = saved.auto_aligned || 0;
     let applied = null;
     let applyError = "";
     if (groupId) {
@@ -5193,6 +5194,7 @@ el("group-form").addEventListener("submit", async (event) => {
       message(`Group saved, but applying access failed: ${applyError}`);
     } else if (applied) {
       const parts = [];
+      if (autoAligned) parts.push(`${autoAligned} credential target link${autoAligned === 1 ? "" : "s"} added`);
       if (applied.created) parts.push(`${applied.created} new access rule${applied.created === 1 ? "" : "s"}`);
       if (applied.updated) parts.push(`${applied.updated} legacy approval flag${applied.updated === 1 ? "" : "s"} cleared`);
       if (applied.skipped) parts.push(`${applied.skipped} already present`);

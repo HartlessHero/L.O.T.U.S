@@ -2390,6 +2390,29 @@ impl Store {
         Ok(())
     }
 
+    /// Make an environment's asset groups effective for every credential in
+    /// that environment. Saving an environment group calls this so a newly
+    /// authorized asset group does not leave the group's credentials stranded
+    /// without a target alignment. Existing direct alignments are preserved;
+    /// this only adds credential-to-asset-group links.
+    pub fn align_group_credentials_to_asset_groups(
+        &self,
+        group_id: &str,
+    ) -> Result<usize, StoreError> {
+        self.get_group(group_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
+             SELECT gi.item_id, gag.asset_group_id
+             FROM group_items gi
+             JOIN group_asset_groups gag ON gag.group_id = gi.group_id
+             WHERE gi.group_id = ?1",
+            params![group_id],
+        )?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
     pub fn group_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self
             .conn
@@ -3846,6 +3869,63 @@ mod tests {
                 .policy_for(&vault, &agent.id, &direct_item)
                 .expect("policy")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn group_save_aligns_credentials_to_asset_groups() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let key = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("asset-agent", &key.verifying_key_hex())
+            .expect("agent");
+        let asset = store
+            .create_asset("Radarr", AssetKind::Host, "radarr.home", 7878, None)
+            .expect("asset");
+        let asset_group = store
+            .create_asset_group("Media", None, std::slice::from_ref(&asset.id))
+            .expect("asset group");
+        let direct = store
+            .create_asset("Sonarr", AssetKind::Host, "sonarr.home", 8989, None)
+            .expect("direct asset");
+        store
+            .set_credential_assets(&item, std::slice::from_ref(&direct.id), &[])
+            .expect("existing direct alignment");
+        let group = store
+            .create_group(
+                "Media environment",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                std::slice::from_ref(&agent.id),
+                std::slice::from_ref(&direct.id),
+                std::slice::from_ref(&asset_group.id),
+            )
+            .expect("environment");
+
+        assert_eq!(
+            store
+                .align_group_credentials_to_asset_groups(&group.id)
+                .expect("auto align"),
+            1
+        );
+        let (assets, groups) = store.credential_asset_links(&item).expect("links");
+        assert_eq!(assets, vec![direct.id.clone()]);
+        assert_eq!(groups, vec![asset_group.id.clone()]);
+        assert!(
+            store
+                .credential_can_use_asset(&item, &asset.id)
+                .expect("group asset")
+        );
+        assert_eq!(
+            store
+                .align_group_credentials_to_asset_groups(&group.id)
+                .expect("idempotent auto align"),
+            0
         );
     }
 

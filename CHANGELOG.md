@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.17.2 — 2026-12-15
+
+Environment-to-credential alignment.
+
+- Saving an environment group now aligns every credential in that environment to each asset
+  group the environment authorizes. Credentials no longer sit stranded after an asset group is
+  added to their environment.
+- Existing direct asset alignments are preserved; the save only adds credential-to-asset-group
+  links and records a `group.align` audit event when it creates any.
+- Added a store regression test for auto-alignment and idempotency. 150 tests pass; formatting
+  and clippy are clean.
+
 ## 0.17.1 — 2026-12-14
 
 Page template and sheet polish.

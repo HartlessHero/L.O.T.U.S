@@ -294,7 +294,9 @@ An asset is a `host` (exact address and port), a `network` (CIDR selector), or a
 origin plus an optional path prefix). A credential may align to many assets and asset groups;
 alignment says what the credential can open. An environment authorizes agents, credentials and
 assets; the target is reachable only when all four edges exist, and removing any edge closes the
-path immediately. A network asset is a grouping scope, not automatic SSH access to every address
+path immediately. Saving an environment aligns each of its credentials to every asset group the
+environment authorizes, so adding an asset group does not leave those credentials stranded; direct
+asset alignments remain explicit. A network asset is a grouping scope, not automatic SSH access to every address
 in the CIDR.
 
 For an SSH or password credential, the agent cannot redeem the secret; it calls `ssh_exec` with

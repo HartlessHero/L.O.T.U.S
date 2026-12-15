@@ -3222,6 +3222,19 @@ async fn create_group(
         .store
         .get_group(&group.id)
         .map_err(group_store_error)?;
+    let auto_aligned = inner
+        .store
+        .align_group_credentials_to_asset_groups(&group.id)
+        .map_err(group_store_error)?;
+    if auto_aligned > 0 {
+        audit_optional(
+            &mut inner,
+            "group.align",
+            Decision::Allow,
+            Some("gui"),
+            Some(format!("group:{}", group.id)),
+        )?;
+    }
     audit_optional(
         &mut inner,
         "group.create",
@@ -3229,7 +3242,11 @@ async fn create_group(
         Some("gui"),
         Some(format!("group:{}", group.id)),
     )?;
-    Ok((StatusCode::CREATED, Json(json!({"group": group}))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"group": group, "auto_aligned": auto_aligned})),
+    )
+        .into_response())
 }
 
 async fn update_group(
@@ -3287,6 +3304,19 @@ async fn update_group(
         .store
         .get_group(&group.id)
         .map_err(group_store_error)?;
+    let auto_aligned = inner
+        .store
+        .align_group_credentials_to_asset_groups(&group.id)
+        .map_err(group_store_error)?;
+    if auto_aligned > 0 {
+        audit_optional(
+            &mut inner,
+            "group.align",
+            Decision::Allow,
+            Some("gui"),
+            Some(format!("group:{}", group.id)),
+        )?;
+    }
     audit_optional(
         &mut inner,
         "group.update",
@@ -3294,7 +3324,7 @@ async fn update_group(
         Some("gui"),
         Some(format!("group:{}", group.id)),
     )?;
-    Ok(Json(json!({"group": group})).into_response())
+    Ok(Json(json!({"group": group, "auto_aligned": auto_aligned})).into_response())
 }
 
 async fn delete_group(
