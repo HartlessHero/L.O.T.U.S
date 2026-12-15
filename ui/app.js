@@ -443,9 +443,8 @@ async function loadManagement() {
 
 function proposalValue(value, field = "") {
   if (field === "secret" || field.endsWith(".secret")) {
-    return value === null || value === undefined || value === "" || value === "not set"
-      ? "not set"
-      : "***";
+    if (value === null || value === undefined || value === "") return "—";
+    return value === "not set" ? "not set" : "***";
   }
   if (value === null || value === undefined) return "—";
   if (Array.isArray(value)) {
@@ -594,6 +593,56 @@ function renderProposals() {
   renderProposalDetail();
 }
 
+async function approveSelectedProposals() {
+  const chosen = state.proposals.filter((proposal) => selectedProposalIds.has(proposal.id));
+  const pending = chosen.filter((proposal) => proposal.status === "pending");
+  if (!pending.length) {
+    message("No pending proposals are selected.", "error");
+    return;
+  }
+  const skipped = chosen.length - pending.length;
+  const secrets = pending.filter((proposal) => proposal.secret_payload).length;
+  const skipNote = skipped ? ` ${skipped} selected proposal${skipped === 1 ? "" : "s"} will be skipped.` : "";
+  const secretNote = secrets ? ` ${secrets} secret${secrets === 1 ? "" : "s"} will be stored.` : "";
+  if (!window.confirm(`Approve and apply ${pending.length} pending proposal${pending.length === 1 ? "" : "s"}?${skipNote}${secretNote}`)) return;
+  const approveButton = el("proposal-bulk-approve");
+  approveButton.disabled = true;
+  let applied = 0;
+  let firstError = "";
+  const failed = [];
+  for (const proposal of pending) {
+    try {
+      await api(`/api/proposals/${encodeURIComponent(proposal.id)}/approve`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      applied += 1;
+    } catch (error) {
+      failed.push(proposal.id);
+      if (!firstError) firstError = error.message;
+    }
+  }
+  selectedProposalIds.clear();
+  for (const id of failed) selectedProposalIds.add(id);
+  selectedProposalId = null;
+  try {
+    await loadItems();
+    await loadManagement();
+  } catch (error) {
+    message(error.message, "error");
+    approveButton.disabled = false;
+    renderProposals();
+    return;
+  }
+  renderProposals();
+  if (!failed.length) {
+    message(`${applied} proposal${applied === 1 ? "" : "s"} approved and applied.`);
+  } else {
+    message(`${applied} of ${pending.length} approved. ${firstError}`, "error");
+  }
+  approveButton.disabled = false;
+}
+
 async function deleteSelectedProposals() {
   const ids = [...selectedProposalIds];
   if (!ids.length) return;
@@ -705,6 +754,7 @@ el("proposal-select-all").addEventListener("change", (event) => {
   }
   renderProposals();
 });
+el("proposal-bulk-approve").addEventListener("click", approveSelectedProposals);
 el("proposal-bulk-delete").addEventListener("click", deleteSelectedProposals);
 el("proposal-bulk-clear").addEventListener("click", () => {
   selectedProposalIds.clear();

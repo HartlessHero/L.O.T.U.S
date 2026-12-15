@@ -3,8 +3,13 @@
 ## 0.22.1 — 2026-12-15
 
 - Mask proposal secrets as `***` in the GUI diff; the server continues to return only the `set`/`replace` marker, never the value.
-- Add proposal selection checkboxes, **Select all**, and a **Delete selected** action for deleting one or many proposals at once.
+- Add proposal selection checkboxes, **Select all**, and **Delete selected** for deleting one or many proposals at once.
 - The footer now reports the actual access path (`Local only` or `Network · host:port`) instead of always claiming `Local only · 127.0.0.1`.
+
+## 0.22.2 — 2026-12-15
+
+- Add **Approve selected** to the proposal bulk bar; pending proposals are approved and applied sequentially, non-pending selections are skipped, and partial failures stay selected.
+- Clarify secret states in the proposal diff: `—` means no current value/record, `not set` means an existing empty secret or an omitted secret, and `***` means a hidden secret.
 
 ## 0.22.0 — 2026-12-15
 
