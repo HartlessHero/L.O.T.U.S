@@ -102,7 +102,10 @@ wraps for the group.
 The agent lists metadata with `list_credentials`, then calls
 `request_credential` with an item id. Group membership creates an active one-use
 grant; there is no approval queue. `redeem_credential` returns the secret once
-and the grant is spent. Proxy routes remain route definitions only.
+and the grant is spent. `proxy_request` does not return the secret: the broker
+resolves the credential's effective assets, builds an ephemeral route for the
+requested URL, and records `proxy.route` in the audit trail. See Activity for
+the request and route events.
 
 Never ask the Bearer to paste a seed, claim token, group key, or vault
 passphrase into chat. The vault cannot recreate a lost seed; revoke and

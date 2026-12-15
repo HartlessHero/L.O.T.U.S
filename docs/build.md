@@ -366,7 +366,10 @@ A denial with no event is a bug. Every action in the catalogue in
    environment access to the policy's IP/subnet or domain asset, checks a network target's address or
    the domain/wildcard match, attaches the secret, applies method and header allowlists, a body cap and a
    timeout, and audits `proxy.request`, `proxy.allow` or `proxy.deny`, and
-   `proxy.upstream_error`. Legacy host/path policies remain readable but new routes use assets.
+   `proxy.upstream_error`. If no explicit proxy route exists, the daemon derives an ephemeral route
+   from the credential's effective asset alignment for that URL and audits `proxy.route`; password
+   credentials use form login and tokens use an `Authorization` header. The derived route is never
+   persisted. Legacy host/path policies remain readable.
 
 Canary items are checked before policy. Any read is an incident event and an alert. Repeated
 denials raise an alert. Authentication failures return one uniform body and are rate-limited.

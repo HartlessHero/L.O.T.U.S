@@ -3,9 +3,10 @@
 </p>
 
 <p align="center">
-  A quantum-resistant password vault and broker for AI agents. Credentials stay
-  encrypted on a host you control; agents receive scoped, one-use grants and
-  brokered access to the assets you authorize — never the secrets themselves.
+  A quantum-resistant password vault and dynamic proxy broker for AI agents.
+  Credentials stay encrypted on a host you control; agents receive scoped,
+  one-use grants and brokered access to the assets you authorize — never the
+  secrets themselves.
 </p>
 
 > **Pre-release — not for production.** Lotus Bearer is under active development
@@ -50,9 +51,16 @@ audit, and the off-host audit anchor is still an open design decision.
 - **Brokered SSH.** An SSH or password credential is aligned to an IP/subnet or domain asset.
   The agent receives command output only; `lotus-exec` holds the key or password
   and opens the connection. It requires the separate executor service.
-- **Brokered HTTP.** A token or password credential is aligned to an IP/subnet or domain asset.
-  The daemon verifies the target scope, attaches the secret, and returns only the
-  upstream response.
+- **Brokered HTTP with automatic routes.** A token or password credential is
+  aligned to an IP/subnet or domain asset. The daemon verifies the target scope,
+  attaches the secret, and returns only the upstream response. When no explicit
+  route exists, it builds an ephemeral route from the credential's effective
+  asset alignment and the requested URL. Password credentials use form login;
+  tokens attach an `Authorization` header. The route is re-checked on every
+  request and never persisted.
+- **Requests live in Activity.** SSH and proxy calls appear in the audit bloom:
+  SSH petals are green, proxy petals gold, and denials red. Automatic route
+  creation is logged as `proxy.route`; there is no separate Requests page.
 - **Agent-owned identity.** ML-DSA-65 signs requests. ML-KEM-768 wraps the
   unlock key for agents in an **unlock group**, so an agent can wake the vault
   without ever receiving the passphrase.
@@ -166,7 +174,7 @@ The broker exposes nine tools:
 | `request_credential` | Ask for a one-use grant for an item |
 | `redeem_credential` | Redeem the grant and return the secret once |
 | `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password |
-| `proxy_request` | Make an HTTP request without receiving the token; the IP/subnet or domain asset and method policy apply |
+| `proxy_request` | Make an HTTP request without receiving the token. An explicit route is used when present; otherwise the broker builds an ephemeral route from the credential's effective asset alignment. |
 
 Enrollment is approved in the local GUI. The agent prints a six-digit code; the
 GUI shows the same code, and approving the request adds the agent to an access
@@ -177,6 +185,28 @@ passphrase.
 See [`docs/agent-enrollment.md`](docs/agent-enrollment.md) for the full
 enrollment and unlock flow.
 
+## Automatic proxy routes
+
+The agent does not need a route page or a separate manual setup step. It calls
+`proxy_request` with an item id, method and URL. The daemon resolves the
+credential's effective assets through the agent's access groups, matches the
+URL to an authorized IP/subnet, domain or URL asset, and builds a route for that
+request only.
+
+- **Password credentials** use form login. The automatic route defaults to
+  `/login`, the `username` and `password` fields, and `rememberMe=true`.
+- **Token credentials** attach the token in the `Authorization` header.
+- The requested method is the only method allowed by the generated route.
+- If an explicit proxy route exists, it is used instead; that is still the
+  override for custom login paths, field names or headers.
+- The route is never written to the vault. The daemon re-evaluates the current
+  group, credential and asset graph on every request, so removing access takes
+  effect immediately for future requests.
+- Creating the route is audited as `proxy.route`; the call then records
+  `proxy.request`, `proxy.allow` or `proxy.deny`, and any upstream error.
+- Activity is the request log. SSH and proxy calls are separated by petal color
+  (green and gold); denied events stay red.
+
 ## Security boundaries
 
 - Private keys are generated and held by `lotus-mcp`, not by the model or the
@@ -184,9 +214,10 @@ enrollment and unlock flow.
 - The GUI is loopback-only. Remote agents use the TLS listener with a
   server-authenticated certificate; the listener exposes no admin routes.
 - Grants are one-use, TTL-bounded, rate-limited, and signed by the daemon.
-- Brokered SSH and HTTP use run through the daemon or executor; the agent
-  receives output or the response, not the secret. Access is limited by the
-  assets authorized for the agent and credential. `known_hosts` is pinned.
+- Brokered SSH and HTTP run through the daemon or executor; the agent receives
+  output or the response, not the secret. Access is limited by the assets
+  authorized for the agent and credential. Automatic proxy routes are derived
+  per request and never stored; `known_hosts` is pinned.
 - A disabled or revoked agent is refused by every agent route. Removing an
   agent from a group prevents future unlocks, but does not retroactively revoke
   an already-issued grant.

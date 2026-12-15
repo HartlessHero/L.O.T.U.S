@@ -189,7 +189,7 @@ Rules:
 - `agent.enroll`, `agent.revoke`, `agent.key_rotate`
 - `grant.request`, `grant.approve`, `grant.deny`, `grant.issue`, `grant.redeem`,
   `grant.expire`, `grant.revoke`
-- `proxy.request`, `proxy.allow`, `proxy.deny`, `proxy.upstream_error`
+- `proxy.request`, `proxy.route`, `proxy.allow`, `proxy.deny`, `proxy.upstream_error`
 - `sign.request`, `sign.allow`, `sign.deny`, `sign.complete`
 - `backup.create`, `backup.restore`, `key.rotate`, `recovery.use`
 - `config.change`, `audit.export`, `audit.verify`
@@ -315,8 +315,13 @@ remote command may continue on the target; the executor cannot reliably terminat
 For HTTP, a proxy policy names an IP/subnet or domain asset instead of a host/path allowlist. An
 IP/subnet allows any IP and port inside its CIDR; a domain allows that name (or wildcard) on any
 port. Legacy URL assets keep their scheme, host, port and path boundary. All require environment
-access to the asset. Legacy host/path policies remain readable. The daemon attaches the secret and returns only the upstream response; the agent never
-sees the credential.
+access to the asset. When no explicit proxy route exists, the daemon derives an ephemeral route
+from the credential's effective asset alignment: password credentials use form login (default
+`/login`, `username`/`password`, `rememberMe=true`) and tokens attach an `Authorization` header.
+The route is not persisted; every request re-evaluates the current group, credential and asset
+graph and audits `proxy.route`. Explicit routes remain the override for custom auth. Legacy
+host/path policies remain readable. The daemon attaches the secret and returns only the upstream
+response; the agent never sees the credential.
 
 Item types declare their supported use modes. `password` supports redeem, proxy and SSH exec;
 `token` supports redeem and proxy; `ssh` supports redeem and SSH exec; notes and recovery codes
