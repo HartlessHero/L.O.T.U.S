@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -14,6 +15,7 @@ fn payload() -> ItemPayload {
         header: None,
         prefix: None,
         canary: false,
+        fields: BTreeMap::new(),
     }
 }
 

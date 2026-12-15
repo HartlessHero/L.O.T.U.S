@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
@@ -738,6 +739,8 @@ pub enum ItemType {
     Password,
     Token,
     SshKey,
+    Cisco,
+    Snmp,
     RecoveryCode,
     Note,
 }
@@ -748,6 +751,8 @@ impl ItemType {
             Self::Password => "password",
             Self::Token => "token",
             Self::SshKey => "ssh",
+            Self::Cisco => "cisco",
+            Self::Snmp => "snmp",
             Self::RecoveryCode => "recovery",
             Self::Note => "note",
         }
@@ -760,6 +765,8 @@ impl ItemType {
             Self::Password => &[UseMode::Proxy, UseMode::SshExec],
             Self::Token => &[UseMode::Proxy],
             Self::SshKey => &[UseMode::SshExec],
+            Self::Cisco => &[UseMode::SshExec],
+            Self::Snmp => &[],
             Self::RecoveryCode | Self::Note => &[],
         }
     }
@@ -773,6 +780,8 @@ impl ItemType {
             "password" => Ok(Self::Password),
             "token" => Ok(Self::Token),
             "ssh" => Ok(Self::SshKey),
+            "cisco" => Ok(Self::Cisco),
+            "snmp" => Ok(Self::Snmp),
             "recovery" => Ok(Self::RecoveryCode),
             "note" => Ok(Self::Note),
             _ => Err(StoreError::InvalidItemType),
@@ -802,6 +811,10 @@ pub struct ItemPayload {
     pub prefix: Option<String>,
     #[serde(default)]
     pub canary: bool,
+    /// Encrypted type-specific fields (Cisco enable password, SNMP settings).
+    /// Never part of the clear index; list responses do not expose them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4235,6 +4248,7 @@ mod tests {
             header: None,
             prefix: None,
             canary: false,
+            fields: BTreeMap::new(),
         }
     }
 
@@ -5042,6 +5056,13 @@ mod tests {
         assert!(!ItemType::Token.supports_use_mode(UseMode::SshExec));
         assert!(ItemType::SshKey.supports_use_mode(UseMode::SshExec));
         assert!(!ItemType::SshKey.supports_use_mode(UseMode::Proxy));
+        assert!(ItemType::Cisco.supports_use_mode(UseMode::SshExec));
+        assert!(!ItemType::Cisco.supports_use_mode(UseMode::Proxy));
+        assert_eq!(ItemType::Snmp.use_modes(), &[]);
+        assert_eq!(ItemType::Cisco.as_str(), "cisco");
+        assert_eq!(ItemType::Snmp.as_str(), "snmp");
+        assert_eq!(ItemType::parse("cisco").unwrap(), ItemType::Cisco);
+        assert_eq!(ItemType::parse("snmp").unwrap(), ItemType::Snmp);
         assert_eq!(ItemType::Note.use_modes(), &[]);
         assert_eq!(UseMode::SshExec.as_str(), "ssh_exec");
     }

@@ -4,6 +4,8 @@
 //! Credential proposals may carry a write-only secret; it is encrypted in the
 //! proposal payload and is never returned in a diff, list, or agent response.
 
+use std::collections::BTreeMap;
+
 use lotus_core::{
     Asset, AssetGroup, AssetKind, Group, GroupAccessMode, ItemId, ItemPayload, ItemType, Proposal,
     Store, VaultKey,
@@ -712,6 +714,7 @@ pub fn apply(
                     .as_ref()
                     .map(|value| value.trim().to_owned()),
                 canary: false,
+                fields: BTreeMap::new(),
             };
             let id = store
                 .insert_item(vault, item_type, &payload)

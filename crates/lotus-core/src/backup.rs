@@ -523,6 +523,7 @@ mod tests {
             header: None,
             prefix: None,
             canary: false,
+            fields: std::collections::BTreeMap::new(),
         };
         store
             .insert_item(&vault, ItemType::Password, &item)

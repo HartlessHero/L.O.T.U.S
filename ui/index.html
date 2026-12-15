@@ -137,6 +137,8 @@
           <div id="page-actions" class="workspace-actions" aria-label="Page actions">
             <button id="env-focus-new-group" type="button">+ New group</button>
             <button id="env-focus-add-credential" type="button" class="quiet">+ New credential</button>
+            <button id="env-focus-new-agent" type="button" class="quiet">+ New agent</button>
+            <button id="env-focus-new-asset" type="button" class="quiet">+ New asset</button>
             <button id="credential-add" type="button">+ New credential</button>
             <button id="credential-focus-new-group" type="button" class="quiet">+ New credential group</button>
             <button id="agent-add" type="button">+ New agent</button>
@@ -151,9 +153,16 @@
               <div class="env-focus-head">
                 <div>
                   <h3>Inheritance tree</h3>
-                  <p class="muted">Select a branch to inspect it. Reorder rows with the arrows or by dragging — ordering never changes access.</p>
+                  <p class="muted">Build top-down: pick a layer, then add or inspect only what belongs below it.</p>
                 </div>
                 <div class="env-focus-head-actions">
+                  <div id="env-focus-lens" class="env-lens" role="group" aria-label="Environment layer">
+                    <button type="button" data-env-lens="all">All</button>
+                    <button type="button" data-env-lens="groups">Groups</button>
+                    <button type="button" data-env-lens="agents">Agents</button>
+                    <button type="button" data-env-lens="credentials">Credentials</button>
+                    <button type="button" data-env-lens="assets">Assets</button>
+                  </div>
                   <div class="env-focus-stats" aria-label="Environment totals">
                     <span><b id="env-focus-agent-count">0</b> <span id="env-focus-agent-label">agents</span></span>
                     <span><b id="env-focus-group-count">0</b> <span id="env-focus-group-label">groups</span></span>
@@ -883,6 +892,10 @@
         </section>
       </div>
 
+      <label>Credential groups</label>
+      <div id="group-credential-groups" class="check-list"></div>
+      <p class="field-hint">Adding a credential group adds its current members to this environment. The group is a shortcut, not a stored permission; re-save after changing the group.</p>
+
       <div class="transfer-grid single">
         <section class="transfer-column">
           <div class="transfer-head"><span>Agents</span><span id="group-agent-count" class="count"></span></div>
@@ -948,6 +961,8 @@
           <option value="password">Login</option>
           <option value="token">API token</option>
           <option value="ssh">SSH key</option>
+          <option value="cisco">Cisco device</option>
+          <option value="snmp">SNMP</option>
           <option value="recovery">Recovery code</option>
           <option value="note">Secure note</option>
         </select>
@@ -993,6 +1008,59 @@
         <label for="item-public-key">Public key</label>
         <textarea id="item-public-key" rows="3" readonly placeholder="Generate a key to fill this field"></textarea>
         <button id="copy-public-key" type="button" class="quiet">Copy public key</button>
+      </div>
+      <div id="device-panel" class="span-2" hidden>
+        <div class="form-grid">
+          <div id="enable-password-field" class="span-2">
+            <label for="item-enable-password">Enable password <span class="optional">Cisco IOS / NX-OS</span></label>
+            <input id="item-enable-password" type="password" maxlength="1024" autocomplete="off">
+          </div>
+          <div>
+            <label for="item-snmp-version">SNMP version <span class="optional">optional</span></label>
+            <select id="item-snmp-version">
+              <option value="">Not set</option>
+              <option value="v1">v1</option>
+              <option value="v2c">v2c</option>
+              <option value="v3">v3</option>
+            </select>
+          </div>
+          <div>
+            <label for="item-snmp-community">SNMP community <span class="optional">v1 / v2c</span></label>
+            <input id="item-snmp-community" type="password" maxlength="1024" autocomplete="off">
+          </div>
+          <div>
+            <label for="item-snmp-username">SNMPv3 username <span class="optional">optional</span></label>
+            <input id="item-snmp-username" type="text" maxlength="256" autocomplete="off">
+          </div>
+          <div>
+            <label for="item-snmp-auth-protocol">SNMPv3 auth protocol <span class="optional">optional</span></label>
+            <select id="item-snmp-auth-protocol">
+              <option value="">Not set</option>
+              <option value="MD5">MD5</option>
+              <option value="SHA">SHA-1</option>
+              <option value="SHA-256">SHA-256</option>
+              <option value="SHA-512">SHA-512</option>
+            </select>
+          </div>
+          <div>
+            <label for="item-snmp-auth-password">SNMPv3 auth password <span class="optional">optional</span></label>
+            <input id="item-snmp-auth-password" type="password" maxlength="1024" autocomplete="off">
+          </div>
+          <div>
+            <label for="item-snmp-priv-protocol">SNMPv3 privacy protocol <span class="optional">optional</span></label>
+            <select id="item-snmp-priv-protocol">
+              <option value="">Not set</option>
+              <option value="DES">DES</option>
+              <option value="AES-128">AES-128</option>
+              <option value="AES-256">AES-256</option>
+            </select>
+          </div>
+          <div>
+            <label for="item-snmp-priv-password">SNMPv3 privacy password <span class="optional">optional</span></label>
+            <input id="item-snmp-priv-password" type="password" maxlength="1024" autocomplete="off">
+          </div>
+        </div>
+        <p class="field-hint">Enable and SNMP secrets are encrypted in the vault and appear only after Reveal. Brokered SSH uses the login password; the enable password is not sent automatically.</p>
       </div>
     </form>
     <div class="sheet-actions">
@@ -1115,6 +1183,24 @@
     <div class="sheet-actions">
       <button id="credential-group-submit" type="submit" form="credential-group-form">Create group</button>
       <button id="credential-group-delete" type="button" class="danger" hidden>Delete group</button>
+    </div>
+  </aside>
+
+  <aside id="credential-group-align-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="credential-group-align-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="credential-group-align-title">Align credential group</h2>
+        <p id="credential-group-align-meta" class="muted"></p>
+      </div>
+      <button id="credential-group-align-close" type="button" class="quiet sheet-close" aria-label="Close credential group alignment">Close</button>
+    </div>
+    <div class="create-form sheet-form">
+      <label>Credential groups</label>
+      <div id="credential-group-align-list" class="check-list"></div>
+      <p class="field-hint">Aligning a group adds its current members to this asset. It does not change the group or grant agent access; Environment still authorizes the credential.</p>
+    </div>
+    <div class="sheet-actions">
+      <button id="credential-group-align-save" type="button">Align group</button>
     </div>
   </aside>
 

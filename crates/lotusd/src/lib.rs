@@ -1857,6 +1857,8 @@ struct ItemRequest {
     prefix: Option<String>,
     #[serde(default)]
     canary: Option<bool>,
+    #[serde(default)]
+    fields: Option<BTreeMap<String, String>>,
 }
 
 impl ItemRequest {
@@ -1910,6 +1912,7 @@ impl ItemRequest {
             header,
             prefix,
             canary: self.canary.unwrap_or(false),
+            fields: credential_fields(item_type, self.fields.as_ref())?,
         })
     }
 
@@ -1917,6 +1920,73 @@ impl ItemRequest {
         ItemType::parse(&self.item_type)
             .map_err(|_| api_error(StatusCode::BAD_REQUEST, "unknown item type"))
     }
+}
+
+fn credential_fields(
+    item_type: ItemType,
+    fields: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let fields = fields.cloned().unwrap_or_default();
+    let allowed: &[&str] = match item_type {
+        ItemType::Cisco => &[
+            "enable_password",
+            "snmp_version",
+            "snmp_community",
+            "snmp_username",
+            "snmp_auth_protocol",
+            "snmp_auth_password",
+            "snmp_priv_protocol",
+            "snmp_priv_password",
+        ],
+        ItemType::Snmp => &[
+            "snmp_version",
+            "snmp_community",
+            "snmp_username",
+            "snmp_auth_protocol",
+            "snmp_auth_password",
+            "snmp_priv_protocol",
+            "snmp_priv_password",
+        ],
+        _ => &[],
+    };
+    if !fields.is_empty() && allowed.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "type-specific fields are only valid for Cisco and SNMP credentials",
+        ));
+    }
+    if fields.len() > allowed.len() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "too many credential fields",
+        ));
+    }
+    let mut normalized = BTreeMap::new();
+    for (key, value) in fields {
+        if !allowed.contains(&key.as_str()) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "unknown credential field",
+            ));
+        }
+        if value.len() > 1024 {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "credential field is too long",
+            ));
+        }
+        if value.trim().is_empty() {
+            continue;
+        }
+        if key == "snmp_version" && !matches!(value.as_str(), "v1" | "v2c" | "v3") {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "SNMP version must be v1, v2c, or v3",
+            ));
+        }
+        normalized.insert(key, value.clone());
+    }
+    Ok(normalized)
 }
 
 fn new_ssh_keypair() -> Result<(String, String), String> {
@@ -2103,6 +2173,7 @@ async fn reveal_item(
             "public_key": stored.payload.public_key,
             "header": stored.payload.header,
             "prefix": stored.payload.prefix,
+            "fields": stored.payload.fields,
             "asset_ids": asset_ids,
             "asset_group_ids": asset_group_ids,
         },
@@ -5735,7 +5806,7 @@ struct ExecutorRequest<'a> {
 fn exec_auth_kind(item_type: ItemType) -> Option<&'static str> {
     match item_type {
         ItemType::SshKey => Some("ssh_key"),
-        ItemType::Password => Some("password"),
+        ItemType::Password | ItemType::Cisco => Some("password"),
         _ => None,
     }
 }
@@ -5919,7 +5990,10 @@ fn prepare_agent_exec(
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
     group_access_allowed(&inner, &agent_id, &item_id)?;
-    if !matches!(item.item_type, ItemType::SshKey | ItemType::Password) {
+    if !matches!(
+        item.item_type,
+        ItemType::SshKey | ItemType::Password | ItemType::Cisco
+    ) {
         audit_agent(
             &mut inner,
             &agent_id,
@@ -7323,6 +7397,8 @@ mod tests {
     fn exec_auth_kind_is_explicit() {
         assert_eq!(exec_auth_kind(ItemType::SshKey), Some("ssh_key"));
         assert_eq!(exec_auth_kind(ItemType::Password), Some("password"));
+        assert_eq!(exec_auth_kind(ItemType::Cisco), Some("password"));
+        assert_eq!(exec_auth_kind(ItemType::Snmp), None);
         assert_eq!(exec_auth_kind(ItemType::Note), None);
     }
 
@@ -7350,6 +7426,7 @@ mod tests {
             header: header.map(str::to_owned),
             prefix: prefix.map(str::to_owned),
             canary: None,
+            fields: None,
         };
 
         let payload = request("token", Some("x-api-key"), Some("Token"))
@@ -7666,6 +7743,96 @@ mod tests {
         let body = body(response).await;
         let csrf = body["csrf_token"].as_str().expect("csrf").to_owned();
         (cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn cisco_fields_are_encrypted_and_type_scoped() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let (cookie, csrf) = login_tokens(&app).await;
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/items",
+                    Some(json!({
+                        "type": "cisco",
+                        "name": "Core switch",
+                        "username": "netadmin",
+                        "url": "core-switch.home",
+                        "secret": "login-secret",
+                        "fields": {
+                            "enable_password": "enable-secret",
+                            "snmp_version": "v2c",
+                            "snmp_community": "community-secret"
+                        }
+                    })),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("create cisco item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"]
+            .as_str()
+            .expect("item id")
+            .to_owned();
+
+        let reveal = app
+            .clone()
+            .oneshot(authed(
+                request(Method::POST, &format!("/api/items/{item_id}/reveal"), None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("reveal");
+        let revealed = body(reveal).await;
+        assert_eq!(revealed["secret"], "login-secret");
+        assert_eq!(
+            revealed["item"]["fields"]["enable_password"],
+            "enable-secret"
+        );
+        assert_eq!(
+            revealed["item"]["fields"]["snmp_community"],
+            "community-secret"
+        );
+
+        let list = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/items", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("list");
+        let listed = body(list).await;
+        assert!(listed["items"][0].get("fields").is_none());
+        assert!(listed["items"][0].get("secret").is_none());
+
+        let invalid = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/items",
+                    Some(json!({
+                        "type": "password",
+                        "name": "Plain login",
+                        "secret": "secret",
+                        "fields": { "enable_password": "not-valid-here" }
+                    })),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("invalid fields");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
