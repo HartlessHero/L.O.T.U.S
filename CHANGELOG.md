@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.2 — 2026-12-15
+
+- Remove the synthetic Environment root and the Tree scope. Access groups are now the top level; groups that can open the vault carry an `admin · unlock` marker.
+- Make Agents, Credentials and Assets scopes of the same tree: groups stay as roots, while only the selected layer remains expanded beneath them. `All groups` restores the full tree.
+- Remove the redundant synthetic Credentials and Assets roots from their pages so groups and ungrouped items begin at the top level.
+
 ## 0.25.1 — 2026-12-15
 
 - Make the full inheritance tree the default Environment view, renamed from the “All/Groups” lens to **Tree**. Access groups are the branches; agents, credentials and assets hang below them.
