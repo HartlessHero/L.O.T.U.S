@@ -2248,6 +2248,8 @@ struct GroupRequest {
     #[serde(default)]
     item_ids: Vec<String>,
     #[serde(default)]
+    credential_group_ids: Vec<String>,
+    #[serde(default)]
     agent_ids: Vec<String>,
     #[serde(default)]
     asset_ids: Vec<String>,
@@ -3537,6 +3539,7 @@ async fn create_group(
             request.can_unlock,
             access_mode,
             &item_ids,
+            &request.credential_group_ids,
             &request.agent_ids,
             &request.asset_ids,
             &request.asset_group_ids,
@@ -3610,6 +3613,7 @@ async fn update_group(
             request.high_risk,
             access_mode,
             &item_ids,
+            &request.credential_group_ids,
             &request.agent_ids,
             &request.asset_ids,
             &request.asset_group_ids,
@@ -7813,6 +7817,10 @@ mod tests {
         let listed = body(list).await;
         assert!(listed["items"][0].get("fields").is_none());
         assert!(listed["items"][0].get("secret").is_none());
+        let listed_text = serde_json::to_string(&listed).expect("list body text");
+        assert!(!listed_text.contains("enable-secret"));
+        assert!(!listed_text.contains("community-secret"));
+        assert!(!listed_text.contains("login-secret"));
 
         let invalid = app
             .clone()

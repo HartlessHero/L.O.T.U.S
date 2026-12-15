@@ -547,7 +547,7 @@ function renderCredentialFocusInspector() {
     title.textContent = group.name;
     kind.textContent = "Credential group";
     meta.textContent = `${plural(members.length, "credential", "credentials")} · organization only`;
-    el("credential-group-description").textContent = group.description || "No description.";
+    el("credential-group-focus-description").textContent = group.description || "No description.";
     el("credential-group-note").textContent = "Group membership is a label. It does not grant access; Environment and asset alignment still decide use.";
     renderCredentialGroupMembersList(group);
     el("credential-group-actions").textContent = "";
@@ -727,8 +727,7 @@ async function loadManagement() {
   renderSeasons();
   renderBackups();
   renderEnrollments();
-  renderAssets();
-  renderAssetGroups();
+  renderAssetFocus();
   renderCredentialFocus();
   renderAlignments();
   renderEnvironment();
@@ -1168,82 +1167,6 @@ function checkList(container, entries, selected, name) {
     label.append(input, text);
     container.append(label);
   }
-}
-
-function renderAssets() {
-  const query = (el("asset-search")?.value || "").trim().toLowerCase();
-  const assets = state.assets.filter((asset) => {
-    const haystack = `${asset.name} ${asset.address} ${asset.kind}`.toLowerCase();
-    return !query || haystack.includes(query);
-  });
-  const list = el("asset-list");
-  if (!list) {
-    renderAssetFocus();
-    return;
-  }
-  list.textContent = "";
-  el("asset-count").textContent = plural(state.assets.length, "asset", "assets");
-  for (const asset of assets) {
-    const row = document.createElement("li");
-    row.className = "group-row";
-    const body = document.createElement("div");
-    const name = document.createElement("span");
-    name.className = "group-name";
-    name.textContent = asset.name;
-    const meta = document.createElement("span");
-    meta.className = "group-meta";
-    const target = asset.kind === "host" && asset.port !== 22
-      ? `${asset.address}:${asset.port}`
-      : asset.address;
-    meta.textContent = `${assetKindLabel(asset.kind)} · ${target}`;
-    body.append(name, meta);
-    const actions = document.createElement("div");
-    actions.className = "row-actions";
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "quiet";
-    edit.textContent = "Edit";
-    edit.addEventListener("click", () => beginAssetEdit(asset.id));
-    actions.append(edit);
-    row.append(body, actions);
-    list.append(row);
-  }
-  el("asset-empty").hidden = state.assets.length > 0;
-  renderAssetGroupMembers();
-}
-
-function renderAssetGroups() {
-  const list = el("asset-group-list");
-  if (!list) {
-    renderAssetFocus();
-    return;
-  }
-  list.textContent = "";
-  el("asset-group-count").textContent = plural(state.assetGroups.length, "group", "groups");
-  for (const group of state.assetGroups) {
-    const row = document.createElement("li");
-    row.className = "group-row";
-    const body = document.createElement("div");
-    const name = document.createElement("span");
-    name.className = "group-name";
-    name.textContent = group.name;
-    const meta = document.createElement("span");
-    meta.className = "group-meta";
-    meta.textContent = plural(group.asset_ids.length, "asset", "assets");
-    body.append(name, meta);
-    const actions = document.createElement("div");
-    actions.className = "row-actions";
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "quiet";
-    edit.textContent = "Edit";
-    edit.addEventListener("click", () => beginAssetGroupEdit(group.id));
-    actions.append(edit);
-    row.append(body, actions);
-    list.append(row);
-  }
-  el("asset-group-empty").hidden = state.assetGroups.length > 0;
-  renderAssetGroupMembers();
 }
 
 function renderAssetGroupMembers() {
@@ -2512,7 +2435,8 @@ function fillCredentialGroupTransferList(list, query) {
   for (const credentialGroup of groups) {
     const members = credentialGroup.item_ids.map((id) => itemById(id)).filter(Boolean);
     const label = `${credentialGroup.name} · ${plural(members.length, "credential", "credentials")}`;
-    if (needle && !label.toLowerCase().includes(needle)) continue;
+    const haystack = [label, ...members.map((item) => item.name || item.id)].join(" ").toLowerCase();
+    if (needle && !haystack.includes(needle)) continue;
     list.append(transferGroupShell(
       label,
       groupDraftCredentialGroups.has(credentialGroup.id),
@@ -2559,7 +2483,8 @@ function fillAssetGroupTransferList(list, query) {
   for (const assetGroup of groups) {
     const members = assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean);
     const label = `${assetGroup.name} · ${plural(members.length, "asset", "assets")}`;
-    if (needle && !label.toLowerCase().includes(needle)) continue;
+    const haystack = [label, ...members.map((asset) => assetLabel(asset))].join(" ").toLowerCase();
+    if (needle && !haystack.includes(needle)) continue;
     list.append(transferGroupShell(
       label,
       groupDraftAssetGroups.has(assetGroup.id),
@@ -4781,6 +4706,35 @@ function setupDropTargets() {
   }
 }
 
+function renderGroupAccessPreview() {
+  const preview = el("group-access-preview");
+  if (!preview) return;
+  const activeAgents = [...groupDraftAgents].filter((id) => {
+    const agent = state.agents.find((entry) => entry.id === id);
+    return agent && agent.status === "active";
+  });
+  const items = [...groupDraftItems];
+  if (!activeAgents.length || !items.length) {
+    preview.textContent = "Add at least one active agent and one credential to preview effective access.";
+    return;
+  }
+  const existing = new Set(
+    state.policies
+      .filter((policy) => policy.mode === "grant")
+      .map((policy) => `${policy.agent_id}:${policy.item_id}`),
+  );
+  let newPairs = 0;
+  let existingPairs = 0;
+  for (const agentId of activeAgents) {
+    for (const itemId of items) {
+      if (existing.has(`${agentId}:${itemId}`)) existingPairs += 1;
+      else newPairs += 1;
+    }
+  }
+  const total = activeAgents.length * items.length;
+  preview.textContent = `${activeAgents.length} active agent${activeAgents.length === 1 ? "" : "s"} × ${items.length} credential${items.length === 1 ? "" : "s"} = ${total} pair${total === 1 ? "" : "s"} · ${newPairs} new access rule${newPairs === 1 ? "" : "s"}, ${existingPairs} already present. Applying adds missing rules; removing a member does not revoke existing access.`;
+}
+
 function renderGroups() {
   const availableAgents = el("group-agents-available");
   const selectedAgents = el("group-agents-selected");
@@ -4831,6 +4785,7 @@ function renderGroups() {
   const selectedAssetGroupCount = [...groupDraftAssetGroups].filter((id) => id !== UNGROUPED_ASSETS).length;
   el("group-asset-group-count").textContent = `${assetGroupEntries.length} total · ${selectedAssetGroupCount} assigned`;
   el("group-asset-group-selected-count").textContent = `${selectedAssetGroupCount} selected`;
+  renderGroupAccessPreview();
 
   const list = el("group-list");
   list.textContent = "";
@@ -5208,12 +5163,16 @@ function beginGroupEdit(id, opener = null) {
       groupDraftAssets.add(assetId);
     }
   }
+  const storedCredentialGroups = (group.credential_group_ids || [])
+    .filter((id) => credentialGroupById(id));
   groupDraftCredentialGroups = new Set(
-    state.credentialGroups
-      .filter((credentialGroup) =>
-        credentialGroup.item_ids.length > 0
-        && credentialGroup.item_ids.every((id) => group.item_ids.includes(id)))
-      .map((credentialGroup) => credentialGroup.id),
+    storedCredentialGroups.length
+      ? storedCredentialGroups
+      : state.credentialGroups
+          .filter((credentialGroup) =>
+            credentialGroup.item_ids.length > 0
+            && credentialGroup.item_ids.every((id) => group.item_ids.includes(id)))
+          .map((credentialGroup) => credentialGroup.id),
   );
   state.selectedEnvironment = { kind: "group", id };
   el("group-name").value = group.name;
@@ -5271,6 +5230,19 @@ async function deleteGroup(id, name) {
   }
 }
 
+let eventFilter = "";
+
+function eventHaystack(event) {
+  return [
+    event.action,
+    ACTION_LABELS[event.action],
+    event.decision,
+    eventActorLabel(event),
+    eventTargetLabel(event),
+    event.reason,
+  ].filter(Boolean).join(" ").toLowerCase();
+}
+
 async function loadEvents({ append = false, before = null } = {}) {
   const limit = Number(el("event-limit").value) || 50;
   const query = new URLSearchParams({ limit: String(limit) });
@@ -5285,9 +5257,14 @@ async function loadEvents({ append = false, before = null } = {}) {
 function renderEvents() {
   const list = el("event-list");
   if (!list) return;
+  const filtered = state.events.filter((event) =>
+    !eventFilter || eventHaystack(event).includes(eventFilter));
   list.textContent = "";
-  el("event-empty").hidden = state.events.length !== 0;
-  for (const event of state.events) {
+  el("event-empty").hidden = filtered.length !== 0;
+  el("event-empty").textContent = eventFilter
+    ? "No events match this filter on the loaded page."
+    : "No activity yet.";
+  for (const event of filtered) {
     const row = document.createElement("li");
     const head = document.createElement("div");
     head.className = "event-head";
@@ -5315,12 +5292,12 @@ function renderEvents() {
     row.append(head, meta);
     list.append(row);
   }
-  const count = state.events.length;
-  const oldest = count ? state.events[count - 1].seq : null;
-  const newest = count ? state.events[0].seq : null;
+  const count = filtered.length;
+  const oldest = count ? filtered[count - 1].seq : null;
+  const newest = count ? filtered[0].seq : null;
   el("event-status").textContent = count
-    ? `Showing #${oldest}–#${newest}${state.eventNextBefore ? " · older events available" : " · end of log"}`
-    : "";
+    ? `Showing #${oldest}–#${newest}${state.eventNextBefore ? " · older events available" : " · end of log"}${eventFilter ? ` · ${count} of ${state.events.length} on this page` : ""}`
+    : (eventFilter && state.events.length ? "No events match this filter on the loaded page." : "");
   el("events-older").hidden = state.eventNextBefore === null;
   renderBloom();
 }
@@ -6755,7 +6732,6 @@ el("backup-run").addEventListener("click", async () => {
 });
 
 el("asset-kind").addEventListener("change", syncAssetFields);
-el("asset-search")?.addEventListener("input", renderAssets);
 el("asset-focus-new-group").addEventListener("click", () => {
   resetAssetGroupForm();
   openAssetGroupSheet(el("asset-focus-new-group"));
@@ -6795,7 +6771,6 @@ el("asset-form").addEventListener("submit", async (event) => {
   }
 });
 
-el("asset-cancel")?.addEventListener("click", resetAssetForm);
 el("asset-delete").addEventListener("click", async () => {
   if (!editingAsset) return;
   const asset = assetById(editingAsset);
@@ -6833,13 +6808,13 @@ el("asset-group-form").addEventListener("submit", async (event) => {
     resetAssetGroupForm();
     closeAssetGroupSheet();
     await loadManagement();
+    if (editingGroup) renderGroups();
     message(editing ? "Asset group updated." : "Asset group added.");
   } catch (error) {
     message(error.message, "error");
   }
 });
 
-el("asset-group-cancel")?.addEventListener("click", resetAssetGroupForm);
 el("asset-group-delete").addEventListener("click", async () => {
   if (!editingAssetGroup) return;
   const group = assetGroupById(editingAssetGroup);
@@ -6880,6 +6855,7 @@ el("credential-group-form").addEventListener("submit", async (event) => {
     closeCredentialGroupSheet();
     selectedCredentialGroup = groupId;
     await loadManagement();
+    if (editingGroup) renderGroups();
     message(editing ? "Credential group updated." : "Credential group created.");
   } catch (error) {
     message(error.message, "error");
@@ -6912,6 +6888,16 @@ el("credential-group-sheet-close").addEventListener("click", () => {
 el("credential-focus-new-group").addEventListener("click", () => {
   resetCredentialGroupForm();
   openCredentialGroupSheet(el("credential-focus-new-group"));
+});
+
+el("group-new-credential-group").addEventListener("click", () => {
+  resetCredentialGroupForm();
+  openCredentialGroupSheet(el("group-new-credential-group"));
+});
+
+el("group-new-asset-group").addEventListener("click", () => {
+  resetAssetGroupForm();
+  openAssetGroupSheet(el("group-new-asset-group"));
 });
 
 el("credential-group-align-list").addEventListener("change", (event) => {
@@ -6989,18 +6975,26 @@ el("alignment-save").addEventListener("click", async () => {
 el("group-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
-  const expandedItems = new Set(groupDraftItems);
-  for (const groupId of groupDraftCredentialGroups) {
-    const group = credentialGroupById(groupId);
-    for (const itemId of group?.item_ids || []) expandedItems.add(itemId);
-  }
+  const credentialGroupIds = [...groupDraftCredentialGroups].filter(
+    (id) => id !== UNGROUPED_CREDENTIALS && credentialGroupById(id),
+  );
+  const groupedItems = new Set(
+    credentialGroupIds.flatMap((id) => credentialGroupById(id)?.item_ids || []),
+  );
+  const assetGroupIds = [...groupDraftAssetGroups].filter(
+    (id) => id !== UNGROUPED_ASSETS && assetGroupById(id),
+  );
+  const groupedAssets = new Set(
+    assetGroupIds.flatMap((id) => assetGroupById(id)?.asset_ids || []),
+  );
   const payload = {
     name: el("group-name").value,
     can_unlock: el("group-unlock").checked,
-    item_ids: [...expandedItems],
+    item_ids: [...groupDraftItems].filter((id) => !groupedItems.has(id)),
+    credential_group_ids: credentialGroupIds,
     agent_ids: [...groupDraftAgents],
-    asset_ids: [...groupDraftAssets],
-    asset_group_ids: [...groupDraftAssetGroups].filter((id) => id !== UNGROUPED_ASSETS),
+    asset_ids: [...groupDraftAssets].filter((id) => !groupedAssets.has(id)),
+    asset_group_ids: assetGroupIds,
   };
   const editing = editingGroup;
   try {
@@ -7183,6 +7177,11 @@ el("events-older").addEventListener("click", () => {
   loadEvents({ append: true, before: state.eventNextBefore }).catch((error) =>
     message(error.message),
   );
+});
+
+el("event-filter").addEventListener("input", () => {
+  eventFilter = el("event-filter").value.trim().toLowerCase();
+  renderEvents();
 });
 
 el("event-limit").addEventListener("change", () => {

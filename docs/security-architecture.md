@@ -267,6 +267,10 @@ Supporting controls:
   secret delivery, and there is no agent-facing secret-return endpoint. An agent exercises a credential through
   `ssh_exec` or `proxy_request`. Changing policy access requires the GUI. The Bearer can still
   reveal an item in the admin GUI for vault management; that route is not exposed to agents.
+- Access groups may link credential groups. Effective membership is the union of direct
+  credentials and the current members of every linked credential group (`group_effective_items`);
+  a credential-group edit changes effective access immediately. Apply still creates the missing
+  policies, and removing a member does not revoke an existing policy.
 - Group membership grants access. The legacy `high_risk` field is metadata only; there is no
   approval queue in v0.12.0. Group apply creates missing use policies and never changes a
   credential's disclosure setting because disclosure is not configurable.

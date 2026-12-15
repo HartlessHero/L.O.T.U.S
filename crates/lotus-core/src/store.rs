@@ -27,7 +27,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "12";
+const SCHEMA_VERSION: &str = "13";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -82,6 +82,7 @@ pub struct Group {
     pub can_unlock: bool,
     pub access_mode: GroupAccessMode,
     pub item_ids: Vec<String>,
+    pub credential_group_ids: Vec<String>,
     pub agent_ids: Vec<String>,
     pub asset_ids: Vec<String>,
     pub asset_group_ids: Vec<String>,
@@ -470,6 +471,22 @@ CREATE TABLE IF NOT EXISTS credential_group_items (
     item_id             BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     PRIMARY KEY(credential_group_id, item_id)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_credential_groups (
+    group_id             TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    credential_group_id  TEXT NOT NULL REFERENCES credential_groups(id) ON DELETE CASCADE,
+    PRIMARY KEY(group_id, credential_group_id)
+) STRICT;
+
+-- Effective credential membership for an access group: direct credentials
+-- plus every credential currently inside each linked credential group. The
+-- view keeps access groups live when a credential group changes.
+CREATE VIEW IF NOT EXISTS group_effective_items AS
+SELECT group_id, item_id FROM group_items
+UNION
+SELECT gcg.group_id, cgi.item_id
+FROM group_credential_groups gcg
+JOIN credential_group_items cgi ON cgi.credential_group_id = gcg.credential_group_id;
 
 CREATE TABLE IF NOT EXISTS credential_assets (
     item_id  BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -975,7 +992,10 @@ impl Store {
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "12" => {}
+                "13" => {}
+                "12" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "11" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -2144,7 +2164,7 @@ impl Store {
             "SELECT g.id
              FROM groups g
              JOIN group_agents ga ON ga.group_id = g.id
-             JOIN group_items gi ON gi.group_id = g.id
+             JOIN group_effective_items gi ON gi.group_id = g.id
              WHERE ga.agent_id = ?1 AND gi.item_id = ?2
              ORDER BY g.id",
         )?;
@@ -2819,7 +2839,7 @@ impl Store {
             .query_row(
                 "SELECT 1 FROM groups g
                  JOIN group_agents ga ON ga.group_id = g.id AND ga.agent_id = ?1
-                 JOIN group_items gi ON gi.group_id = g.id AND gi.item_id = ?2
+                 JOIN group_effective_items gi ON gi.group_id = g.id AND gi.item_id = ?2
                  WHERE EXISTS (
                      SELECT 1 FROM group_assets ga2
                      WHERE ga2.group_id = g.id AND ga2.asset_id = ?3
@@ -2899,7 +2919,7 @@ impl Store {
         let direct = tx.execute(
             "INSERT OR IGNORE INTO credential_assets (item_id, asset_id)
              SELECT gi.item_id, ga.asset_id
-             FROM group_items gi
+             FROM group_effective_items gi
              JOIN group_assets ga ON ga.group_id = gi.group_id
              WHERE gi.group_id = ?1",
             params![group_id],
@@ -2907,7 +2927,7 @@ impl Store {
         let grouped = tx.execute(
             "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
              SELECT gi.item_id, gag.asset_group_id
-             FROM group_items gi
+             FROM group_effective_items gi
              JOIN group_asset_groups gag ON gag.group_id = gi.group_id
              WHERE gi.group_id = ?1",
             params![group_id],
@@ -2935,6 +2955,16 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn group_credential_group_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT credential_group_id FROM group_credential_groups WHERE group_id = ?1
+             ORDER BY credential_group_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Create a named credential/agent group. Membership is a bundle, not a
     /// grant; callers must apply it separately to create policies.
     // The argument list mirrors the stored group columns; splitting it into a
@@ -2947,6 +2977,7 @@ impl Store {
         can_unlock: bool,
         access_mode: GroupAccessMode,
         item_ids: &[ItemId],
+        credential_group_ids: &[String],
         agent_ids: &[String],
         asset_ids: &[String],
         asset_group_ids: &[String],
@@ -2964,6 +2995,9 @@ impl Store {
             if exists.is_none() {
                 return Err(StoreError::NotFound);
             }
+        }
+        for credential_group_id in credential_group_ids {
+            self.get_credential_group(credential_group_id)?;
         }
         for agent_id in agent_ids {
             self.get_agent(agent_id)?;
@@ -2995,6 +3029,13 @@ impl Store {
             tx.execute(
                 "INSERT OR IGNORE INTO group_items (group_id, item_id) VALUES (?1, ?2)",
                 params![id, &item_id.0[..]],
+            )?;
+        }
+        for credential_group_id in credential_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_credential_groups (group_id, credential_group_id)
+                 VALUES (?1, ?2)",
+                params![id, credential_group_id],
             )?;
         }
         for agent_id in agent_ids {
@@ -3031,6 +3072,7 @@ impl Store {
         high_risk: bool,
         access_mode: GroupAccessMode,
         item_ids: &[ItemId],
+        credential_group_ids: &[String],
         agent_ids: &[String],
         asset_ids: &[String],
         asset_group_ids: &[String],
@@ -3048,6 +3090,9 @@ impl Store {
             if exists.is_none() {
                 return Err(StoreError::NotFound);
             }
+        }
+        for credential_group_id in credential_group_ids {
+            self.get_credential_group(credential_group_id)?;
         }
         for agent_id in agent_ids {
             self.get_agent(agent_id)?;
@@ -3077,6 +3122,10 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         tx.execute("DELETE FROM group_items WHERE group_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM group_credential_groups WHERE group_id = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM group_agents WHERE group_id = ?1", params![id])?;
         tx.execute("DELETE FROM group_assets WHERE group_id = ?1", params![id])?;
         tx.execute(
@@ -3087,6 +3136,13 @@ impl Store {
             tx.execute(
                 "INSERT OR IGNORE INTO group_items (group_id, item_id) VALUES (?1, ?2)",
                 params![id, &item_id.0[..]],
+            )?;
+        }
+        for credential_group_id in credential_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_credential_groups (group_id, credential_group_id)
+                 VALUES (?1, ?2)",
+                params![id, credential_group_id],
             )?;
         }
         for agent_id in agent_ids {
@@ -3134,6 +3190,7 @@ impl Store {
             let (id, name, high_risk, can_unlock, access_mode, created_at, updated_at) = row?;
             groups.push(Group {
                 item_ids: self.group_item_ids(&id)?,
+                credential_group_ids: self.group_credential_group_ids(&id)?,
                 agent_ids: self.group_agent_ids(&id)?,
                 asset_ids: self.group_asset_ids(&id)?,
                 asset_group_ids: self.group_asset_group_ids(&id)?,
@@ -3173,6 +3230,7 @@ impl Store {
             row.ok_or(StoreError::NotFound)?;
         Ok(Group {
             item_ids: self.group_item_ids(&id)?,
+            credential_group_ids: self.group_credential_group_ids(&id)?,
             agent_ids: self.group_agent_ids(&id)?,
             asset_ids: self.group_asset_ids(&id)?,
             asset_group_ids: self.group_asset_group_ids(&id)?,
@@ -3540,7 +3598,7 @@ impl Store {
 
     fn group_item_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT lower(hex(item_id)) FROM group_items WHERE group_id = ?1 ORDER BY item_id",
+            "SELECT lower(hex(item_id)) FROM group_effective_items WHERE group_id = ?1 ORDER BY item_id",
         )?;
         let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
@@ -3662,7 +3720,7 @@ impl Store {
             "SELECT EXISTS(
                  SELECT 1
                  FROM group_agents ga
-                 JOIN group_items gi ON gi.group_id = ga.group_id
+                 JOIN group_effective_items gi ON gi.group_id = ga.group_id
                  WHERE ga.agent_id = ?1 AND gi.item_id = ?2
              )",
             params![agent_id, &item_id.0[..]],
@@ -4261,6 +4319,60 @@ mod tests {
     }
 
     #[test]
+    fn group_credential_references_track_group_membership() {
+        let (store, vault) = initialized();
+        let first = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("first item");
+        let second = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("second item");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("folder-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let folder = store
+            .create_credential_group("Folder", None, &[first.to_hex()])
+            .expect("credential group");
+        let group = store
+            .create_group(
+                "Folder readers",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[],
+                std::slice::from_ref(&folder.id),
+                std::slice::from_ref(&agent.id),
+                &[],
+                &[],
+            )
+            .expect("group");
+        assert_eq!(group.credential_group_ids, vec![folder.id.clone()]);
+        assert_eq!(group.item_ids, vec![first.to_hex()]);
+        assert!(
+            store
+                .item_inherited_by_agent_group(&agent.id, &first)
+                .expect("inherited first")
+        );
+
+        store
+            .update_credential_group(&folder.id, "Folder", None, &[second.to_hex()])
+            .expect("move folder");
+        let refreshed = store.get_group(&group.id).expect("group after move");
+        assert_eq!(refreshed.item_ids, vec![second.to_hex()]);
+        assert!(
+            store
+                .item_inherited_by_agent_group(&agent.id, &second)
+                .expect("inherited second")
+        );
+        assert!(
+            !store
+                .item_inherited_by_agent_group(&agent.id, &first)
+                .expect("first no longer inherited")
+        );
+    }
+
+    #[test]
     fn group_inheritance_is_distinct_from_a_direct_policy() {
         let (store, vault) = initialized();
         let group_item = store
@@ -4280,6 +4392,7 @@ mod tests {
                 false,
                 GroupAccessMode::Inherit,
                 &[group_item],
+                &[],
                 std::slice::from_ref(&agent.id),
                 &[],
                 &[],
@@ -4401,6 +4514,7 @@ mod tests {
                 false,
                 GroupAccessMode::Inherit,
                 std::slice::from_ref(&item),
+                &[],
                 std::slice::from_ref(&agent.id),
                 std::slice::from_ref(&direct.id),
                 std::slice::from_ref(&asset_group.id),
@@ -4471,6 +4585,7 @@ mod tests {
                 false,
                 GroupAccessMode::Inherit,
                 &[item_id],
+                &[],
                 std::slice::from_ref(&agent.id),
                 &[],
                 &[],
@@ -4637,6 +4752,7 @@ mod tests {
                 false,
                 GroupAccessMode::Inherit,
                 std::slice::from_ref(&item),
+                &[],
                 std::slice::from_ref(&agent.id),
                 std::slice::from_ref(&bastion.id),
                 std::slice::from_ref(&web_group.id),
@@ -4665,6 +4781,7 @@ mod tests {
                 false,
                 GroupAccessMode::Inherit,
                 std::slice::from_ref(&item),
+                &[],
                 std::slice::from_ref(&agent.id),
                 &[],
                 &[],
@@ -4702,6 +4819,7 @@ mod tests {
                 false,
                 GroupAccessMode::Inherit,
                 std::slice::from_ref(&group_item),
+                &[],
                 std::slice::from_ref(&agent.id),
                 &[],
                 &[],
@@ -4786,7 +4904,7 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"12");
+        assert_eq!(version, b"13");
         assert!(store.list_agents().expect("agents").is_empty());
         let proposal_table: i64 = store
             .conn

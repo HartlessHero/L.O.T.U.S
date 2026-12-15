@@ -340,7 +340,7 @@
                   <button id="delete-button" type="button" class="danger">Delete credential</button>
                 </article>
                 <div id="credential-group-detail" hidden>
-                  <p id="credential-group-description" class="muted"></p>
+                  <p id="credential-group-focus-description" class="muted"></p>
                   <p id="credential-group-note" class="field-hint"></p>
                   <ul id="credential-group-members-list" class="tree-panel"></ul>
                   <div id="credential-group-actions" class="button-row"></div>
@@ -714,6 +714,7 @@
               </div>
             </div>
             <div class="event-controls">
+              <input id="event-filter" class="filter" type="search" placeholder="Filter activity" aria-label="Filter activity">
               <label for="event-limit">Per page</label>
               <select id="event-limit">
                 <option value="25">25</option>
@@ -919,7 +920,7 @@
 
       <div class="transfer-grid single">
         <section class="transfer-column">
-          <div class="transfer-head"><span>Credential groups</span><span id="group-credential-group-count" class="count"></span></div>
+          <div class="transfer-head"><span>Credential groups</span><span class="transfer-head-actions"><span id="group-credential-group-count" class="count"></span><button id="group-new-credential-group" type="button" class="quiet transfer-new">+ New</button></span></div>
           <input id="group-credential-group-search" class="filter" type="search" placeholder="Filter credential groups" aria-label="Filter credential groups">
           <ul id="group-credential-groups-available" class="transfer-list" data-drop="credentialgroups-remove"></ul>
           <p class="field-hint">Shows every credential group. Click Add or Remove to change membership.</p>
@@ -931,7 +932,7 @@
           <p class="field-hint">Click a credential group here to remove it.</p>
         </section>
       </div>
-      <p class="field-hint">Adding a credential group adds its current members to this environment. The group is a shortcut, not a stored permission; re-save after changing the group.</p>
+      <p class="field-hint">Adding a credential group links it to this environment. Membership changes follow the group immediately; the group itself never grants access until the environment is applied.</p>
 
       <div class="transfer-grid single">
         <section class="transfer-column">
@@ -950,7 +951,7 @@
 
       <div class="transfer-grid single">
         <section class="transfer-column">
-          <div class="transfer-head"><span>Asset groups</span><span id="group-asset-group-count" class="count"></span></div>
+          <div class="transfer-head"><span>Asset groups</span><span class="transfer-head-actions"><span id="group-asset-group-count" class="count"></span><button id="group-new-asset-group" type="button" class="quiet transfer-new">+ New</button></span></div>
           <input id="group-asset-group-search" class="filter" type="search" placeholder="Filter asset groups" aria-label="Filter asset groups">
           <ul id="group-asset-groups-available" class="transfer-list" data-drop="assetgroups-remove"></ul>
           <p class="field-hint">Shows every asset group. Click Add or Remove.</p>
@@ -967,6 +968,7 @@
       <p class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
       <p class="field-hint">Agents use credentials through the proxy or SSH executor; raw secrets are not exposed.</p>
       <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group and aligns each credential to the group's targets; removing a member does not revoke access already granted.</p>
+      <div id="group-access-preview" class="access-preview" role="status" aria-live="polite"></div>
       <div class="agent-schedule-editor">
         <div class="section-head">
           <div>

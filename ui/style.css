@@ -1141,3 +1141,9 @@ body.sheet-open { overflow: hidden; }
 @media (max-width: 900px) {
   .proposal-layout { grid-template-columns: 1fr; }
 }
+
+.transfer-head-actions { display: inline-flex; align-items: center; gap: 0.45rem; margin-left: auto; }
+.transfer-new { padding: 0.18rem 0.45rem; font-size: 0.7rem; }
+.access-preview { border: 1px solid var(--line); background: rgba(8, 16, 23, 0.35); padding: 0.55rem 0.65rem; border-radius: 8px; color: var(--muted); font-size: 0.78rem; }
+.access-preview strong { color: var(--text); }
+.event-controls .filter { width: 12rem; min-width: 8rem; }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.26.0 — 2026-12-15
+
+- Link access groups to credential groups as live references. Effective credential membership is now direct credentials plus every credential currently inside each linked credential group, so credential-group changes no longer leave an environment stale (schema 13, `group_effective_items`).
+- Add an effective-access preview to the access-group sheet: active agents × credentials, new access rules versus already-present rules, and an explicit reminder that removing a member does not revoke existing access.
+- Filter nested credential- and asset-group rows by their contained member names, not only by the group title.
+- Add **+ New** actions beside Credential groups and Asset groups so a missing group can be created without leaving the access-group sheet.
+- Assert that credential field secrets never appear anywhere in the `/api/items` list response.
+
 ## 0.25.7 — 2026-12-15
 
 - Remove the standalone Credentials and Assets lists from the access-group editor. Settings now expose only **Credential groups**, **Agents**, and **Asset groups**.
