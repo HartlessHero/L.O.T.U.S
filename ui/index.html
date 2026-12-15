@@ -427,7 +427,15 @@
                   <h3>Proposals</h3>
                   <p class="muted">Changes staged by agents. Nothing is applied until you approve it.</p>
                 </div>
-                <span id="proposal-count" class="count"></span>
+                <div class="proposal-list-tools">
+                  <label class="inline proposal-select-all"><input id="proposal-select-all" type="checkbox"> Select all</label>
+                  <span id="proposal-count" class="count"></span>
+                </div>
+              </div>
+              <div id="proposal-bulk" class="proposal-bulk" hidden>
+                <span id="proposal-selected-count" class="muted"></span>
+                <button id="proposal-bulk-delete" type="button" class="quiet danger">Delete selected</button>
+                <button id="proposal-bulk-clear" type="button" class="quiet">Clear</button>
               </div>
               <p id="proposal-empty" class="empty-state">No proposals waiting.</p>
               <ul id="proposal-list" class="proposal-list"></ul>
@@ -796,7 +804,7 @@
   </main>
 
   <footer class="footer">
-    <span>Local only · 127.0.0.1</span>
+    <span id="access-label">Local only · 127.0.0.1</span>
     <span id="version-label"></span>
   </footer>
 

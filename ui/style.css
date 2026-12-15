@@ -1007,6 +1007,23 @@ body.sheet-open { overflow: hidden; }
 .proposal-list-card,
 .proposal-detail-card { min-width: 0; }
 .proposal-list { list-style: none; margin: 0.8rem 0 0; padding: 0; display: grid; gap: 0.4rem; }
+.proposal-item { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.45rem; align-items: start; }
+.proposal-select { width: auto; flex: none; margin: 0.8rem 0 0 0.15rem; }
+.proposal-list-tools { display: flex; flex-direction: column; align-items: flex-end; gap: 0.35rem; }
+.proposal-select-all { margin: 0; font-size: 0.78rem; color: var(--muted); }
+.proposal-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.7rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(20, 34, 45, 0.5);
+}
+.proposal-bulk .muted { margin-right: auto; }
+.proposal-bulk button { margin: 0; }
 .proposal-row {
   width: 100%;
   text-align: left;

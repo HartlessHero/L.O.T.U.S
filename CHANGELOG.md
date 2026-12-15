@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.22.1 — 2026-12-15
+
+- Mask proposal secrets as `***` in the GUI diff; the server continues to return only the `set`/`replace` marker, never the value.
+- Add proposal selection checkboxes, **Select all**, and a **Delete selected** action for deleting one or many proposals at once.
+- The footer now reports the actual access path (`Local only` or `Network · host:port`) instead of always claiming `Local only · 127.0.0.1`.
+
 ## 0.22.0 — 2026-12-15
 
 - Admins can delete any proposal from the GUI Proposals tab. Deleting a pending proposal discards it without applying it; deleting a decided proposal removes the record while leaving the applied change in place. Audited as `proposal.delete`.

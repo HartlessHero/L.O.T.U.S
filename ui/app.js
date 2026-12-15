@@ -28,6 +28,7 @@ const state = {
 
 let pendingEnrollment = null;
 let selectedProposalId = null;
+const selectedProposalIds = new Set();
 let editingGroup = null;
 let editingItem = null;
 let editingAsset = null;
@@ -294,6 +295,19 @@ async function api(path, options = {}) {
   return data;
 }
 
+function renderAccessLabel() {
+  const label = el("access-label");
+  if (!label) return;
+  const host = (window.location.hostname || "").replace(/^\[|\]$/g, "");
+  const local = host === "127.0.0.1" || host === "::1" || host === "localhost";
+  const endpoint = state.gui && state.gui.enabled ? state.gui.endpoint : "";
+  label.textContent = endpoint
+    ? `Network · ${endpoint}`
+    : local
+      ? "Local only · 127.0.0.1"
+      : `Network · ${window.location.host}`;
+}
+
 async function refreshStatus() {
   const status = await api("/api/status");
   state.status = status;
@@ -314,6 +328,7 @@ async function refreshStatus() {
     }
   }
   const needsSession = status.initialized && !status.locked && !state.session;
+  renderAccessLabel();
   el("version-label").textContent = `v${status.version}`;
   el("status-pill").textContent = status.locked ? "locked" : "unlocked";
   el("status-pill").className = `pill ${status.locked ? "locked" : "unlocked"}`;
@@ -426,7 +441,12 @@ async function loadManagement() {
   updateEnrollmentState();
 }
 
-function proposalValue(value) {
+function proposalValue(value, field = "") {
+  if (field === "secret" || field.endsWith(".secret")) {
+    return value === null || value === undefined || value === "" || value === "not set"
+      ? "not set"
+      : "***";
+  }
   if (value === null || value === undefined) return "—";
   if (Array.isArray(value)) {
     if (!value.length) return "none";
@@ -491,9 +511,9 @@ function renderProposalDetail() {
       field.scope = "row";
       field.textContent = proposalFieldLabel(change.field);
       const before = document.createElement("td");
-      before.textContent = proposalValue(change.before);
+      before.textContent = proposalValue(change.before, change.field);
       const after = document.createElement("td");
-      after.textContent = proposalValue(change.after);
+      after.textContent = proposalValue(change.after, change.field);
       row.append(field, before, after);
       rows.append(row);
     }
@@ -508,9 +528,27 @@ function renderProposalDetail() {
   el("proposal-delete").disabled = false;
 }
 
+function syncProposalSelection() {
+  const total = state.proposals.length;
+  const selected = state.proposals.filter((proposal) => selectedProposalIds.has(proposal.id)).length;
+  const selectAll = el("proposal-select-all");
+  if (selectAll) {
+    selectAll.disabled = total === 0;
+    selectAll.checked = total > 0 && selected === total;
+    selectAll.indeterminate = selected > 0 && selected < total;
+  }
+  const bulk = el("proposal-bulk");
+  if (bulk) bulk.hidden = selected === 0;
+  const count = el("proposal-selected-count");
+  if (count) count.textContent = `${selected} selected`;
+}
+
 function renderProposals() {
   const list = el("proposal-list");
   list.textContent = "";
+  for (const id of [...selectedProposalIds]) {
+    if (!state.proposals.some((proposal) => proposal.id === id)) selectedProposalIds.delete(id);
+  }
   const pending = state.proposals.filter((proposal) => proposal.status === "pending");
   el("proposal-count").textContent = `${pending.length} pending`;
   el("proposal-empty").hidden = state.proposals.length > 0;
@@ -522,6 +560,18 @@ function renderProposals() {
   }
   for (const proposal of state.proposals) {
     const item = document.createElement("li");
+    item.className = "proposal-item";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "proposal-select";
+    checkbox.checked = selectedProposalIds.has(proposal.id);
+    checkbox.setAttribute("aria-label", `Select ${proposal.title || "proposal"}`);
+    checkbox.addEventListener("click", (event) => event.stopPropagation());
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedProposalIds.add(proposal.id);
+      else selectedProposalIds.delete(proposal.id);
+      syncProposalSelection();
+    });
     const button = document.createElement("button");
     button.type = "button";
     button.className = "proposal-row";
@@ -537,10 +587,54 @@ function renderProposals() {
       selectedProposalId = proposal.id;
       renderProposals();
     });
-    item.append(button);
+    item.append(checkbox, button);
     list.append(item);
   }
+  syncProposalSelection();
   renderProposalDetail();
+}
+
+async function deleteSelectedProposals() {
+  const ids = [...selectedProposalIds];
+  if (!ids.length) return;
+  const chosen = state.proposals.filter((proposal) => selectedProposalIds.has(proposal.id));
+  const pending = chosen.filter((proposal) => proposal.status === "pending").length;
+  const approved = chosen.filter((proposal) => proposal.status === "approved").length;
+  const note = pending ? ` ${pending} pending change${pending === 1 ? "" : "s"} will be discarded.` : "";
+  const appliedNote = approved ? " Applied changes stay." : "";
+  if (!window.confirm(`Delete ${ids.length} proposal${ids.length === 1 ? "" : "s"}?${note}${appliedNote}`)) return;
+  const deleteButton = el("proposal-bulk-delete");
+  deleteButton.disabled = true;
+  let deleted = 0;
+  let firstError = "";
+  for (const id of ids) {
+    try {
+      await api(`/api/proposals/${encodeURIComponent(id)}/delete`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      deleted += 1;
+    } catch (error) {
+      if (!firstError) firstError = error.message;
+    }
+  }
+  selectedProposalIds.clear();
+  selectedProposalId = null;
+  try {
+    await loadManagement();
+  } catch (error) {
+    message(error.message, "error");
+    deleteButton.disabled = false;
+    renderProposals();
+    return;
+  }
+  renderProposals();
+  if (deleted === ids.length) {
+    message(`${deleted} proposal${deleted === 1 ? "" : "s"} deleted.`);
+  } else {
+    message(`${deleted} of ${ids.length} deleted. ${firstError}`, "error");
+  }
+  deleteButton.disabled = false;
 }
 
 async function decideProposal(action) {
@@ -604,6 +698,18 @@ async function deleteProposal() {
 el("proposal-approve").addEventListener("click", () => decideProposal("approve"));
 el("proposal-reject").addEventListener("click", () => decideProposal("reject"));
 el("proposal-delete").addEventListener("click", deleteProposal);
+el("proposal-select-all").addEventListener("change", (event) => {
+  selectedProposalIds.clear();
+  if (event.target.checked) {
+    for (const proposal of state.proposals) selectedProposalIds.add(proposal.id);
+  }
+  renderProposals();
+});
+el("proposal-bulk-delete").addEventListener("click", deleteSelectedProposals);
+el("proposal-bulk-clear").addEventListener("click", () => {
+  selectedProposalIds.clear();
+  renderProposals();
+});
 
 function fillSelect(select, values, label) {
   select.textContent = "";
@@ -1570,6 +1676,7 @@ function guiPortOf(value) {
 function renderGui() {
   const gui = state.gui || { enabled: false, bind: "127.0.0.1:8710", allowed_ips: [] };
   const enabled = Boolean(gui.enabled);
+  renderAccessLabel();
   const pill = el("gui-pill");
   if (pill) {
     pill.textContent = enabled ? "network" : "local";
