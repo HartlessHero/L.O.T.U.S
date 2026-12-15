@@ -5695,7 +5695,7 @@ async fn call_executor(
 enum ProxyAuthPlan {
     Header {
         header_name: HeaderName,
-        value: String,
+        value: HeaderValue,
     },
     Basic {
         username: String,
@@ -6123,10 +6123,21 @@ async fn agent_proxy(
             ProxyAuth::Header => {
                 let header_name = HeaderName::from_bytes(proxy.header.as_bytes())
                     .map_err(|_| internal(&"proxy header"))?;
-                ProxyAuthPlan::Header {
-                    header_name,
-                    value: secret,
-                }
+                let Some(value) = HeaderValue::from_str(&secret).ok() else {
+                    audit_agent(
+                        &mut inner,
+                        &agent_id,
+                        "proxy.deny",
+                        Decision::Deny,
+                        Some("header"),
+                        Some(format!("item:{}", item_id.to_hex())),
+                    )?;
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "credential cannot be used as a header value",
+                    ));
+                };
+                ProxyAuthPlan::Header { header_name, value }
             }
             ProxyAuth::Basic => {
                 let Some(username) = item
@@ -6890,6 +6901,13 @@ mod tests {
             &network,
             &reqwest::Url::parse("http://192.0.2.1/x").unwrap()
         ));
+        assert!(
+            !asset_matches_proxy_url(
+                &network,
+                &reqwest::Url::parse("http://localhost:8080/x").unwrap()
+            ),
+            "a network asset must not resolve hostnames"
+        );
 
         let domain = asset(AssetKind::Domain, "example.com", 0);
         assert!(asset_matches_proxy_url(
@@ -9280,7 +9298,10 @@ mod tests {
             .expect("listen");
         let address = listener.local_addr().expect("addr");
         tokio::spawn(async move {
-            let app = Router::new().route("/echo", post(proxy_echo));
+            let app = Router::new().route("/echo", post(proxy_echo)).route(
+                "/redirect",
+                axum::routing::get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/echo")]) }),
+            );
             let _ = axum::serve(listener, app).await;
         });
 
@@ -9549,6 +9570,7 @@ mod tests {
             request: unaligned_request,
         };
         let response = agent_api
+            .clone()
             .oneshot(post_agent("/agent/request", json!(signed_unaligned)))
             .await
             .expect("unaligned grant");
@@ -9556,6 +9578,231 @@ mod tests {
             response.status(),
             StatusCode::FORBIDDEN,
             "a credential with no asset alignment must not receive an automatic proxy grant"
+        );
+
+        let edge_grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Proxy,
+            purpose: "proxy URL validation".into(),
+            ttl_s: 60,
+            nonce: "auto-proxy-edge-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let edge_grant = SignedAgentRequest {
+            signature: agent_key.sign(&edge_grant_request).unwrap(),
+            request: edge_grant_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(edge_grant)))
+            .await
+            .expect("edge grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let edge_grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("edge grant id")
+            .to_owned();
+
+        for (index, unsafe_url) in [
+            "file:///etc/passwd".to_owned(),
+            format!("http://user:pass@127.0.0.1:{}/echo", address.port()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let proxy_request = ProxyRequest {
+                agent_id: agent_id.clone(),
+                grant_id: edge_grant_id.clone(),
+                method: "GET".into(),
+                url: unsafe_url.clone(),
+                body: None,
+                nonce: format!("auto-proxy-unsafe-url-{index}"),
+                issued_at: now_unix().expect("clock"),
+            };
+            let signed_proxy = SignedProxyRequest {
+                signature: agent_key.sign(&proxy_request).unwrap(),
+                request: proxy_request,
+            };
+            let response = agent_api
+                .clone()
+                .oneshot(post_agent("/agent/proxy", json!(signed_proxy)))
+                .await
+                .expect("unsafe url proxy");
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "unsafe URL must be rejected before any route is used: {unsafe_url}"
+            );
+        }
+
+        let oversized = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id: edge_grant_id.clone(),
+            method: "POST".into(),
+            url: format!("http://127.0.0.1:{}/echo", address.port()),
+            body: Some("x".repeat(64 * 1024 + 1)),
+            nonce: "auto-proxy-oversized-body".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_oversized = SignedProxyRequest {
+            signature: agent_key.sign(&oversized).unwrap(),
+            request: oversized,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/proxy", json!(signed_oversized)))
+            .await
+            .expect("oversized proxy");
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request bodies above 64 KiB must be rejected"
+        );
+
+        let redirect_request = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id: edge_grant_id,
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{}/redirect", address.port()),
+            body: None,
+            nonce: "auto-proxy-redirect".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_redirect = SignedProxyRequest {
+            signature: agent_key.sign(&redirect_request).unwrap(),
+            request: redirect_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/proxy", json!(signed_redirect)))
+            .await
+            .expect("redirect proxy");
+        assert_eq!(response.status(), StatusCode::OK);
+        let redirect = body(response).await;
+        assert_eq!(
+            redirect["status"], 302,
+            "the proxy must return an upstream redirect without following it"
+        );
+
+        let bad_header = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "token",
+                    "name": "Header-unsafe token",
+                    "secret": "bad\nheader"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui
+            .clone()
+            .oneshot(bad_header)
+            .await
+            .expect("bad header item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bad_header_id = body(response).await["id"]
+            .as_str()
+            .expect("bad header id")
+            .to_owned();
+        let align_bad_header = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{bad_header_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(align_bad_header)
+                .await
+                .expect("align bad header")
+                .status(),
+            StatusCode::OK
+        );
+        let bad_header_policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": bad_header_id,
+                    "mode": "grant"
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(bad_header_policy)
+                .await
+                .expect("bad header policy")
+                .status(),
+            StatusCode::OK
+        );
+        let bad_header_grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: bad_header_id,
+            mode: GrantMode::Proxy,
+            purpose: "header injection test".into(),
+            ttl_s: 60,
+            nonce: "auto-proxy-bad-header-grant".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let bad_header_grant = SignedAgentRequest {
+            signature: agent_key.sign(&bad_header_grant_request).unwrap(),
+            request: bad_header_grant_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(post_agent("/agent/request", json!(bad_header_grant)))
+            .await
+            .expect("bad header grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bad_header_grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("bad header grant id")
+            .to_owned();
+        let bad_header_proxy = ProxyRequest {
+            agent_id: agent_id.clone(),
+            grant_id: bad_header_grant_id.clone(),
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{}/echo", address.port()),
+            body: None,
+            nonce: "auto-proxy-bad-header-call".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let bad_header_signed_proxy = SignedProxyRequest {
+            signature: agent_key.sign(&bad_header_proxy).unwrap(),
+            request: bad_header_proxy,
+        };
+        let response = agent_api
+            .oneshot(post_agent("/agent/proxy", json!(bad_header_signed_proxy)))
+            .await
+            .expect("bad header proxy");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "a credential containing a header newline must be refused"
+        );
+        let grants = authed(request(Method::GET, "/api/grants", None), &cookie, &csrf);
+        let response = gui.clone().oneshot(grants).await.expect("grants");
+        let grants = body(response).await;
+        let header_grant = grants["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|grant| grant["id"] == bad_header_grant_id)
+            .expect("bad header grant");
+        assert_eq!(
+            header_grant["status"], "active",
+            "an unsafe header value must not spend the grant"
         );
 
         let policies = authed(request(Method::GET, "/api/policies", None), &cookie, &csrf);

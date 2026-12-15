@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.18.9 — 2026-12-15
+
+Proxy input hardening.
+
+- Header credentials are validated as HTTP header values before the grant is redeemed. A secret
+  containing CR/LF is denied with `proxy.deny` reason `header` and leaves the grant active.
+- Added integration coverage for non-HTTP URLs, embedded URL userinfo, request bodies above
+  64 KiB, and upstream redirects that must not be followed.
+- Added a network-asset check proving hostnames are not resolved as IP scope.
+
 ## 0.18.8 — 2026-12-15
 
 Proxy hardening.

@@ -528,7 +528,7 @@ Every v1 invariant has a passing test in CI. INV-10 is the exception and is not 
 stateful signer ships in v1, only the `Signer` trait. The restore drill refuses rollback. The
 release is reproducible and signed, with an SBOM. Signed releases are intentionally deferred
 until the operator says otherwise; this section describes the intended v1 bar, not the current
-0.18.8 build. `lotus-verify` validates an exported bundle
+0.18.9 build. `lotus-verify` validates an exported bundle
 without the daemon. The threat model has had an external review, and the GUI and agent API have
 had a penetration test. The user guide, agent integration guide and audit verification guide are
 written.
