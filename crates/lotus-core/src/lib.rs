@@ -24,9 +24,9 @@ pub mod vault;
 
 pub use agent::{
     Agent, AgentAccessMode, AgentAuthProof, AgentKey, AgentRequest, AgentStatus, AgentUnlockMode,
-    ExecRequest, FormLogin, Grant, GrantMode, GrantStatus, Policy, ProxyAuth, ProxyPolicy,
-    ProxyRequest, SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
-    verify as verify_agent_signature,
+    ExecRequest, FormLogin, Grant, GrantMode, GrantStatus, Policy, ProposalRequest, ProxyAuth,
+    ProxyPolicy, ProxyRequest, SignedAgentRequest, SignedExecRequest, SignedProposalRequest,
+    SignedProxyRequest, verify as verify_agent_signature,
 };
 pub use audit::{
     ActorType, AuditEvent, AuditKey, AuditLog, Decision, DetailValue, EventInput, Source, Surface,
@@ -44,8 +44,8 @@ pub use recovery::{RecoveryEnvelope, RecoveryKey};
 pub use secret::{ItemKey, RootKey, VaultKey};
 pub use store::{
     AgentEnrollment, AgentUnlockWrap, Asset, AssetGroup, AssetKind, Group, GroupAccessMode,
-    GroupSeason, ItemId, ItemPayload, ItemSummary, ItemType, Season, SeasonMode, Store, StoreError,
-    StoredItem, UseMode,
+    GroupSeason, ItemId, ItemPayload, ItemSummary, ItemType, Proposal, ProposalStatus, Season,
+    SeasonMode, Store, StoreError, StoredItem, UseMode,
 };
 pub use vault::{create_vault, unlock_vault, wrap_vault_key};
 

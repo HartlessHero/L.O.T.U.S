@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.20.0 — 2026-12-15
+
+Agent-staged proposals.
+
+- Agents can stage metadata-only changes over MCP with `propose_change`, inspect them with
+  `list_proposals` and `get_proposal`, and withdraw a pending request. Supported kinds cover
+  credentials, assets, asset groups, and environment membership.
+- Proposals are encrypted under the vault key and bound to the owning agent. A proposal never
+  contains a secret: a credential create is an empty shell and a credential update preserves the
+  existing secret.
+- The GUI adds a **Proposals** tab with a current-versus-proposed diff and explicit Approve and
+  Reject actions. Approval applies the change and records `proposal.approve` / `proposal.apply`;
+  agents cannot approve their own proposals.
+- Schema 11 adds the encrypted `proposals` table.
+
 ## 0.19.0 — 2026-12-15
 
 Agent plaintext reveal removed.

@@ -286,6 +286,25 @@ pub struct SignedAgentRequest {
     pub signature: String,
 }
 
+/// A signed, metadata-only change staged by an agent. `data` is the typed
+/// proposal body; it is encrypted at rest by the daemon and never contains a
+/// secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalRequest {
+    pub agent_id: String,
+    pub kind: String,
+    pub title: String,
+    pub data: Value,
+    pub nonce: String,
+    pub issued_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedProposalRequest {
+    pub request: ProposalRequest,
+    pub signature: String,
+}
+
 /// Proof of possession for an agent route that has no signed request body.
 /// The signature is bound to the HTTP method and exact path so a proof
 /// captured for one route cannot be replayed against another.

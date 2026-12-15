@@ -1,0 +1,850 @@
+//! Agent-staged changes ("proposals") and the server-side diff/apply path.
+//!
+//! A proposal is metadata only. Secrets are never accepted here: a credential
+//! create makes an empty shell for the Bearer to fill in, and a credential
+//! update preserves the existing secret. This keeps the model out of the
+//! secret path while letting agents prepare onboarding and configuration
+//! changes for explicit GUI approval.
+
+use lotus_core::{
+    Asset, AssetGroup, AssetKind, Group, GroupAccessMode, ItemId, ItemPayload, ItemType, Proposal,
+    Store, VaultKey,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposalDocument {
+    pub title: String,
+    pub change: ProposalChange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum ProposalChange {
+    #[serde(rename = "credential.create")]
+    CredentialCreate { credential: CredentialDraft },
+    #[serde(rename = "credential.update")]
+    CredentialUpdate {
+        item_id: String,
+        changes: CredentialPatch,
+    },
+    #[serde(rename = "asset.create")]
+    AssetCreate {
+        name: String,
+        asset_kind: AssetKind,
+        address: String,
+        #[serde(default)]
+        port: u16,
+        #[serde(default)]
+        notes: Option<String>,
+    },
+    #[serde(rename = "asset.update")]
+    AssetUpdate {
+        asset_id: String,
+        changes: AssetPatch,
+    },
+    #[serde(rename = "asset_group.create")]
+    AssetGroupCreate {
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        asset_ids: Vec<String>,
+    },
+    #[serde(rename = "asset_group.update")]
+    AssetGroupUpdate {
+        asset_group_id: String,
+        changes: AssetGroupPatch,
+    },
+    #[serde(rename = "environment.create")]
+    EnvironmentCreate {
+        name: String,
+        #[serde(default)]
+        item_ids: Vec<String>,
+        #[serde(default)]
+        agent_ids: Vec<String>,
+        #[serde(default)]
+        asset_ids: Vec<String>,
+        #[serde(default)]
+        asset_group_ids: Vec<String>,
+    },
+    #[serde(rename = "environment.update")]
+    EnvironmentUpdate {
+        group_id: String,
+        changes: EnvironmentPatch,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialDraft {
+    pub name: String,
+    pub item_type: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetGroupPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub asset_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub item_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub agent_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub asset_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub asset_group_ids: Option<Vec<String>>,
+}
+
+pub struct Applied {
+    pub target_id: String,
+    pub target_label: String,
+    pub detail: Value,
+}
+
+pub fn parse_document(proposal: &Proposal) -> Result<ProposalDocument, String> {
+    serde_json::from_slice(&proposal.payload).map_err(|error| format!("proposal document: {error}"))
+}
+
+pub fn encode_document(document: &ProposalDocument) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(document).map_err(|error| format!("proposal document: {error}"))
+}
+
+pub fn change_kind(change: &ProposalChange) -> &'static str {
+    match change {
+        ProposalChange::CredentialCreate { .. } => "credential.create",
+        ProposalChange::CredentialUpdate { .. } => "credential.update",
+        ProposalChange::AssetCreate { .. } => "asset.create",
+        ProposalChange::AssetUpdate { .. } => "asset.update",
+        ProposalChange::AssetGroupCreate { .. } => "asset_group.create",
+        ProposalChange::AssetGroupUpdate { .. } => "asset_group.update",
+        ProposalChange::EnvironmentCreate { .. } => "environment.create",
+        ProposalChange::EnvironmentUpdate { .. } => "environment.update",
+    }
+}
+
+pub fn change_category(change: &ProposalChange) -> &'static str {
+    match change {
+        ProposalChange::CredentialCreate { .. } | ProposalChange::CredentialUpdate { .. } => {
+            "credential"
+        }
+        ProposalChange::AssetCreate { .. } | ProposalChange::AssetUpdate { .. } => "target",
+        ProposalChange::AssetGroupCreate { .. } | ProposalChange::AssetGroupUpdate { .. } => {
+            "target"
+        }
+        ProposalChange::EnvironmentCreate { .. } | ProposalChange::EnvironmentUpdate { .. } => {
+            "environment"
+        }
+    }
+}
+
+/// Combine the MCP tool's `kind` and `data` into the typed change. `data` must
+/// not repeat `kind`; it is inserted from the tool argument so the two cannot
+/// disagree.
+pub fn parse_change(kind: &str, data: &Value) -> Result<ProposalChange, String> {
+    let mut object = data
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "data must be a JSON object".to_owned())?;
+    object.insert("kind".to_owned(), Value::String(kind.to_owned()));
+    let change: ProposalChange =
+        serde_json::from_value(Value::Object(object)).map_err(|error| error.to_string())?;
+    if change_kind(&change) != kind {
+        return Err("proposal kind does not match data".to_owned());
+    }
+    Ok(change)
+}
+
+/// Reject payloads that would put secret material into a proposal. The agent
+/// has no legitimate reason to stage a secret; the Bearer enters it in the GUI.
+pub fn reject_secret_material(value: &Value) -> Result<(), String> {
+    fn walk(value: &Value) -> Result<(), String> {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let key = key.to_ascii_lowercase();
+                    if matches!(
+                        key.as_str(),
+                        "secret" | "password" | "private_key" | "token" | "secret_value"
+                    ) {
+                        return Err(format!("proposals cannot contain `{key}`"));
+                    }
+                    walk(child)?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(value)
+}
+
+fn non_empty(value: &str, field: &str, max: usize) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > max {
+        return Err(format!("{field} must be 1..{max} characters"));
+    }
+    Ok(())
+}
+
+fn check_ids(values: &[String], field: &str) -> Result<(), String> {
+    if values.len() > 512 {
+        return Err(format!("{field} has too many entries"));
+    }
+    for value in values {
+        non_empty(value, field, 128)?;
+    }
+    Ok(())
+}
+
+pub fn validate(change: &ProposalChange) -> Result<(), String> {
+    match change {
+        ProposalChange::CredentialCreate { credential } => {
+            non_empty(&credential.name, "name", 128)?;
+            let item_type = ItemType::parse(&credential.item_type)
+                .map_err(|_| "item_type must be password, token, or ssh".to_owned())?;
+            if !matches!(
+                item_type,
+                ItemType::Password | ItemType::Token | ItemType::SshKey
+            ) {
+                return Err("item_type must be password, token, or ssh".into());
+            }
+            if let Some(value) = &credential.username {
+                non_empty(value, "username", 256)?;
+            }
+            if let Some(value) = &credential.url {
+                non_empty(value, "url", 2048)?;
+            }
+            if let Some(value) = &credential.header {
+                non_empty(value, "header", 64)?;
+            }
+            if let Some(value) = &credential.prefix
+                && value.len() > 64
+            {
+                return Err("prefix is too long".into());
+            }
+        }
+        ProposalChange::CredentialUpdate { item_id, changes } => {
+            non_empty(item_id, "item_id", 32)?;
+            if let Some(value) = &changes.name {
+                non_empty(value, "name", 128)?;
+            }
+            if let Some(value) = &changes.username {
+                non_empty(value, "username", 256)?;
+            }
+            if let Some(value) = &changes.url {
+                non_empty(value, "url", 2048)?;
+            }
+            if let Some(value) = &changes.header {
+                non_empty(value, "header", 64)?;
+            }
+            if let Some(value) = &changes.prefix
+                && value.len() > 64
+            {
+                return Err("prefix is too long".into());
+            }
+        }
+        ProposalChange::AssetCreate {
+            name,
+            address,
+            notes,
+            ..
+        } => {
+            non_empty(name, "name", 128)?;
+            non_empty(address, "address", 253)?;
+            if let Some(notes) = notes
+                && notes.len() > 4000
+            {
+                return Err("notes are too long".into());
+            }
+        }
+        ProposalChange::AssetUpdate { asset_id, changes } => {
+            non_empty(asset_id, "asset_id", 32)?;
+            if let Some(name) = &changes.name {
+                non_empty(name, "name", 128)?;
+            }
+            if let Some(address) = &changes.address {
+                non_empty(address, "address", 253)?;
+            }
+        }
+        ProposalChange::AssetGroupCreate {
+            name,
+            description,
+            asset_ids,
+        } => {
+            non_empty(name, "name", 128)?;
+            if let Some(description) = description
+                && description.len() > 4000
+            {
+                return Err("description is too long".into());
+            }
+            check_ids(asset_ids, "asset_ids")?;
+        }
+        ProposalChange::AssetGroupUpdate {
+            asset_group_id,
+            changes,
+        } => {
+            non_empty(asset_group_id, "asset_group_id", 32)?;
+            if let Some(name) = &changes.name {
+                non_empty(name, "name", 128)?;
+            }
+            if let Some(ids) = &changes.asset_ids {
+                check_ids(ids, "asset_ids")?;
+            }
+        }
+        ProposalChange::EnvironmentCreate {
+            name,
+            item_ids,
+            agent_ids,
+            asset_ids,
+            asset_group_ids,
+        } => {
+            non_empty(name, "name", 128)?;
+            check_ids(item_ids, "item_ids")?;
+            check_ids(agent_ids, "agent_ids")?;
+            check_ids(asset_ids, "asset_ids")?;
+            check_ids(asset_group_ids, "asset_group_ids")?;
+        }
+        ProposalChange::EnvironmentUpdate { group_id, changes } => {
+            non_empty(group_id, "group_id", 32)?;
+            if let Some(name) = &changes.name {
+                non_empty(name, "name", 128)?;
+            }
+            for (label, values) in [
+                ("item_ids", changes.item_ids.as_deref()),
+                ("agent_ids", changes.agent_ids.as_deref()),
+                ("asset_ids", changes.asset_ids.as_deref()),
+                ("asset_group_ids", changes.asset_group_ids.as_deref()),
+            ] {
+                if let Some(values) = values {
+                    check_ids(values, label)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn item_type(value: &str) -> Result<ItemType, String> {
+    ItemType::parse(value).map_err(|_| "invalid item type".to_owned())
+}
+
+fn parse_item_ids(values: &[String]) -> Result<Vec<ItemId>, String> {
+    values
+        .iter()
+        .map(|value| ItemId::from_hex(value).map_err(|_| format!("invalid item id {value}")))
+        .collect()
+}
+
+fn credential_payload(current: &ItemPayload, changes: &CredentialPatch) -> ItemPayload {
+    let mut payload = current.clone();
+    if let Some(value) = &changes.name {
+        payload.name = value.trim().to_owned();
+    }
+    if let Some(value) = &changes.username {
+        payload.username = Some(value.trim().to_owned());
+    }
+    if let Some(value) = &changes.url {
+        payload.url = Some(value.trim().to_owned());
+    }
+    if let Some(value) = &changes.notes {
+        payload.notes = Some(value.trim().to_owned());
+    }
+    if let Some(value) = &changes.header {
+        payload.header = Some(value.trim().to_owned());
+    }
+    if let Some(value) = &changes.prefix {
+        payload.prefix = Some(value.trim().to_owned());
+    }
+    payload
+}
+
+fn credential_snapshot(item: &ItemPayload) -> Value {
+    json!({
+        "name": item.name,
+        "username": item.username,
+        "url": item.url,
+        "notes": item.notes,
+        "header": item.header,
+        "prefix": item.prefix,
+        "public_key": item.public_key,
+    })
+}
+
+fn asset_snapshot(asset: &Asset) -> Value {
+    json!({
+        "name": asset.name,
+        "kind": asset.kind,
+        "address": asset.address,
+        "port": asset.port,
+        "notes": asset.notes,
+    })
+}
+
+fn asset_group_snapshot(group: &AssetGroup) -> Value {
+    json!({
+        "name": group.name,
+        "description": group.description,
+        "asset_ids": group.asset_ids,
+    })
+}
+
+fn environment_snapshot(group: &Group) -> Value {
+    json!({
+        "name": group.name,
+        "item_ids": group.item_ids,
+        "agent_ids": group.agent_ids,
+        "asset_ids": group.asset_ids,
+        "asset_group_ids": group.asset_group_ids,
+    })
+}
+
+pub fn current_and_proposed(
+    store: &Store,
+    vault: &VaultKey,
+    change: &ProposalChange,
+) -> Result<(Value, Value), String> {
+    match change {
+        ProposalChange::CredentialCreate { credential } => Ok((
+            Value::Null,
+            json!({
+                "name": credential.name,
+                "type": credential.item_type,
+                "username": credential.username,
+                "url": credential.url,
+                "notes": credential.notes,
+                "header": credential.header,
+                "prefix": credential.prefix,
+            }),
+        )),
+        ProposalChange::CredentialUpdate { item_id, changes } => {
+            let id = ItemId::from_hex(item_id).map_err(|_| "invalid item_id".to_owned())?;
+            let item = store
+                .get_item(vault, &id)
+                .map_err(|error| format!("proposal target: {error}"))?;
+            let current = credential_snapshot(&item.payload);
+            let proposed = credential_snapshot(&credential_payload(&item.payload, changes));
+            Ok((current, proposed))
+        }
+        ProposalChange::AssetCreate {
+            name,
+            asset_kind,
+            address,
+            port,
+            notes,
+        } => Ok((
+            Value::Null,
+            json!({
+                "name": name,
+                "kind": asset_kind,
+                "address": address,
+                "port": port,
+                "notes": notes,
+            }),
+        )),
+        ProposalChange::AssetUpdate { asset_id, changes } => {
+            let asset = store
+                .get_asset(asset_id)
+                .map_err(|error| format!("proposal target: {error}"))?;
+            let current = asset_snapshot(&asset);
+            let mut proposed = current.clone();
+            let object = proposed
+                .as_object_mut()
+                .ok_or_else(|| "asset snapshot".to_owned())?;
+            if let Some(value) = &changes.name {
+                object.insert("name".into(), json!(value));
+            }
+            if let Some(value) = &changes.address {
+                object.insert("address".into(), json!(value));
+            }
+            if let Some(value) = changes.port {
+                object.insert("port".into(), json!(value));
+            }
+            if let Some(value) = &changes.notes {
+                object.insert("notes".into(), json!(value));
+            }
+            Ok((current, proposed))
+        }
+        ProposalChange::AssetGroupCreate {
+            name,
+            description,
+            asset_ids,
+        } => Ok((
+            Value::Null,
+            json!({
+                "name": name,
+                "description": description,
+                "asset_ids": asset_ids,
+            }),
+        )),
+        ProposalChange::AssetGroupUpdate {
+            asset_group_id,
+            changes,
+        } => {
+            let group = store
+                .get_asset_group(asset_group_id)
+                .map_err(|error| format!("proposal target: {error}"))?;
+            let current = asset_group_snapshot(&group);
+            let mut proposed = current.clone();
+            let object = proposed
+                .as_object_mut()
+                .ok_or_else(|| "asset group snapshot".to_owned())?;
+            if let Some(value) = &changes.name {
+                object.insert("name".into(), json!(value));
+            }
+            if let Some(value) = &changes.description {
+                object.insert("description".into(), json!(value));
+            }
+            if let Some(value) = &changes.asset_ids {
+                object.insert("asset_ids".into(), json!(value));
+            }
+            Ok((current, proposed))
+        }
+        ProposalChange::EnvironmentCreate {
+            name,
+            item_ids,
+            agent_ids,
+            asset_ids,
+            asset_group_ids,
+        } => Ok((
+            Value::Null,
+            json!({
+                "name": name,
+                "item_ids": item_ids,
+                "agent_ids": agent_ids,
+                "asset_ids": asset_ids,
+                "asset_group_ids": asset_group_ids,
+            }),
+        )),
+        ProposalChange::EnvironmentUpdate { group_id, changes } => {
+            let group = store
+                .get_group(group_id)
+                .map_err(|error| format!("proposal target: {error}"))?;
+            let current = environment_snapshot(&group);
+            let mut proposed = current.clone();
+            let object = proposed
+                .as_object_mut()
+                .ok_or_else(|| "environment snapshot".to_owned())?;
+            if let Some(value) = &changes.name {
+                object.insert("name".into(), json!(value));
+            }
+            if let Some(value) = &changes.item_ids {
+                object.insert("item_ids".into(), json!(value));
+            }
+            if let Some(value) = &changes.agent_ids {
+                object.insert("agent_ids".into(), json!(value));
+            }
+            if let Some(value) = &changes.asset_ids {
+                object.insert("asset_ids".into(), json!(value));
+            }
+            if let Some(value) = &changes.asset_group_ids {
+                object.insert("asset_group_ids".into(), json!(value));
+            }
+            Ok((current, proposed))
+        }
+    }
+}
+
+/// Flatten two JSON documents into field-level changes. Arrays are reported as
+/// one row so the GUI can show membership additions and removals together.
+pub fn diff(current: &Value, proposed: &Value) -> Vec<Value> {
+    fn flatten(value: &Value, prefix: &str, out: &mut Map<String, Value>) {
+        match value {
+            Value::Object(map) if !map.is_empty() => {
+                for (key, child) in map {
+                    let path = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    flatten(child, &path, out);
+                }
+            }
+            _ => {
+                out.insert(prefix.to_owned(), value.clone());
+            }
+        }
+    }
+
+    let mut before = Map::new();
+    let mut after = Map::new();
+    if !current.is_null() {
+        flatten(current, "", &mut before);
+    }
+    flatten(proposed, "", &mut after);
+    let mut keys: Vec<String> = before.keys().chain(after.keys()).cloned().collect();
+    keys.sort();
+    keys.dedup();
+    let mut changes = Vec::new();
+    for key in keys {
+        let old = before.get(&key).cloned().unwrap_or(Value::Null);
+        let new = after.get(&key).cloned().unwrap_or(Value::Null);
+        if old == new {
+            continue;
+        }
+        let change = if old.is_null() {
+            "added"
+        } else if new.is_null() {
+            "removed"
+        } else {
+            "changed"
+        };
+        changes.push(json!({
+            "field": key,
+            "before": old,
+            "after": new,
+            "change": change,
+        }));
+    }
+    changes
+}
+
+pub fn apply(
+    store: &mut Store,
+    vault: &VaultKey,
+    change: &ProposalChange,
+) -> Result<Applied, String> {
+    match change {
+        ProposalChange::CredentialCreate { credential } => {
+            let item_type = item_type(&credential.item_type)?;
+            let payload = ItemPayload {
+                name: credential.name.trim().to_owned(),
+                username: credential
+                    .username
+                    .as_ref()
+                    .map(|value| value.trim().to_owned()),
+                url: credential.url.as_ref().map(|value| value.trim().to_owned()),
+                notes: credential
+                    .notes
+                    .as_ref()
+                    .map(|value| value.trim().to_owned()),
+                secret: Vec::new(),
+                public_key: None,
+                header: credential
+                    .header
+                    .as_ref()
+                    .map(|value| value.trim().to_owned()),
+                prefix: credential
+                    .prefix
+                    .as_ref()
+                    .map(|value| value.trim().to_owned()),
+                canary: false,
+            };
+            let id = store
+                .insert_item(vault, item_type, &payload)
+                .map_err(|error| format!("apply credential: {error}"))?;
+            Ok(Applied {
+                target_id: id.to_hex(),
+                target_label: payload.name,
+                detail: json!({ "item_id": id.to_hex(), "secret_set": false }),
+            })
+        }
+        ProposalChange::CredentialUpdate { item_id, changes } => {
+            let id = ItemId::from_hex(item_id).map_err(|_| "invalid item_id".to_owned())?;
+            let item = store
+                .get_item(vault, &id)
+                .map_err(|error| format!("apply credential: {error}"))?;
+            let payload = credential_payload(&item.payload, changes);
+            let version = store
+                .update_item(vault, &id, &payload)
+                .map_err(|error| format!("apply credential: {error}"))?;
+            Ok(Applied {
+                target_id: id.to_hex(),
+                target_label: payload.name,
+                detail: json!({ "item_id": id.to_hex(), "version": version }),
+            })
+        }
+        ProposalChange::AssetCreate {
+            name,
+            asset_kind,
+            address,
+            port,
+            notes,
+        } => {
+            let asset = store
+                .create_asset(name, asset_kind.clone(), address, *port, notes.as_deref())
+                .map_err(|error| format!("apply target: {error}"))?;
+            Ok(Applied {
+                target_id: asset.id.clone(),
+                target_label: asset.name,
+                detail: json!({ "asset_id": asset.id }),
+            })
+        }
+        ProposalChange::AssetUpdate { asset_id, changes } => {
+            let asset = store
+                .get_asset(asset_id)
+                .map_err(|error| format!("apply target: {error}"))?;
+            let asset = store
+                .update_asset(
+                    asset_id,
+                    changes.name.as_deref().unwrap_or(&asset.name),
+                    asset.kind.clone(),
+                    changes.address.as_deref().unwrap_or(&asset.address),
+                    changes.port.unwrap_or(asset.port),
+                    changes.notes.as_deref().or(asset.notes.as_deref()),
+                )
+                .map_err(|error| format!("apply target: {error}"))?;
+            Ok(Applied {
+                target_id: asset.id.clone(),
+                target_label: asset.name,
+                detail: json!({ "asset_id": asset.id }),
+            })
+        }
+        ProposalChange::AssetGroupCreate {
+            name,
+            description,
+            asset_ids,
+        } => {
+            let group = store
+                .create_asset_group(name, description.as_deref(), asset_ids)
+                .map_err(|error| format!("apply target group: {error}"))?;
+            Ok(Applied {
+                target_id: group.id.clone(),
+                target_label: group.name,
+                detail: json!({ "asset_group_id": group.id }),
+            })
+        }
+        ProposalChange::AssetGroupUpdate {
+            asset_group_id,
+            changes,
+        } => {
+            let group = store
+                .get_asset_group(asset_group_id)
+                .map_err(|error| format!("apply target group: {error}"))?;
+            let group = store
+                .update_asset_group(
+                    asset_group_id,
+                    changes.name.as_deref().unwrap_or(&group.name),
+                    changes
+                        .description
+                        .as_deref()
+                        .or(group.description.as_deref()),
+                    changes.asset_ids.as_deref().unwrap_or(&group.asset_ids),
+                )
+                .map_err(|error| format!("apply target group: {error}"))?;
+            Ok(Applied {
+                target_id: group.id.clone(),
+                target_label: group.name,
+                detail: json!({ "asset_group_id": group.id }),
+            })
+        }
+        ProposalChange::EnvironmentCreate {
+            name,
+            item_ids,
+            agent_ids,
+            asset_ids,
+            asset_group_ids,
+        } => {
+            let items = parse_item_ids(item_ids)?;
+            let group = store
+                .create_group(
+                    name,
+                    false,
+                    false,
+                    GroupAccessMode::Inherit,
+                    &items,
+                    agent_ids,
+                    asset_ids,
+                    asset_group_ids,
+                )
+                .map_err(|error| format!("apply environment: {error}"))?;
+            Ok(Applied {
+                target_id: group.id.clone(),
+                target_label: group.name,
+                detail: json!({ "group_id": group.id }),
+            })
+        }
+        ProposalChange::EnvironmentUpdate { group_id, changes } => {
+            let group = store
+                .get_group(group_id)
+                .map_err(|error| format!("apply environment: {error}"))?;
+            let current_items = parse_item_ids(&group.item_ids)?;
+            let next_items = match &changes.item_ids {
+                Some(values) => parse_item_ids(values)?,
+                None => current_items,
+            };
+            let name = changes.name.as_deref().unwrap_or(&group.name);
+            let agent_ids = changes.agent_ids.as_deref().unwrap_or(&group.agent_ids);
+            let asset_ids = changes.asset_ids.as_deref().unwrap_or(&group.asset_ids);
+            let asset_group_ids = changes
+                .asset_group_ids
+                .as_deref()
+                .unwrap_or(&group.asset_group_ids);
+            let group = store
+                .update_group(
+                    group_id,
+                    name,
+                    group.high_risk,
+                    group.access_mode,
+                    &next_items,
+                    agent_ids,
+                    asset_ids,
+                    asset_group_ids,
+                )
+                .map_err(|error| format!("apply environment: {error}"))?;
+            Ok(Applied {
+                target_id: group.id.clone(),
+                target_label: group.name,
+                detail: json!({ "group_id": group.id }),
+            })
+        }
+    }
+}

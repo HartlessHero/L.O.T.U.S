@@ -3,6 +3,7 @@
 mod backup_target;
 mod gui_access;
 pub mod harden;
+mod proposals;
 mod tls;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -41,9 +42,9 @@ use lotus_core::{
     ActorType, AgentAccessMode, AgentAuthProof, AgentKey, AgentStatus, AgentUnlockMode, AssetKind,
     AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, FormLogin, Grant,
     GrantMode, GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
-    ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest, SignedExecRequest,
-    SignedProxyRequest, Store, StoreError, Surface, UseMode, VaultKey, create_bundle,
-    verify_agent_signature,
+    ProposalStatus, ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest,
+    SignedExecRequest, SignedProposalRequest, SignedProxyRequest, Store, StoreError, Surface,
+    UseMode, VaultKey, create_bundle, verify_agent_signature,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -543,6 +544,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/grants/{id}/approve", post(approve_grant))
         .route("/api/grants/{id}/deny", post(deny_grant))
         .route("/api/grants/{id}/revoke", post(revoke_grant))
+        .route("/api/proposals", get(list_proposals))
+        .route("/api/proposals/{id}", get(get_proposal))
+        .route("/api/proposals/{id}/approve", post(approve_proposal))
+        .route("/api/proposals/{id}/reject", post(reject_proposal))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -3945,6 +3950,15 @@ pub fn agent_router(state: AppState) -> Router {
         .route("/agent/request", post(agent_request))
         .route("/agent/exec", post(agent_exec))
         .route("/agent/proxy", post(agent_proxy))
+        .route(
+            "/agent/proposals",
+            get(agent_list_proposals).post(agent_create_proposal),
+        )
+        .route("/agent/proposals/{id}", get(agent_get_proposal))
+        .route(
+            "/agent/proposals/{id}/withdraw",
+            post(agent_withdraw_proposal),
+        )
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
 }
@@ -4543,6 +4557,370 @@ async fn agent_events(
     Ok(Json(json!({ "events": events })).into_response())
 }
 
+fn proposal_json(inner: &Inner, vault: &VaultKey, proposal: &lotus_core::Proposal) -> Value {
+    let document = proposals::parse_document(proposal);
+    let (title, change) = match &document {
+        Ok(document) => (document.title.clone(), Some(&document.change)),
+        Err(_) => ("Invalid proposal".to_owned(), None),
+    };
+    let (current, proposed, changes, target_error) = match change {
+        Some(change) => match proposals::current_and_proposed(&inner.store, vault, change) {
+            Ok((current, proposed)) => {
+                let changes = proposals::diff(&current, &proposed);
+                (current, proposed, changes, Value::Null)
+            }
+            Err(error) => (Value::Null, Value::Null, Vec::new(), json!(error)),
+        },
+        None => (
+            Value::Null,
+            Value::Null,
+            Vec::new(),
+            json!("invalid proposal"),
+        ),
+    };
+    json!({
+        "id": proposal.id,
+        "agent_id": proposal.agent_id,
+        "agent_name": inner.store.get_agent(&proposal.agent_id).ok().map(|agent| agent.name),
+        "kind": proposal.kind,
+        "category": change.map(proposals::change_category),
+        "title": title,
+        "status": proposal.status,
+        "created_at": proposal.created_at,
+        "updated_at": proposal.updated_at,
+        "decided_at": proposal.decided_at,
+        "decided_by": proposal.decided_by,
+        "applied_at": proposal.applied_at,
+        "error": proposal.error,
+        "current": current,
+        "proposed": proposed,
+        "changes": changes,
+        "target_error": target_error,
+        "secret_payload": false,
+    })
+}
+
+async fn agent_create_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(signed): Json<SignedProposalRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    let inner = &mut *inner;
+    maybe_autolock(inner);
+    let agent_id = agent_header(&headers)?;
+    if agent_id != signed.request.agent_id {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    let agent = inner
+        .store
+        .get_agent(&agent_id)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "authentication failed"))?;
+    if agent.status != AgentStatus::Active
+        || !verify_agent_signature(&agent.public_key, &signed.request, &signed.signature)
+    {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    if let Err(reason) = accept_agent_request(
+        inner,
+        &agent_id,
+        &signed.request.nonce,
+        signed.request.issued_at,
+    ) {
+        audit_agent(
+            inner,
+            &agent_id,
+            "proposal.create",
+            Decision::Deny,
+            Some(reason),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    active_agent(inner, &agent_id)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    proposals::reject_secret_material(&signed.request.data)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "proposals cannot contain secrets"))?;
+    let change = proposals::parse_change(&signed.request.kind, &signed.request.data)
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    proposals::validate(&change)
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    let title = signed.request.title.trim();
+    let title = if title.is_empty() {
+        format!(
+            "{} proposal",
+            proposals::change_kind(&change).replace('.', " ")
+        )
+    } else if title.len() > 160 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "title is too long"));
+    } else {
+        title.to_owned()
+    };
+    let document = proposals::ProposalDocument { title, change };
+    let payload = proposals::encode_document(&document).map_err(|error| internal(&error))?;
+    let proposal = {
+        let vault = inner
+            .vault
+            .as_ref()
+            .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+        inner
+            .store
+            .create_proposal(
+                vault,
+                &agent_id,
+                proposals::change_kind(&document.change),
+                &payload,
+            )
+            .map_err(|error| internal(&error))?
+    };
+    audit_agent(
+        inner,
+        &agent_id,
+        "proposal.create",
+        Decision::Allow,
+        Some("agent"),
+        Some(format!("proposal:{}", proposal.id)),
+    )?;
+    let vault = inner.vault.as_ref().expect("checked");
+    let body = proposal_json(inner, vault, &proposal);
+    Ok((StatusCode::CREATED, Json(body)).into_response())
+}
+
+async fn agent_list_proposals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let inner = state.lock_inner();
+    let agent_id = signed_agent(&state, &inner, &headers, "GET", "/agent/proposals")?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let vault = inner.vault.as_ref().expect("checked");
+    let proposals = inner
+        .store
+        .list_proposals(vault, Some(&agent_id), None)
+        .map_err(|error| internal(&error))?;
+    let body: Vec<Value> = proposals
+        .iter()
+        .map(|proposal| proposal_json(&inner, vault, proposal))
+        .collect();
+    Ok(Json(json!({ "proposals": body })).into_response())
+}
+
+async fn agent_get_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let inner = state.lock_inner();
+    let path = format!("/agent/proposals/{id}");
+    let agent_id = signed_agent(&state, &inner, &headers, "GET", &path)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let vault = inner.vault.as_ref().expect("checked");
+    let proposal = inner
+        .store
+        .get_proposal(vault, &id)
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "proposal not found"))?;
+    if proposal.agent_id != agent_id {
+        return Err(api_error(StatusCode::NOT_FOUND, "proposal not found"));
+    }
+    Ok(Json(proposal_json(&inner, vault, &proposal)).into_response())
+}
+
+async fn agent_withdraw_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    let inner = &mut *inner;
+    maybe_autolock(inner);
+    let path = format!("/agent/proposals/{id}/withdraw");
+    let agent_id = signed_agent(&state, inner, &headers, "POST", &path)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let proposal = {
+        let vault = inner.vault.as_ref().expect("checked");
+        inner
+            .store
+            .withdraw_proposal(vault, &id, &agent_id)
+            .map_err(|_| api_error(StatusCode::NOT_FOUND, "proposal not found"))?
+    };
+    audit_agent(
+        inner,
+        &agent_id,
+        "proposal.withdraw",
+        Decision::Allow,
+        Some("agent"),
+        Some(format!("proposal:{}", proposal.id)),
+    )?;
+    let vault = inner.vault.as_ref().expect("checked");
+    Ok(Json(proposal_json(inner, vault, &proposal)).into_response())
+}
+
+async fn list_proposals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let inner = state.lock_inner();
+    check_session(&inner, &headers, &state, false)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let vault = inner.vault.as_ref().expect("checked");
+    let proposals = inner
+        .store
+        .list_proposals(vault, None, None)
+        .map_err(|error| internal(&error))?;
+    let pending = proposals
+        .iter()
+        .filter(|proposal| proposal.status == ProposalStatus::Pending)
+        .count();
+    let body: Vec<Value> = proposals
+        .iter()
+        .map(|proposal| proposal_json(&inner, vault, proposal))
+        .collect();
+    Ok(Json(json!({ "proposals": body, "pending": pending })).into_response())
+}
+
+async fn get_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let inner = state.lock_inner();
+    check_session(&inner, &headers, &state, false)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let vault = inner.vault.as_ref().expect("checked");
+    let proposal = inner
+        .store
+        .get_proposal(vault, &id)
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "proposal not found"))?;
+    Ok(Json(proposal_json(&inner, vault, &proposal)).into_response())
+}
+
+async fn approve_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    let inner = &mut *inner;
+    maybe_autolock(inner);
+    check_session(inner, &headers, &state, true)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let proposal = inner
+        .store
+        .get_proposal(inner.vault.as_ref().expect("checked"), &id)
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "proposal not found"))?;
+    if proposal.status != ProposalStatus::Pending {
+        return Err(api_error(StatusCode::CONFLICT, "proposal is not pending"));
+    }
+    let document = proposals::parse_document(&proposal)
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    proposals::validate(&document.change)
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    audit_optional(
+        inner,
+        "proposal.approve",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("proposal:{id}")),
+    )?;
+    {
+        let vault = inner.vault.as_ref().expect("checked");
+        inner
+            .store
+            .decide_proposal(vault, &id, ProposalStatus::Approved, "human:bearer")
+            .map_err(|error| internal(&error))?;
+    }
+    let applied_result = {
+        let vault = inner.vault.as_ref().expect("checked");
+        proposals::apply(&mut inner.store, vault, &document.change)
+    };
+    match applied_result {
+        Ok(applied) => {
+            inner
+                .store
+                .mark_proposal_applied(&id)
+                .map_err(|error| internal(&error))?;
+            audit_optional(
+                inner,
+                "proposal.apply",
+                Decision::Allow,
+                Some("gui"),
+                Some(format!("proposal:{id}")),
+            )?;
+            let vault = inner.vault.as_ref().expect("checked");
+            let applied_proposal = inner
+                .store
+                .get_proposal(vault, &id)
+                .map_err(|error| internal(&error))?;
+            let mut body = proposal_json(inner, vault, &applied_proposal);
+            body["applied"] = json!({
+                "target_id": applied.target_id,
+                "target_label": applied.target_label,
+                "detail": applied.detail,
+            });
+            Ok(Json(body).into_response())
+        }
+        Err(error) => {
+            inner
+                .store
+                .mark_proposal_failed(&id, "apply failed")
+                .map_err(|store_error| internal(&store_error))?;
+            audit_optional(
+                inner,
+                "proposal.apply",
+                Decision::Deny,
+                Some("apply_failed"),
+                Some(format!("proposal:{id}")),
+            )?;
+            Err(api_error_owned(StatusCode::UNPROCESSABLE_ENTITY, error))
+        }
+    }
+}
+
+async fn reject_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    let inner = &mut *inner;
+    maybe_autolock(inner);
+    check_session(inner, &headers, &state, true)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    audit_optional(
+        inner,
+        "proposal.reject",
+        Decision::Deny,
+        Some("gui"),
+        Some(format!("proposal:{id}")),
+    )?;
+    let vault = inner.vault.as_ref().expect("checked");
+    inner
+        .store
+        .decide_proposal(vault, &id, ProposalStatus::Rejected, "human:bearer")
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "proposal not found"))?;
+    let proposal = inner
+        .store
+        .get_proposal(vault, &id)
+        .map_err(|error| internal(&error))?;
+    Ok(Json(proposal_json(inner, vault, &proposal)).into_response())
+}
+
 fn mcp_tool(name: &str, description: &str, signed: bool) -> Value {
     let input_schema = if signed {
         json!({
@@ -4587,6 +4965,45 @@ fn mcp_tools() -> Value {
             true
         ),
         mcp_tool("my_events", "List this agent's own audit events.", false),
+        json!({
+            "name": "propose_change",
+            "description": "Stage a metadata-only change for the Bearer to review and approve. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Never include a secret; a new credential is created as an empty shell and an update preserves the existing secret.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string" },
+                    "title": { "type": "string" },
+                    "data": { "type": "object" }
+                },
+                "required": ["kind", "data"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_proposals",
+            "description": "List this agent's staged proposals and their status.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "get_proposal",
+            "description": "Read one of this agent's staged proposals, including the current/proposed diff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "withdraw_proposal",
+            "description": "Withdraw a pending proposal owned by this agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
         json!({
             "name": "claim_seed",
             "description": "Claim this agent's one-time vault-generated seed. Store it locally; it disappears after this call.",
@@ -4666,12 +5083,34 @@ async fn agent_mcp(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let (http_method, path, body) = match name {
-        "whoami" => (Method::GET, "/agent/whoami", Value::Null),
-        "list_items" => (Method::GET, "/agent/items", Value::Null),
-        "my_events" => (Method::GET, "/agent/events", Value::Null),
-        "request_grant" => (Method::POST, "/agent/request", arguments),
-        "proxy_request" => (Method::POST, "/agent/proxy", arguments),
-        "claim_seed" => (Method::POST, "/agent/claim-seed", arguments),
+        "whoami" => (Method::GET, "/agent/whoami".to_owned(), Value::Null),
+        "list_items" => (Method::GET, "/agent/items".to_owned(), Value::Null),
+        "my_events" => (Method::GET, "/agent/events".to_owned(), Value::Null),
+        "request_grant" => (Method::POST, "/agent/request".to_owned(), arguments),
+        "proxy_request" => (Method::POST, "/agent/proxy".to_owned(), arguments),
+        "claim_seed" => (Method::POST, "/agent/claim-seed".to_owned(), arguments),
+        "propose_change" => (Method::POST, "/agent/proposals".to_owned(), arguments),
+        "list_proposals" => (Method::GET, "/agent/proposals".to_owned(), Value::Null),
+        "get_proposal" => {
+            let id = arguments
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "missing proposal id"))?;
+            (Method::GET, format!("/agent/proposals/{id}"), Value::Null)
+        }
+        "withdraw_proposal" => {
+            let id = arguments
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "missing proposal id"))?;
+            (
+                Method::POST,
+                format!("/agent/proposals/{id}/withdraw"),
+                Value::Null,
+            )
+        }
         _ => return Ok(mcp_error(id, -32602, "unknown tool")),
     };
 
@@ -10273,6 +10712,10 @@ mod tests {
                 "request_grant",
                 "proxy_request",
                 "my_events",
+                "propose_change",
+                "list_proposals",
+                "get_proposal",
+                "withdraw_proposal",
                 "claim_seed"
             ]
         );
@@ -10560,6 +11003,114 @@ mod tests {
         assert!(private_key.ends_with("-----END OPENSSH PRIVATE KEY-----\n"));
         assert!(public_key.starts_with("ssh-ed25519 "));
         assert!(public_key.ends_with(" lotus-bearer"));
+    }
+    #[tokio::test]
+    async fn agent_proposal_is_staged_and_approved_in_the_gui() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let agent_app = agent_router(state);
+        let (cookie, csrf) = login_tokens(&app).await;
+
+        let key = AgentKey::generate();
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/agents",
+                    Some(json!({"name": "proposal-test", "public_key": key.verifying_key_hex()})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("enroll");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let agent_id = body(response).await["id"]
+            .as_str()
+            .expect("agent id")
+            .to_owned();
+
+        let proposal = lotus_core::ProposalRequest {
+            agent_id: agent_id.clone(),
+            kind: "asset.create".into(),
+            title: "Add proposal target".into(),
+            data: json!({
+                "name": "Proposal target",
+                "asset_kind": "network",
+                "address": "10.77.0.0/24"
+            }),
+            nonce: "proposal-nonce-1".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedProposalRequest {
+            signature: key.sign(&proposal).expect("sign"),
+            request: proposal,
+        };
+        let response = agent_app
+            .clone()
+            .oneshot(add_header(
+                request(Method::POST, "/agent/proposals", Some(json!(signed))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("proposal");
+        let status = response.status();
+        let created = body(response).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let proposal_id = created["id"].as_str().expect("proposal id").to_owned();
+        assert_eq!(created["status"], "pending");
+        assert_eq!(created["secret_payload"], false);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/proposals", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("list");
+        let listed = body(response).await;
+        assert_eq!(listed["pending"], 1);
+        assert_eq!(listed["proposals"][0]["id"], proposal_id);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &format!("/api/proposals/{proposal_id}/approve"),
+                    Some(json!({})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("approve");
+        assert_eq!(response.status(), StatusCode::OK);
+        let approved = body(response).await;
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["applied"]["target_label"], "Proposal target");
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/assets", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("assets");
+        let assets = body(response).await;
+        assert!(
+            assets["assets"]
+                .as_array()
+                .expect("assets")
+                .iter()
+                .any(|asset| asset["address"] == "10.77.0.0/24")
+        );
     }
 }
 

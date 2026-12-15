@@ -95,6 +95,10 @@
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7" width="14" height="12" rx="3"></rect><path d="M9 11h.01M15 11h.01"></path><path d="M9 15h6"></path><path d="M12 3v4"></path></svg>
             <span class="nav-label">Agents</span>
           </button>
+          <button type="button" class="tab" role="tab" data-tab="proposals" aria-selected="false" title="Proposals">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10l3 3v13H7z"></path><path d="M10 9h7M10 13h7M10 17h4"></path></svg>
+            <span class="nav-label">Proposals</span>
+          </button>
           <button type="button" class="tab" role="tab" data-tab="schedules" aria-selected="false" title="Schedules">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M8 3v4M16 3v4M3 10h18"></path></svg>
             <span class="nav-label">Schedules</span>
@@ -413,6 +417,50 @@
             </p>
             <button id="enrollment-done" type="button">I stored the private seed</button>
           </section>
+        </section>
+
+        <section id="tab-proposals" class="tab-panel" role="tabpanel" aria-label="Proposals" hidden>
+          <div class="proposal-layout">
+            <section class="card proposal-list-card">
+              <div class="section-head">
+                <div>
+                  <h3>Proposals</h3>
+                  <p class="muted">Changes staged by agents. Nothing is applied until you approve it.</p>
+                </div>
+                <span id="proposal-count" class="count"></span>
+              </div>
+              <p id="proposal-empty" class="empty-state">No proposals waiting.</p>
+              <ul id="proposal-list" class="proposal-list"></ul>
+            </section>
+            <section class="card proposal-detail-card">
+              <div id="proposal-placeholder" class="empty-state">
+                <h3>Select a proposal</h3>
+                <p class="muted">Review the current and proposed state side by side before approving.</p>
+              </div>
+              <div id="proposal-detail" hidden>
+                <div class="section-head">
+                  <div>
+                    <h3 id="proposal-title"></h3>
+                    <p id="proposal-meta" class="muted"></p>
+                  </div>
+                  <span id="proposal-status" class="pill"></span>
+                </div>
+                <div id="proposal-summary" class="proposal-summary"></div>
+                <div class="proposal-diff-wrap">
+                  <table class="proposal-diff">
+                    <thead>
+                      <tr><th>Field</th><th>Current</th><th>Proposed</th></tr>
+                    </thead>
+                    <tbody id="proposal-diff"></tbody>
+                  </table>
+                </div>
+                <div id="proposal-actions" class="button-row" hidden>
+                  <button id="proposal-approve" type="button">Approve and apply</button>
+                  <button id="proposal-reject" type="button" class="quiet">Reject</button>
+                </div>
+              </div>
+            </section>
+          </div>
         </section>
 
         <section id="tab-schedules" class="tab-panel" role="tabpanel" aria-label="Schedules" hidden>

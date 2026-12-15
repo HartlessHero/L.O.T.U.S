@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lotus_core::aead;
 use lotus_core::agent::{
-    AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, ProxyRequest,
-    SignedAgentRequest, SignedExecRequest, SignedProxyRequest,
+    AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, ProposalRequest, ProxyRequest,
+    SignedAgentRequest, SignedExecRequest, SignedProposalRequest, SignedProxyRequest,
 };
 use lotus_core::kem::AgentKemKey;
 use serde_json::{Value, json};
@@ -435,6 +435,66 @@ impl Broker {
         let signed = SignedProxyRequest { request, signature };
         self.request("POST", "/agent/proxy", Some(json!(signed)), true)
     }
+
+    fn propose_change(&self, args: &Value) -> Result<Value, String> {
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let kind = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "kind is required".to_owned())?
+            .to_owned();
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let data = args
+            .get("data")
+            .cloned()
+            .ok_or_else(|| "data is required".to_owned())?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let request = ProposalRequest {
+            agent_id,
+            kind,
+            title,
+            data,
+            nonce: hex::encode(nonce),
+            issued_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "clock".to_owned())?
+                .as_secs() as i64,
+        };
+        let signature = self
+            .signing_key()?
+            .sign(&request)
+            .map_err(|error| error.to_string())?;
+        let signed = SignedProposalRequest { request, signature };
+        self.request("POST", "/agent/proposals", Some(json!(signed)), true)
+    }
+
+    fn list_proposals(&self) -> Result<Value, String> {
+        self.request("GET", "/agent/proposals", None, true)
+    }
+
+    fn get_proposal(&self, id: &str) -> Result<Value, String> {
+        self.request("GET", &format!("/agent/proposals/{id}"), None, true)
+    }
+
+    fn withdraw_proposal(&self, id: &str) -> Result<Value, String> {
+        self.request(
+            "POST",
+            &format!("/agent/proposals/{id}/withdraw"),
+            None,
+            true,
+        )
+    }
 }
 
 fn read_state(dir: &Path) -> Option<Value> {
@@ -520,6 +580,35 @@ fn tools() -> Value {
                 "required":["item_id","method","url"],
                 "additionalProperties":false
             })
+        ),
+        tool(
+            "propose_change",
+            "Stage a metadata-only change for the Bearer to review and approve in the Lotus GUI. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Never include a secret; a new credential becomes an empty shell and an update preserves the existing secret.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "kind":{"type":"string"},
+                    "title":{"type":"string"},
+                    "data":{"type":"object"}
+                },
+                "required":["kind","data"],
+                "additionalProperties":false
+            })
+        ),
+        tool(
+            "list_proposals",
+            "List this agent's staged proposals and their status.",
+            json!({"type":"object","properties":{},"additionalProperties":false})
+        ),
+        tool(
+            "get_proposal",
+            "Read one of this agent's staged proposals, including the current/proposed diff.",
+            json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false})
+        ),
+        tool(
+            "withdraw_proposal",
+            "Withdraw a pending proposal owned by this agent.",
+            json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false})
         ),
     ])
 }
@@ -626,6 +715,18 @@ fn main() {
                     ),
                     "ssh_exec" => broker.ssh_exec(&arguments),
                     "proxy_request" => broker.proxy_request(&arguments),
+                    "propose_change" => broker.propose_change(&arguments),
+                    "list_proposals" => broker.list_proposals(),
+                    "get_proposal" => arguments
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "id is required".to_owned())
+                        .and_then(|id| broker.get_proposal(id)),
+                    "withdraw_proposal" => arguments
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "id is required".to_owned())
+                        .and_then(|id| broker.withdraw_proposal(id)),
                     other => Err(format!("unknown tool {other}")),
                 };
                 response(id, tool_result(value))
@@ -651,8 +752,11 @@ mod tests {
         assert!(names.contains(&"proxy_request".to_owned()));
         assert!(names.contains(&"ssh_exec".to_owned()));
         assert!(names.contains(&"list_credentials".to_owned()));
+        assert!(names.contains(&"propose_change".to_owned()));
+        assert!(names.contains(&"list_proposals".to_owned()));
+        assert!(names.contains(&"withdraw_proposal".to_owned()));
         assert!(!names.contains(&"request_credential".to_owned()));
         assert!(!names.contains(&"redeem_credential".to_owned()));
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 11);
     }
 }

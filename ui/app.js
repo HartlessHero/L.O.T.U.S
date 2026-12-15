@@ -11,6 +11,7 @@ const state = {
   assets: [],
   assetGroups: [],
   enrollments: [],
+  proposals: [],
   seasons: [],
   groupSeasons: [],
   backups: null,
@@ -26,6 +27,7 @@ const state = {
 };
 
 let pendingEnrollment = null;
+let selectedProposalId = null;
 let editingGroup = null;
 let editingItem = null;
 let editingAsset = null;
@@ -98,6 +100,7 @@ const TAB_TITLES = {
   credentials: "Credentials",
   assets: "Assets",
   agents: "Agents",
+  proposals: "Proposals",
   schedules: "Schedules",
   requests: "Requests",
   activity: "Activity",
@@ -110,6 +113,7 @@ const TAB_SUBTITLES = {
   credentials: "Add, inspect, and reveal stored secrets.",
   assets: "IPs, subnets and domains that credentials can open.",
   agents: "Machine identities and their access paths.",
+  proposals: "Changes staged by agents, waiting for your review.",
   schedules: "Control when an agent may act.",
   requests: "One-time grants and narrow proxy routes.",
   activity: "Every vault change, request, and decision.",
@@ -157,6 +161,11 @@ const ACTION_LABELS = {
   "proxy.route": "stood up an automatic proxy route",
   "proxy.allow": "allowed a proxy call",
   "proxy.deny": "denied a proxy call",
+  "proposal.create": "staged a proposal",
+  "proposal.withdraw": "withdrew a proposal",
+  "proposal.approve": "approved a proposal",
+  "proposal.apply": "applied a proposal",
+  "proposal.reject": "rejected a proposal",
 };
 
 function activateTab(name) {
@@ -182,6 +191,8 @@ function activateTab(name) {
   }
   if (title === "activity") {
     loadEvents().catch((error) => message(error.message, "error"));
+  } else if (title === "proposals") {
+    renderProposals();
   } else {
     bloomStop();
   }
@@ -372,7 +383,7 @@ function renderItems() {
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups] =
+  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, proposals] =
     await Promise.all([
       api("/api/agents"),
       api("/api/policies"),
@@ -384,6 +395,7 @@ async function loadManagement() {
       api("/api/enrollments"),
       api("/api/assets"),
       api("/api/asset-groups"),
+      api("/api/proposals"),
     ]);
   state.agents = agents.agents || [];
   state.policies = policies.policies || [];
@@ -395,7 +407,9 @@ async function loadManagement() {
   state.enrollments = enrollments.enrollments || [];
   state.assets = assets.assets || [];
   state.assetGroups = assetGroups.asset_groups || [];
+  state.proposals = proposals.proposals || [];
   renderAgents();
+  renderProposals();
   renderPolicies();
   renderGrants();
   renderGroups();
@@ -411,6 +425,144 @@ async function loadManagement() {
   renderBrokerWarning();
   updateEnrollmentState();
 }
+
+function proposalValue(value) {
+  if (value === null || value === undefined) return "—";
+  if (Array.isArray(value)) {
+    if (!value.length) return "none";
+    return value.map((entry) => (typeof entry === "string" ? entry : JSON.stringify(entry))).join(", ");
+  }
+  if (typeof value === "object") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  if (value === "") return "—";
+  return String(value);
+}
+
+function proposalFieldLabel(field) {
+  return field.split(".").map((part) => part.replaceAll("_", " ")).join(" · ");
+}
+
+function renderProposalDetail() {
+  const proposal = state.proposals.find((entry) => entry.id === selectedProposalId) || null;
+  const placeholder = el("proposal-placeholder");
+  const detail = el("proposal-detail");
+  if (!proposal) {
+    placeholder.hidden = false;
+    detail.hidden = true;
+    return;
+  }
+  placeholder.hidden = true;
+  detail.hidden = false;
+  el("proposal-title").textContent = proposal.title || "Proposal";
+  el("proposal-meta").textContent = [
+    proposal.agent_name ? `From ${proposal.agent_name}` : "Agent proposal",
+    proposal.kind,
+    proposal.created_at ? new Date(proposal.created_at).toLocaleString() : "",
+  ].filter(Boolean).join(" · ");
+  const status = el("proposal-status");
+  status.textContent = proposal.status;
+  status.className = `pill proposal-status ${proposal.status}`;
+  const summary = el("proposal-summary");
+  summary.textContent = proposal.target_error
+    ? `Target issue: ${proposal.target_error}`
+    : proposal.status === "pending"
+      ? "This change is waiting for your decision. Nothing has been applied."
+      : proposal.error
+        ? `Last error: ${proposal.error}`
+        : "This proposal is no longer pending.";
+  const rows = el("proposal-diff");
+  rows.textContent = "";
+  if (!proposal.changes || !proposal.changes.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 3;
+    cell.className = "muted";
+    cell.textContent = proposal.target_error || "No field changes were detected.";
+    row.append(cell);
+    rows.append(row);
+  } else {
+    for (const change of proposal.changes) {
+      const row = document.createElement("tr");
+      row.dataset.change = change.change;
+      const field = document.createElement("th");
+      field.scope = "row";
+      field.textContent = proposalFieldLabel(change.field);
+      const before = document.createElement("td");
+      before.textContent = proposalValue(change.before);
+      const after = document.createElement("td");
+      after.textContent = proposalValue(change.after);
+      row.append(field, before, after);
+      rows.append(row);
+    }
+  }
+  const actions = el("proposal-actions");
+  actions.hidden = proposal.status !== "pending";
+  el("proposal-approve").disabled = false;
+  el("proposal-reject").disabled = false;
+}
+
+function renderProposals() {
+  const list = el("proposal-list");
+  list.textContent = "";
+  const pending = state.proposals.filter((proposal) => proposal.status === "pending");
+  el("proposal-count").textContent = `${pending.length} pending`;
+  el("proposal-empty").hidden = state.proposals.length > 0;
+  if (selectedProposalId && !state.proposals.some((proposal) => proposal.id === selectedProposalId)) {
+    selectedProposalId = null;
+  }
+  if (!selectedProposalId && state.proposals.length) {
+    selectedProposalId = state.proposals[0].id;
+  }
+  for (const proposal of state.proposals) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "proposal-row";
+    button.dataset.selected = proposal.id === selectedProposalId ? "true" : "false";
+    const title = document.createElement("span");
+    title.className = "proposal-row-title";
+    title.textContent = proposal.title || "Proposal";
+    const meta = document.createElement("span");
+    meta.className = "proposal-row-meta";
+    meta.textContent = `${proposal.kind} · ${proposal.agent_name || "agent"} · ${proposal.status}`;
+    button.append(title, meta);
+    button.addEventListener("click", () => {
+      selectedProposalId = proposal.id;
+      renderProposals();
+    });
+    item.append(button);
+    list.append(item);
+  }
+  renderProposalDetail();
+}
+
+async function decideProposal(action) {
+  if (!selectedProposalId) return;
+  const proposal = state.proposals.find((entry) => entry.id === selectedProposalId);
+  if (!proposal) return;
+  const verb = action === "approve" ? "approve and apply" : "reject";
+  if (!window.confirm(`${verb[0].toUpperCase()}${verb.slice(1)} “${proposal.title}”?`)) return;
+  el("proposal-approve").disabled = true;
+  el("proposal-reject").disabled = true;
+  try {
+    await api(`/api/proposals/${encodeURIComponent(proposal.id)}/${action}`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    message(action === "approve" ? "Proposal applied." : "Proposal rejected.");
+    await loadItems();
+    await loadManagement();
+    selectedProposalId = proposal.id;
+    renderProposals();
+  } catch (error) {
+    message(error.message, "error");
+    el("proposal-approve").disabled = false;
+    el("proposal-reject").disabled = false;
+  }
+}
+
+el("proposal-approve").addEventListener("click", () => decideProposal("approve"));
+el("proposal-reject").addEventListener("click", () => decideProposal("reject"));
 
 function fillSelect(select, values, label) {
   select.textContent = "";

@@ -26,7 +26,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "10";
+const SCHEMA_VERSION: &str = "11";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -565,6 +565,23 @@ CREATE TABLE IF NOT EXISTS group_seasons (
     updated_at    TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS proposals (
+    id         TEXT PRIMARY KEY,
+    agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    decided_at TEXT,
+    decided_by TEXT,
+    applied_at TEXT,
+    error      TEXT,
+    payload    BLOB NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS proposals_status ON proposals(status, created_at);
+CREATE INDEX IF NOT EXISTS proposals_agent ON proposals(agent_id, created_at);
+
 CREATE INDEX IF NOT EXISTS grants_agent ON grants(agent_id);
 "#;
 
@@ -773,6 +790,114 @@ pub struct StoredItem {
     pub updated_at: String,
 }
 
+/// Lifecycle of an agent-staged change. A proposal never grants access by
+/// itself; the Bearer approves it in the GUI and the daemon applies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Withdrawn,
+    Failed,
+}
+
+impl ProposalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Withdrawn => "withdrawn",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "withdrawn" => Ok(Self::Withdrawn),
+            "failed" => Ok(Self::Failed),
+            _ => Err(StoreError::Corrupt("proposal status")),
+        }
+    }
+}
+
+/// A staged, encrypted change. The payload is clear only after the vault is
+/// unlocked; the kind and lifecycle columns are non-secret routing metadata.
+#[derive(Debug, Clone, Serialize)]
+pub struct Proposal {
+    pub id: String,
+    pub agent_id: String,
+    pub kind: String,
+    pub status: ProposalStatus,
+    pub created_at: String,
+    pub updated_at: String,
+    pub decided_at: Option<String>,
+    pub decided_by: Option<String>,
+    pub applied_at: Option<String>,
+    pub error: Option<String>,
+    #[serde(skip_serializing)]
+    pub payload: Vec<u8>,
+}
+
+type ProposalColumns = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<u8>,
+);
+
+fn proposal_from_row(vault: &VaultKey, row: ProposalColumns) -> Result<Proposal, StoreError> {
+    let (
+        id,
+        agent_id,
+        kind,
+        status,
+        created_at,
+        updated_at,
+        decided_at,
+        decided_by,
+        applied_at,
+        error,
+        payload,
+    ) = row;
+    let bytes = hex::decode(&id).map_err(|_| StoreError::Corrupt("proposal id"))?;
+    let bytes: [u8; 16] = bytes
+        .try_into()
+        .map_err(|_| StoreError::Corrupt("proposal id"))?;
+    let envelope = Envelope::parse(
+        std::str::from_utf8(&payload).map_err(|_| StoreError::Corrupt("proposal envelope"))?,
+    )?;
+    let envelope = match envelope {
+        Envelope::Aead(envelope) => envelope,
+        _ => return Err(StoreError::Corrupt("proposal envelope kind")),
+    };
+    let payload = open_item(vault, &bytes, 1, &envelope)?;
+    Ok(Proposal {
+        id,
+        agent_id,
+        kind,
+        status: ProposalStatus::parse(&status)?,
+        created_at,
+        updated_at,
+        decided_at,
+        decided_by,
+        applied_at,
+        error,
+        payload,
+    })
+}
+
 /// A SQLite-backed item store. The daemon owns the only open connection.
 pub struct Store {
     conn: Connection,
@@ -801,7 +926,10 @@ impl Store {
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "10" => {}
+                "11" => {}
+                "10" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "9" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -1183,6 +1311,173 @@ impl Store {
             });
         }
         Ok(items)
+    }
+
+    /// Stage an encrypted change from an agent. The payload is sealed under the
+    /// vault key and bound to the proposal id; a proposal never changes access
+    /// until the Bearer approves it.
+    pub fn create_proposal(
+        &self,
+        vault: &VaultKey,
+        agent_id: &str,
+        kind: &str,
+        payload: &[u8],
+    ) -> Result<Proposal, StoreError> {
+        self.get_agent(agent_id)?;
+        if kind.trim().is_empty() || kind.len() > 64 {
+            return Err(StoreError::Corrupt("proposal kind"));
+        }
+        if payload.is_empty() {
+            return Err(StoreError::Corrupt("proposal payload"));
+        }
+        let id = ItemId::random()?;
+        let envelope = seal_item(vault, id.as_bytes(), 1, payload)?;
+        let encoded = Envelope::Aead(envelope).encode();
+        let now = now_rfc3339()?;
+        self.conn.execute(
+            "INSERT INTO proposals
+             (id, agent_id, kind, status, created_at, updated_at, payload)
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?4, ?5)",
+            params![id.to_hex(), agent_id, kind, now, encoded.as_bytes()],
+        )?;
+        self.get_proposal(vault, &id.to_hex())
+    }
+
+    /// List proposals, newest first. The caller scopes the list: an agent sees
+    /// only its own proposals; the GUI sees all.
+    pub fn list_proposals(
+        &self,
+        vault: &VaultKey,
+        agent_id: Option<&str>,
+        status: Option<ProposalStatus>,
+    ) -> Result<Vec<Proposal>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, agent_id, kind, status, created_at, updated_at,
+                    decided_at, decided_by, applied_at, error, payload
+             FROM proposals ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Vec<u8>>(10)?,
+            ))
+        })?;
+        let mut proposals = Vec::new();
+        for row in rows {
+            let proposal = proposal_from_row(vault, row?)?;
+            if agent_id.is_some_and(|wanted| proposal.agent_id != wanted) {
+                continue;
+            }
+            if status.is_some_and(|wanted| proposal.status != wanted) {
+                continue;
+            }
+            proposals.push(proposal);
+        }
+        Ok(proposals)
+    }
+
+    pub fn get_proposal(&self, vault: &VaultKey, id: &str) -> Result<Proposal, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, agent_id, kind, status, created_at, updated_at,
+                        decided_at, decided_by, applied_at, error, payload
+                 FROM proposals WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Vec<u8>>(10)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        proposal_from_row(vault, row)
+    }
+
+    /// Withdraw a pending proposal. Only its owning agent may withdraw it.
+    pub fn withdraw_proposal(
+        &self,
+        vault: &VaultKey,
+        id: &str,
+        agent_id: &str,
+    ) -> Result<Proposal, StoreError> {
+        let now = now_rfc3339()?;
+        let changed = self.conn.execute(
+            "UPDATE proposals SET status = 'withdrawn', updated_at = ?1
+             WHERE id = ?2 AND agent_id = ?3 AND status = 'pending'",
+            params![now, id, agent_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.get_proposal(vault, id)
+    }
+
+    /// Record the Bearer's decision. Approval does not apply the change; the
+    /// daemon applies it and then calls `mark_proposal_applied`.
+    pub fn decide_proposal(
+        &self,
+        vault: &VaultKey,
+        id: &str,
+        status: ProposalStatus,
+        decided_by: &str,
+    ) -> Result<Proposal, StoreError> {
+        if !matches!(status, ProposalStatus::Approved | ProposalStatus::Rejected) {
+            return Err(StoreError::Corrupt("proposal decision"));
+        }
+        let now = now_rfc3339()?;
+        let changed = self.conn.execute(
+            "UPDATE proposals SET status = ?1, updated_at = ?2, decided_at = ?2,
+                    decided_by = ?3 WHERE id = ?4 AND status = 'pending'",
+            params![status.as_str(), now, decided_by, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.get_proposal(vault, id)
+    }
+
+    pub fn mark_proposal_applied(&self, id: &str) -> Result<(), StoreError> {
+        let now = now_rfc3339()?;
+        let changed = self.conn.execute(
+            "UPDATE proposals SET applied_at = ?1, updated_at = ?1, error = NULL
+             WHERE id = ?2 AND status = 'approved'",
+            params![now, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn mark_proposal_failed(&self, id: &str, error: &str) -> Result<(), StoreError> {
+        let now = now_rfc3339()?;
+        self.conn.execute(
+            "UPDATE proposals SET status = 'failed', updated_at = ?1, error = ?2
+             WHERE id = ?3 AND status = 'approved'",
+            params![now, error, id],
+        )?;
+        Ok(())
     }
 
     /// Enroll a new agent. Its private key is generated by the caller and only
@@ -4162,8 +4457,72 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"10");
+        assert_eq!(version, b"11");
         assert!(store.list_agents().expect("agents").is_empty());
+        let proposal_table: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='proposals'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("proposal table");
+        assert_eq!(proposal_table, 1);
+    }
+
+    #[test]
+    fn proposals_are_encrypted_and_scoped_to_the_owning_agent() {
+        let mut store = Store::open_in_memory().expect("open");
+        let (vault, _) = store
+            .initialize_with_recovery(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("initialize");
+        let key = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("proposal-agent", &key.verifying_key_hex())
+            .expect("agent");
+        let other = store
+            .create_agent(
+                "other-agent",
+                &crate::AgentKey::generate().verifying_key_hex(),
+            )
+            .expect("other");
+        let body = br#"{"title":"Update Radarr","change":{"kind":"asset.update"}}"#;
+        let proposal = store
+            .create_proposal(&vault, &agent.id, "asset.update", body)
+            .expect("proposal");
+        assert_eq!(proposal.status, ProposalStatus::Pending);
+        assert_eq!(proposal.payload, body);
+        assert_eq!(
+            store
+                .list_proposals(&vault, Some(&agent.id), Some(ProposalStatus::Pending))
+                .expect("own")
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .list_proposals(&vault, Some(&other.id), None)
+                .expect("other")
+                .is_empty()
+        );
+        let raw: Vec<u8> = store
+            .conn
+            .query_row(
+                "SELECT payload FROM proposals WHERE id = ?1",
+                params![proposal.id],
+                |row| row.get(0),
+            )
+            .expect("raw");
+        assert!(!String::from_utf8_lossy(&raw).contains("Radarr"));
+        assert!(
+            store
+                .withdraw_proposal(&vault, &proposal.id, &other.id)
+                .is_err()
+        );
+        let withdrawn = store
+            .withdraw_proposal(&vault, &proposal.id, &agent.id)
+            .expect("withdraw");
+        assert_eq!(withdrawn.status, ProposalStatus::Withdrawn);
     }
 
     #[test]
