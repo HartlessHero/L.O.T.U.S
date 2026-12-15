@@ -154,6 +154,7 @@ const ACTION_LABELS = {
   "grant.deny": "denied a grant",
   "grant.revoke": "revoked a grant",
   "proxy.request": "requested a proxy call",
+  "proxy.route": "stood up an automatic proxy route",
   "proxy.allow": "allowed a proxy call",
   "proxy.deny": "denied a proxy call",
 };

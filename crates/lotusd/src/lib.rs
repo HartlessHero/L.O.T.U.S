@@ -5939,7 +5939,17 @@ async fn agent_proxy(
                     .find(|item| item.id == item_id)
                     .map(|item| item.item_type)
                     .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "request denied"))?;
-                auto_proxy_policy(&inner.store, &agent_id, &item_id, item_type, &url, &method)?
+                let proxy =
+                    auto_proxy_policy(&inner.store, &agent_id, &item_id, item_type, &url, &method)?;
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "proxy.route",
+                    Decision::Allow,
+                    Some("auto"),
+                    Some(format!("item:{}", item_id.to_hex())),
+                )?;
+                proxy
             }
         };
         if !proxy
