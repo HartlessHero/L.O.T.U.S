@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.21.0 — 2026-12-15
+
+Credential proposals may carry secrets.
+
+- `credential.create` and `credential.update` proposals accept a write-only `secret` field (aliases `password`, `token`, `api_key`, `private_key`). The secret is encrypted in the proposal payload under the vault key.
+- Proposals, lists and agent responses return only `secret_payload` and a `secret: set` / `replace` marker; the value is never included in a diff or tool result.
+- Approval applies the proposed secret; an update without a secret preserves the existing one. The admin Reveal path remains the only way to read it back.
+
 ## 0.20.0 — 2026-12-15
 
 Agent-staged proposals.

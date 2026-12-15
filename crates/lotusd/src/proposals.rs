@@ -1,10 +1,8 @@
 //! Agent-staged changes ("proposals") and the server-side diff/apply path.
 //!
-//! A proposal is metadata only. Secrets are never accepted here: a credential
-//! create makes an empty shell for the Bearer to fill in, and a credential
-//! update preserves the existing secret. This keeps the model out of the
-//! secret path while letting agents prepare onboarding and configuration
-//! changes for explicit GUI approval.
+//! A proposal is a change staged by an agent for explicit Bearer approval.
+//! Credential proposals may carry a write-only secret; it is encrypted in the
+//! proposal payload and is never returned in a diff, list, or agent response.
 
 use lotus_core::{
     Asset, AssetGroup, AssetKind, Group, GroupAccessMode, ItemId, ItemPayload, ItemType, Proposal,
@@ -91,6 +89,15 @@ pub struct CredentialDraft {
     pub header: Option<String>,
     #[serde(default)]
     pub prefix: Option<String>,
+    #[serde(
+        default,
+        alias = "password",
+        alias = "token",
+        alias = "secret_value",
+        alias = "private_key",
+        alias = "api_key"
+    )]
+    pub secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -108,6 +115,15 @@ pub struct CredentialPatch {
     pub header: Option<String>,
     #[serde(default)]
     pub prefix: Option<String>,
+    #[serde(
+        default,
+        alias = "password",
+        alias = "token",
+        alias = "secret_value",
+        alias = "private_key",
+        alias = "api_key"
+    )]
+    pub secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -208,33 +224,13 @@ pub fn parse_change(kind: &str, data: &Value) -> Result<ProposalChange, String> 
     Ok(change)
 }
 
-/// Reject payloads that would put secret material into a proposal. The agent
-/// has no legitimate reason to stage a secret; the Bearer enters it in the GUI.
-pub fn reject_secret_material(value: &Value) -> Result<(), String> {
-    fn walk(value: &Value) -> Result<(), String> {
-        match value {
-            Value::Object(map) => {
-                for (key, child) in map {
-                    let key = key.to_ascii_lowercase();
-                    if matches!(
-                        key.as_str(),
-                        "secret" | "password" | "private_key" | "token" | "secret_value"
-                    ) {
-                        return Err(format!("proposals cannot contain `{key}`"));
-                    }
-                    walk(child)?;
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+fn check_secret(value: Option<&String>, field: &str) -> Result<(), String> {
+    if let Some(value) = value
+        && (value.is_empty() || value.len() > 65_536)
+    {
+        return Err(format!("{field} must be 1..65536 characters"));
     }
-    walk(value)
+    Ok(())
 }
 
 fn non_empty(value: &str, field: &str, max: usize) -> Result<(), String> {
@@ -281,6 +277,7 @@ pub fn validate(change: &ProposalChange) -> Result<(), String> {
             {
                 return Err("prefix is too long".into());
             }
+            check_secret(credential.secret.as_ref(), "secret")?;
         }
         ProposalChange::CredentialUpdate { item_id, changes } => {
             non_empty(item_id, "item_id", 32)?;
@@ -301,6 +298,7 @@ pub fn validate(change: &ProposalChange) -> Result<(), String> {
             {
                 return Err("prefix is too long".into());
             }
+            check_secret(changes.secret.as_ref(), "secret")?;
         }
         ProposalChange::AssetCreate {
             name,
@@ -414,6 +412,9 @@ fn credential_payload(current: &ItemPayload, changes: &CredentialPatch) -> ItemP
     if let Some(value) = &changes.prefix {
         payload.prefix = Some(value.trim().to_owned());
     }
+    if let Some(value) = &changes.secret {
+        payload.secret = value.as_bytes().to_vec();
+    }
     payload
 }
 
@@ -426,6 +427,7 @@ fn credential_snapshot(item: &ItemPayload) -> Value {
         "header": item.header,
         "prefix": item.prefix,
         "public_key": item.public_key,
+        "secret": if item.secret.is_empty() { "not set" } else { "set" },
     })
 }
 
@@ -473,6 +475,7 @@ pub fn current_and_proposed(
                 "notes": credential.notes,
                 "header": credential.header,
                 "prefix": credential.prefix,
+                "secret": if credential.secret.is_some() { "set" } else { "not set" },
             }),
         )),
         ProposalChange::CredentialUpdate { item_id, changes } => {
@@ -481,7 +484,12 @@ pub fn current_and_proposed(
                 .get_item(vault, &id)
                 .map_err(|error| format!("proposal target: {error}"))?;
             let current = credential_snapshot(&item.payload);
-            let proposed = credential_snapshot(&credential_payload(&item.payload, changes));
+            let mut proposed = credential_snapshot(&credential_payload(&item.payload, changes));
+            if changes.secret.is_some()
+                && let Some(object) = proposed.as_object_mut()
+            {
+                object.insert("secret".into(), json!("replace"));
+            }
             Ok((current, proposed))
         }
         ProposalChange::AssetCreate {
@@ -676,7 +684,11 @@ pub fn apply(
                     .notes
                     .as_ref()
                     .map(|value| value.trim().to_owned()),
-                secret: Vec::new(),
+                secret: credential
+                    .secret
+                    .as_ref()
+                    .map(|value| value.as_bytes().to_vec())
+                    .unwrap_or_default(),
                 public_key: None,
                 header: credential
                     .header
@@ -694,7 +706,7 @@ pub fn apply(
             Ok(Applied {
                 target_id: id.to_hex(),
                 target_label: payload.name,
-                detail: json!({ "item_id": id.to_hex(), "secret_set": false }),
+                detail: json!({ "item_id": id.to_hex(), "secret_set": !payload.secret.is_empty() }),
             })
         }
         ProposalChange::CredentialUpdate { item_id, changes } => {
@@ -709,7 +721,11 @@ pub fn apply(
             Ok(Applied {
                 target_id: id.to_hex(),
                 target_label: payload.name,
-                detail: json!({ "item_id": id.to_hex(), "version": version }),
+                detail: json!({
+                    "item_id": id.to_hex(),
+                    "version": version,
+                    "secret_replaced": changes.secret.is_some()
+                }),
             })
         }
         ProposalChange::AssetCreate {

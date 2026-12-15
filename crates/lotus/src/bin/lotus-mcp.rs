@@ -583,7 +583,7 @@ fn tools() -> Value {
         ),
         tool(
             "propose_change",
-            "Stage a metadata-only change for the Bearer to review and approve in the Lotus GUI. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Never include a secret; a new credential becomes an empty shell and an update preserves the existing secret.",
+            "Stage a change for the Bearer to review and approve in the Lotus GUI. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Credential proposals may include a write-only `secret` (aliases: password, token, api_key, private_key); it is encrypted at rest and never returned in the proposal diff or list.",
             json!({
                 "type":"object",
                 "properties":{

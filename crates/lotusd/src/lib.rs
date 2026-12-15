@@ -4596,7 +4596,11 @@ fn proposal_json(inner: &Inner, vault: &VaultKey, proposal: &lotus_core::Proposa
         "proposed": proposed,
         "changes": changes,
         "target_error": target_error,
-        "secret_payload": false,
+        "secret_payload": match change {
+            Some(proposals::ProposalChange::CredentialCreate { credential }) => credential.secret.is_some(),
+            Some(proposals::ProposalChange::CredentialUpdate { changes, .. }) => changes.secret.is_some(),
+            _ => false,
+        },
     })
 }
 
@@ -4641,8 +4645,6 @@ async fn agent_create_proposal(
     if inner.vault.is_none() {
         return Err(api_error(StatusCode::LOCKED, "locked"));
     }
-    proposals::reject_secret_material(&signed.request.data)
-        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "proposals cannot contain secrets"))?;
     let change = proposals::parse_change(&signed.request.kind, &signed.request.data)
         .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
     proposals::validate(&change)
@@ -10994,6 +10996,184 @@ mod tests {
         let items = add_header(request(Method::GET, "/api/items", None), "cookie", &cookie);
         let response = app.oneshot(items).await.expect("items");
         assert_eq!(response.status(), StatusCode::LOCKED);
+    }
+
+    #[tokio::test]
+    async fn credential_proposal_secret_is_redacted_and_applied() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let agent_app = agent_router(state);
+        let (cookie, csrf) = login_tokens(&app).await;
+        let key = AgentKey::generate();
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/agents",
+                    Some(json!({"name": "secret-proposal", "public_key": key.verifying_key_hex()})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("enroll");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let agent_id = body(response).await["id"]
+            .as_str()
+            .expect("agent id")
+            .to_owned();
+
+        let secret = "correct horse battery staple";
+        let proposal = lotus_core::ProposalRequest {
+            agent_id: agent_id.clone(),
+            kind: "credential.create".into(),
+            title: "Store a credential with a secret".into(),
+            data: json!({
+                "credential": {
+                    "name": "Secret proposal",
+                    "item_type": "token",
+                    "url": "http://example.test",
+                    "header": "X-Api-Key",
+                    "secret": secret
+                }
+            }),
+            nonce: "secret-proposal-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedProposalRequest {
+            signature: key.sign(&proposal).expect("sign"),
+            request: proposal,
+        };
+        let response = agent_app
+            .clone()
+            .oneshot(add_header(
+                request(Method::POST, "/agent/proposals", Some(json!(signed))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("proposal");
+        let status = response.status();
+        let created = body(response).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["secret_payload"], true, "{created}");
+        assert!(
+            !created.to_string().contains(secret),
+            "agent response leaked the secret"
+        );
+        let proposal_id = created["id"].as_str().expect("proposal id").to_owned();
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/proposals", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("list");
+        let listed = body(response).await;
+        assert!(
+            !listed.to_string().contains(secret),
+            "admin list leaked the secret"
+        );
+        assert_eq!(listed["pending"], 1);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &format!("/api/proposals/{proposal_id}/approve"),
+                    Some(json!({})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("approve");
+        let status = response.status();
+        let approved = body(response).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["applied"]["detail"]["secret_set"], true);
+        assert!(
+            !approved.to_string().contains(secret),
+            "approval response leaked the secret"
+        );
+        let item_id = approved["applied"]["target_id"]
+            .as_str()
+            .expect("target id")
+            .to_owned();
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::POST, &format!("/api/items/{item_id}/reveal"), None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("reveal");
+        assert_eq!(body(response).await["secret"], secret);
+
+        let replacement = "new secret from proposal";
+        let update = lotus_core::ProposalRequest {
+            agent_id: agent_id.clone(),
+            kind: "credential.update".into(),
+            title: "Replace the credential secret".into(),
+            data: json!({
+                "item_id": item_id,
+                "changes": { "secret": replacement }
+            }),
+            nonce: "secret-update-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed = SignedProposalRequest {
+            signature: key.sign(&update).expect("sign update"),
+            request: update,
+        };
+        let response = agent_app
+            .oneshot(add_header(
+                request(Method::POST, "/agent/proposals", Some(json!(signed))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("update proposal");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let update_id = body(response).await["id"]
+            .as_str()
+            .expect("update id")
+            .to_owned();
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &format!("/api/proposals/{update_id}/approve"),
+                    Some(json!({})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("approve update");
+        assert_eq!(response.status(), StatusCode::OK);
+        let approved = body(response).await;
+        assert_eq!(approved["applied"]["detail"]["secret_replaced"], true);
+
+        let response = app
+            .oneshot(authed(
+                request(Method::POST, &format!("/api/items/{item_id}/reveal"), None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("reveal updated");
+        assert_eq!(body(response).await["secret"], replacement);
     }
 
     #[test]

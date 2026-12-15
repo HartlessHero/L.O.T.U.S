@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.20.0, pre-release.** The suite contains 158 tests; formatting and
+**Status: v0.21.0, pre-release.** The suite contains 159 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -174,7 +174,7 @@ The broker exposes eleven tools:
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
 | `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password |
 | `proxy_request` | Make an HTTP request without receiving the token. An explicit route is used when present; otherwise the broker builds an ephemeral route from the credential's effective asset alignment. |
-| `propose_change` | Stage a metadata-only credential, target, asset-group, or environment change for the Bearer to review and approve. |
+| `propose_change` | Stage a credential, target, asset-group, or environment change for the Bearer to review and approve. Credential proposals may include a write-only secret. |
 | `list_proposals` | List this agent's staged proposals and their status. |
 | `get_proposal` | Read one proposal with the server-generated current-versus-proposed diff. |
 | `withdraw_proposal` | Withdraw a pending proposal owned by the calling agent. |

@@ -463,13 +463,16 @@ function renderProposalDetail() {
   status.textContent = proposal.status;
   status.className = `pill proposal-status ${proposal.status}`;
   const summary = el("proposal-summary");
+  const secretNote = proposal.secret_payload
+    ? " This proposal includes a secret; it is encrypted and never displayed."
+    : "";
   summary.textContent = proposal.target_error
     ? `Target issue: ${proposal.target_error}`
     : proposal.status === "pending"
-      ? "This change is waiting for your decision. Nothing has been applied."
+      ? `This change is waiting for your decision. Nothing has been applied.${secretNote}`
       : proposal.error
         ? `Last error: ${proposal.error}`
-        : "This proposal is no longer pending.";
+        : `This proposal is no longer pending.${secretNote}`;
   const rows = el("proposal-diff");
   rows.textContent = "";
   if (!proposal.changes || !proposal.changes.length) {
@@ -541,7 +544,10 @@ async function decideProposal(action) {
   const proposal = state.proposals.find((entry) => entry.id === selectedProposalId);
   if (!proposal) return;
   const verb = action === "approve" ? "approve and apply" : "reject";
-  if (!window.confirm(`${verb[0].toUpperCase()}${verb.slice(1)} “${proposal.title}”?`)) return;
+  const secretWarning = proposal.secret_payload
+    ? " This will store the proposed secret."
+    : "";
+  if (!window.confirm(`${verb[0].toUpperCase()}${verb.slice(1)} “${proposal.title}”?${secretWarning}`)) return;
   el("proposal-approve").disabled = true;
   el("proposal-reject").disabled = true;
   try {
