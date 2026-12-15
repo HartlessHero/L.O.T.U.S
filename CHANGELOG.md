@@ -2,8 +2,9 @@
 
 ## 0.25.4 — 2026-12-15
 
-- Reorder the Environment group branch as **agents → assets → credentials**, so the tree reads who acts, where, then with what.
-- Show credential groups inside Environment: each group’s **Credentials** branch now holds credential groups, with their member credentials nested underneath. Ungrouped credentials keep their own branch. The group edit access tree uses the same shape.
+- Reorder the Environment group branch as **Agents → Assets → Credentials**, so the tree reads who acts, where, then with what.
+- Keep every Environment scope group-first: access groups stay the roots, and the Agents, Assets and Credentials scopes filter which layer of each group’s full tree is shown. All groups shows the complete tree for each access group, with the inspector carrying the linked groups, targets and credentials.
+- Show credential groups inside the default All groups tree: each group’s **Credentials** branch holds credential groups with their member credentials nested underneath. Ungrouped credentials keep their own branch, and every branch renders expanded by default so the full tree is visible without extra clicks. The group edit access tree uses the same shape.
 - Rework the group editor: Credential groups use the same searchable Add/Remove transfer list as Credentials, and targets split into separate **Assets** and **Asset groups** sections.
 
 ## 0.25.3 — 2026-12-15
