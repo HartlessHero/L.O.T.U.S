@@ -7,7 +7,7 @@ mod tls;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,7 @@ use base64::{
 use chrono::{DateTime, Datelike, Days, TimeZone, Utc};
 use chrono_tz::Tz;
 use getrandom::{SysRng, rand_core::UnwrapErr};
+use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -2865,6 +2866,7 @@ fn format_static(prefix: &'static str, value: &'static str) -> &'static str {
         ("invalid asset: ", "group name") => "invalid asset group name",
         ("invalid asset: ", "host address") => "invalid host address",
         ("invalid asset: ", "network CIDR") => "invalid network CIDR",
+        ("invalid asset: ", "domain") => "invalid domain",
         ("invalid asset: ", "URL address") => "invalid URL address",
         _ => "invalid asset",
     }
@@ -3224,7 +3226,7 @@ async fn create_group(
         .map_err(group_store_error)?;
     let auto_aligned = inner
         .store
-        .align_group_credentials_to_asset_groups(&group.id)
+        .align_group_credentials_to_targets(&group.id)
         .map_err(group_store_error)?;
     if auto_aligned > 0 {
         audit_optional(
@@ -3306,7 +3308,7 @@ async fn update_group(
         .map_err(group_store_error)?;
     let auto_aligned = inner
         .store
-        .align_group_credentials_to_asset_groups(&group.id)
+        .align_group_credentials_to_targets(&group.id)
         .map_err(group_store_error)?;
     if auto_aligned > 0 {
         audit_optional(
@@ -3598,10 +3600,13 @@ async fn set_policy(
         }
         if let Some(asset_id) = proxy.as_ref().and_then(|policy| policy.asset_id.as_deref()) {
             let asset = inner.store.get_asset(asset_id).map_err(asset_store_error)?;
-            if asset.kind != AssetKind::Url {
+            if !matches!(
+                asset.kind,
+                AssetKind::Url | AssetKind::Network | AssetKind::Domain
+            ) {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
-                    "proxy routes require a URL asset",
+                    "proxy routes require a network, domain, or URL asset",
                 ));
             }
         }
@@ -5207,6 +5212,55 @@ async fn agent_exec(
     .into_response())
 }
 
+fn valid_target_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+/// A domain asset is an exact name or a `*.parent` wildcard. Matching is
+/// case-insensitive and ignores a trailing dot; ports and paths are free.
+fn domain_scope_matches(scope: &str, host: &str) -> bool {
+    let scope = scope.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(base) = scope.strip_prefix("*.") {
+        host == base || host.ends_with(&format!(".{base}"))
+    } else {
+        host == scope
+    }
+}
+
+/// A network asset authorizes any resolved address inside its CIDR. All
+/// addresses returned for a DNS name must be in scope; a split answer is
+/// denied rather than letting the resolver choose an out-of-scope address.
+fn network_allows_host(network: &str, host: &str) -> bool {
+    let Ok(network) = network.parse::<IpNet>() else {
+        return false;
+    };
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return network.contains(&address);
+    }
+    let Ok(addresses) = (host, 0).to_socket_addrs() else {
+        return false;
+    };
+    let want_ipv4 = network.addr().is_ipv4();
+    let mut found = false;
+    for address in addresses {
+        let ip = address.ip();
+        if ip.is_ipv4() != want_ipv4 {
+            continue;
+        }
+        found = true;
+        if !network.contains(&ip) {
+            return false;
+        }
+    }
+    found
+}
+
 fn prepare_agent_exec(
     state: &AppState,
     headers: &HeaderMap,
@@ -5340,17 +5394,81 @@ fn prepare_agent_exec(
         .store
         .get_asset(&asset_id)
         .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
-    if asset.kind != AssetKind::Host {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "exec.request",
-            Decision::Deny,
-            Some("asset_kind"),
-            Some(format!("asset:{asset_id}")),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-    }
+    let (target, port) = match asset.kind {
+        AssetKind::Host => {
+            let target = request.target.trim();
+            if !target.is_empty() && target != asset.address {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "exec.request",
+                    Decision::Deny,
+                    Some("asset_target"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            if request.port != 0 && request.port != asset.port {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "exec.request",
+                    Decision::Deny,
+                    Some("asset_port"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            (asset.address.clone(), asset.port)
+        }
+        AssetKind::Network => {
+            let target = request.target.trim();
+            if !valid_target_host(target) || !network_allows_host(&asset.address, target) {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "exec.request",
+                    Decision::Deny,
+                    Some("network_target"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            let port = if request.port == 0 { 22 } else { request.port };
+            (target.to_owned(), port)
+        }
+        AssetKind::Domain => {
+            let target = if request.target.trim().is_empty() {
+                asset.address.as_str()
+            } else {
+                request.target.trim()
+            };
+            if !valid_target_host(target) || !domain_scope_matches(&asset.address, target) {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "exec.request",
+                    Decision::Deny,
+                    Some("domain_target"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            let port = if request.port == 0 { 22 } else { request.port };
+            (target.to_owned(), port)
+        }
+        _ => {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "exec.request",
+                Decision::Deny,
+                Some("asset_kind"),
+                Some(format!("asset:{asset_id}")),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
+    };
     let Some(user) = item
         .payload
         .username
@@ -5435,8 +5553,8 @@ fn prepare_agent_exec(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "secret is not text"))?;
     Ok(PreparedExec {
         exec_socket: state.exec_socket.as_ref().clone(),
-        host: asset.address,
-        port: asset.port,
+        host: target,
+        port,
         user,
         command: request.command,
         secret,
@@ -5779,43 +5897,73 @@ async fn agent_proxy(
                 .store
                 .get_asset(asset_id)
                 .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
-            if asset.kind != AssetKind::Url {
-                audit_agent(
-                    &mut inner,
-                    &agent_id,
-                    "proxy.deny",
-                    Decision::Deny,
-                    Some("asset_kind"),
-                    Some(format!("asset:{asset_id}")),
-                )?;
-                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-            }
-            let base = reqwest::Url::parse(&asset.address)
-                .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
-            if url.scheme() != base.scheme()
-                || url.host_str() != base.host_str()
-                || url.port_or_known_default() != base.port_or_known_default()
-            {
-                audit_agent(
-                    &mut inner,
-                    &agent_id,
-                    "proxy.deny",
-                    Decision::Deny,
-                    Some("asset_origin"),
-                    Some(format!("asset:{asset_id}")),
-                )?;
-                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
-            }
-            if !proxy_path_in_scope(base.path(), url.path()) {
-                audit_agent(
-                    &mut inner,
-                    &agent_id,
-                    "proxy.deny",
-                    Decision::Deny,
-                    Some("asset_path"),
-                    Some(format!("asset:{asset_id}")),
-                )?;
-                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            match asset.kind {
+                AssetKind::Network => {
+                    if !network_allows_host(&asset.address, host) {
+                        audit_agent(
+                            &mut inner,
+                            &agent_id,
+                            "proxy.deny",
+                            Decision::Deny,
+                            Some("asset_network"),
+                            Some(format!("asset:{asset_id}")),
+                        )?;
+                        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+                    }
+                }
+                AssetKind::Domain => {
+                    if !domain_scope_matches(&asset.address, host) {
+                        audit_agent(
+                            &mut inner,
+                            &agent_id,
+                            "proxy.deny",
+                            Decision::Deny,
+                            Some("asset_domain"),
+                            Some(format!("asset:{asset_id}")),
+                        )?;
+                        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+                    }
+                }
+                AssetKind::Url => {
+                    let base = reqwest::Url::parse(&asset.address)
+                        .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+                    if url.scheme() != base.scheme()
+                        || url.host_str() != base.host_str()
+                        || url.port_or_known_default() != base.port_or_known_default()
+                    {
+                        audit_agent(
+                            &mut inner,
+                            &agent_id,
+                            "proxy.deny",
+                            Decision::Deny,
+                            Some("asset_origin"),
+                            Some(format!("asset:{asset_id}")),
+                        )?;
+                        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+                    }
+                    if !proxy_path_in_scope(base.path(), url.path()) {
+                        audit_agent(
+                            &mut inner,
+                            &agent_id,
+                            "proxy.deny",
+                            Decision::Deny,
+                            Some("asset_path"),
+                            Some(format!("asset:{asset_id}")),
+                        )?;
+                        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+                    }
+                }
+                _ => {
+                    audit_agent(
+                        &mut inner,
+                        &agent_id,
+                        "proxy.deny",
+                        Decision::Deny,
+                        Some("asset_kind"),
+                        Some(format!("asset:{asset_id}")),
+                    )?;
+                    return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+                }
             }
         } else {
             if !proxy
@@ -6611,6 +6759,25 @@ mod tests {
         assert!(proxy_path_in_scope("/v1/", "/v1"));
         assert!(!proxy_path_in_scope("/v1", "/v10"));
         assert!(!proxy_path_in_scope("/v1", "/v2/items"));
+    }
+
+    #[test]
+    fn network_targets_are_cidr_scoped() {
+        assert!(network_allows_host("192.168.0.0/16", "192.168.2.10"));
+        assert!(network_allows_host("192.168.0.0/16", "192.168.255.255"));
+        assert!(network_allows_host("127.0.0.0/8", "localhost"));
+        assert!(!network_allows_host("192.168.0.0/16", "10.0.0.5"));
+        assert!(!network_allows_host("192.168.0.0/16", "192.168.0.0/24"));
+        assert!(!network_allows_host("not-a-network", "192.168.2.10"));
+        assert!(valid_target_host("radarr.home"));
+        assert!(valid_target_host("192.168.2.10"));
+        assert!(!valid_target_host("-oProxyCommand=bad"));
+        assert!(!valid_target_host(""));
+        assert!(domain_scope_matches("radarr.home", "radarr.home"));
+        assert!(domain_scope_matches("*.home", "radarr.home"));
+        assert!(domain_scope_matches("*.home", "home"));
+        assert!(!domain_scope_matches("*.home", "radarr.example"));
+        assert!(!domain_scope_matches("radarr.home", "other.home"));
     }
 
     #[test]
@@ -7860,10 +8027,10 @@ mod tests {
                 Method::POST,
                 "/api/assets",
                 Some(json!({
-                    "name": "service.example",
-                    "kind": "host",
-                    "address": "service.example",
-                    "port": 22
+                    "name": "service network",
+                    "kind": "network",
+                    "address": "192.168.0.0/16",
+                    "port": 0
                 })),
             ),
             &cookie,
@@ -7972,6 +8139,8 @@ mod tests {
             item_id,
             grant_id,
             asset_id,
+            target: "192.168.2.10".into(),
+            port: 2222,
             command: vec!["id".into()],
             nonce: "exec-replay-nonce".into(),
             issued_at: now_unix().expect("clock"),
@@ -8729,7 +8898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_proxy_uses_a_url_asset_and_environment_access() {
+    async fn agent_proxy_uses_a_network_asset_and_environment_access() {
         use lotus_core::agent::{AgentRequest, GrantMode, ProxyRequest};
         use lotus_core::{SignedAgentRequest, SignedProxyRequest};
 
@@ -8777,9 +8946,9 @@ mod tests {
                 Method::POST,
                 "/api/assets",
                 Some(json!({
-                    "name": "Echo API",
-                    "kind": "url",
-                    "address": format!("http://127.0.0.1:{}/echo", address.port())
+                    "name": "Echo network",
+                    "kind": "network",
+                    "address": "127.0.0.0/8"
                 })),
             ),
             &cookie,

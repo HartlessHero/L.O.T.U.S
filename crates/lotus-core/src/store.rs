@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::IpAddr;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -109,8 +110,13 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
+    /// Legacy exact destination. New assets use `Network` or `Domain`.
     Host,
+    /// An IP or CIDR. Any host and port inside the range is in scope.
     Network,
+    /// A DNS name, optionally `*.` wildcard, with any port and path.
+    Domain,
+    /// Legacy HTTP origin with an optional path prefix.
     Url,
 }
 
@@ -119,6 +125,7 @@ impl AssetKind {
         match self {
             Self::Host => "host",
             Self::Network => "network",
+            Self::Domain => "domain",
             Self::Url => "url",
         }
     }
@@ -127,6 +134,7 @@ impl AssetKind {
         match value {
             "host" => Ok(Self::Host),
             "network" => Ok(Self::Network),
+            "domain" => Ok(Self::Domain),
             "url" => Ok(Self::Url),
             _ => Err(StoreError::Corrupt("asset kind")),
         }
@@ -2390,18 +2398,22 @@ impl Store {
         Ok(())
     }
 
-    /// Make an environment's asset groups effective for every credential in
-    /// that environment. Saving an environment group calls this so a newly
-    /// authorized asset group does not leave the group's credentials stranded
-    /// without a target alignment. Existing direct alignments are preserved;
-    /// this only adds credential-to-asset-group links.
-    pub fn align_group_credentials_to_asset_groups(
-        &self,
-        group_id: &str,
-    ) -> Result<usize, StoreError> {
+    /// Make every authorized target effective for every credential in an
+    /// environment. Saving an environment group calls this so adding an IP/subnet,
+    /// domain or asset group does not leave the group's credentials
+    /// stranded without a target alignment. Existing alignments are preserved.
+    pub fn align_group_credentials_to_targets(&self, group_id: &str) -> Result<usize, StoreError> {
         self.get_group(group_id)?;
         let tx = self.conn.unchecked_transaction()?;
-        let inserted = tx.execute(
+        let direct = tx.execute(
+            "INSERT OR IGNORE INTO credential_assets (item_id, asset_id)
+             SELECT gi.item_id, ga.asset_id
+             FROM group_items gi
+             JOIN group_assets ga ON ga.group_id = gi.group_id
+             WHERE gi.group_id = ?1",
+            params![group_id],
+        )?;
+        let grouped = tx.execute(
             "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
              SELECT gi.item_id, gag.asset_group_id
              FROM group_items gi
@@ -2410,7 +2422,7 @@ impl Store {
             params![group_id],
         )?;
         tx.commit()?;
-        Ok(inserted)
+        Ok(direct + grouped)
     }
 
     pub fn group_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
@@ -3657,13 +3669,34 @@ fn normalize_asset(
             Ok((address, port))
         }
         AssetKind::Network => {
-            if !address.contains('/') {
-                return Err(StoreError::InvalidAsset("network CIDR"));
-            }
-            let network: IpNet = address
-                .parse()
-                .map_err(|_| StoreError::InvalidAsset("network CIDR"))?;
+            let network: IpNet = if address.contains('/') {
+                address
+                    .parse()
+                    .map_err(|_| StoreError::InvalidAsset("network CIDR"))?
+            } else {
+                let ip: IpAddr = address
+                    .parse()
+                    .map_err(|_| StoreError::InvalidAsset("network CIDR"))?;
+                let prefix = if ip.is_ipv4() { 32 } else { 128 };
+                format!("{ip}/{prefix}")
+                    .parse()
+                    .map_err(|_| StoreError::InvalidAsset("network CIDR"))?
+            };
             Ok((network.to_string(), 0))
+        }
+        AssetKind::Domain => {
+            let address = address.trim().trim_end_matches('.').to_ascii_lowercase();
+            let wildcard = address.starts_with("*.");
+            let base = if wildcard { &address[2..] } else { &address };
+            if base.is_empty() || base.parse::<IpAddr>().is_ok() || !valid_asset_host(base) {
+                return Err(StoreError::InvalidAsset("domain"));
+            }
+            let address = if wildcard {
+                format!("*.{base}")
+            } else {
+                base.to_owned()
+            };
+            Ok((address, 0))
         }
         AssetKind::Url => {
             let url = Url::parse(address).map_err(|_| StoreError::InvalidAsset("URL address"))?;
@@ -3701,6 +3734,7 @@ fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
     let kind = match kind_raw.as_str() {
         "host" => AssetKind::Host,
         "network" => AssetKind::Network,
+        "domain" => AssetKind::Domain,
         "url" => AssetKind::Url,
         _ => return Err(rusqlite::Error::InvalidColumnType(2, kind_raw, Type::Text)),
     };
@@ -3873,7 +3907,7 @@ mod tests {
     }
 
     #[test]
-    fn group_save_aligns_credentials_to_asset_groups() {
+    fn group_save_aligns_credentials_to_targets() {
         let (store, vault) = initialized();
         let item = store
             .insert_item(&vault, ItemType::Password, &payload())
@@ -3891,9 +3925,6 @@ mod tests {
         let direct = store
             .create_asset("Sonarr", AssetKind::Host, "sonarr.home", 8989, None)
             .expect("direct asset");
-        store
-            .set_credential_assets(&item, std::slice::from_ref(&direct.id), &[])
-            .expect("existing direct alignment");
         let group = store
             .create_group(
                 "Media environment",
@@ -3909,9 +3940,9 @@ mod tests {
 
         assert_eq!(
             store
-                .align_group_credentials_to_asset_groups(&group.id)
+                .align_group_credentials_to_targets(&group.id)
                 .expect("auto align"),
-            1
+            2
         );
         let (assets, groups) = store.credential_asset_links(&item).expect("links");
         assert_eq!(assets, vec![direct.id.clone()]);
@@ -3923,7 +3954,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .align_group_credentials_to_asset_groups(&group.id)
+                .align_group_credentials_to_targets(&group.id)
                 .expect("idempotent auto align"),
             0
         );
@@ -4134,6 +4165,33 @@ mod tests {
                 .is_none()
         );
         assert!(store.open_agent_vault(&agent.id, &agent_key).is_err());
+    }
+
+    #[test]
+    fn network_and_domain_asset_addresses_are_normalized() {
+        let (store, _vault) = initialized();
+        let single = store
+            .create_asset("Radarr", AssetKind::Network, "192.168.2.10", 0, None)
+            .expect("single IP");
+        assert_eq!(single.address, "192.168.2.10/32");
+        let subnet = store
+            .create_asset("LAN", AssetKind::Network, "192.168.2.0/24", 0, None)
+            .expect("subnet");
+        assert_eq!(subnet.address, "192.168.2.0/24");
+        let domain = store
+            .create_asset("Radarr", AssetKind::Domain, "Radarr.Home.", 0, None)
+            .expect("domain");
+        assert_eq!(domain.address, "radarr.home");
+        assert_eq!(domain.port, 0);
+        let wildcard = store
+            .create_asset("Homelab", AssetKind::Domain, "*.home", 0, None)
+            .expect("wildcard");
+        assert_eq!(wildcard.address, "*.home");
+        assert!(
+            store
+                .create_asset("Bad domain", AssetKind::Domain, "192.168.2.10", 0, None)
+                .is_err()
+        );
     }
 
     #[test]

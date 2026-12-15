@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.18.0 — 2026-12-15
+
+Network and domain asset scopes.
+
+- Assets are now IP/subnet or domain scopes. A network authorizes any host and any port inside
+  its CIDR; a domain authorizes that name (or `*.parent` subtree) on any port. The MCP client
+  chooses the concrete target for SSH (`target`, `port`) and HTTP (`url`).
+- Single IPs are accepted as `/32` network assets. Legacy host and URL rows remain readable and
+  are mapped to a domain or network scope when edited.
+- Proxy policies accept network and domain scopes; URL assets keep their origin/path behavior.
+  Environment saves align every credential to every authorized target.
+- Added network/domain scope tests. 152 tests pass; formatting and clippy are clean.
+
 ## 0.17.2 — 2026-12-15
 
 Environment-to-credential alignment.

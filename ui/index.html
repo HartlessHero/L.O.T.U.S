@@ -249,7 +249,7 @@
 
               <section class="card env-board-section">
                 <div class="section-head">
-                  <div><h3>Assets</h3><p class="muted">Hosts, networks and URLs credentials can open.</p></div>
+                  <div><h3>Assets</h3><p class="muted">IPs, subnets and domains credentials can open.</p></div>
                   <span id="env-asset-total" class="count"></span>
                 </div>
                 <div id="env-assets" class="env-list"></div>
@@ -328,7 +328,7 @@
                 </div>
               </div>
               <div id="asset-focus-tree" class="env-focus-tree"></div>
-              <p id="asset-focus-empty" class="empty-state" hidden>No assets or asset groups yet. Add a host, network, URL, or group to begin.</p>
+              <p id="asset-focus-empty" class="empty-state" hidden>No assets or asset groups yet. Add an IP, subnet, domain, or group to begin.</p>
               <div class="env-focus-foot">
                 <span class="env-focus-legend host"><i></i>Asset group</span>
                 <span class="env-focus-legend asset"><i></i>Asset</span>
@@ -373,7 +373,7 @@
           <div class="section-head">
             <div>
               <h3>Agents</h3>
-              <p class="muted">Machine identities. Click an agent to see every path to credentials and hosts.</p>
+              <p class="muted">Machine identities. Click an agent to see every path to credentials and targets.</p>
             </div>
             <span id="agent-count" class="count"></span>
           </div>
@@ -507,12 +507,12 @@
                   <p class="field-hint">Basic and form login use the credential's username and secret. Form login submits the login form once per request and keeps the session cookie only for that request.</p>
                 </div>
                 <div class="span-2">
-                  <label for="policy-asset">URL asset <span class="optional">preferred</span></label>
+                  <label for="policy-asset">Asset scope <span class="optional">preferred</span></label>
                   <select id="policy-asset"></select>
-                  <p class="field-hint">Choose a URL asset from Assets. The asset's origin and path prefix are the target boundary.</p>
+                  <p class="field-hint">Choose an IP/subnet or domain scope; the MCP client chooses the concrete host, port and path. A legacy URL asset pins one origin and path prefix.</p>
                 </div>
                 <div class="span-2">
-                  <label for="policy-hosts">Legacy host allowlist <span class="optional">only when no URL asset is chosen</span></label>
+                  <label for="policy-hosts">Legacy host allowlist <span class="optional">only when no asset is chosen</span></label>
                   <input id="policy-hosts" type="text" placeholder="api.example.com:443">
                 </div>
                 <div class="span-2">
@@ -528,7 +528,7 @@
                     <div>
                       <label for="policy-login-path">Login path</label>
                       <input id="policy-login-path" type="text" placeholder="/login">
-                      <p class="field-hint">Relative to the URL asset origin.</p>
+                      <p class="field-hint">Relative to the URL asset origin; ignored for IP/subnet and domain scopes.</p>
                     </div>
                     <div>
                       <label for="policy-form-extra">Extra form fields</label>
@@ -807,7 +807,7 @@
           <div class="transfer-head"><span>Available targets</span><span id="group-asset-count" class="count"></span></div>
           <input id="group-asset-search" class="filter" type="search" placeholder="Filter assets and asset groups" aria-label="Filter available targets">
           <ul id="group-assets-available" class="transfer-list" data-drop="assets-remove"></ul>
-          <p class="field-hint">Click a host, network, URL or asset group to authorize it in this environment.</p>
+          <p class="field-hint">Click an IP/subnet, domain, or asset group to authorize it in this environment.</p>
         </section>
         <section class="transfer-column">
           <div class="transfer-head"><span>Authorized targets</span><span id="group-asset-selected-count" class="count"></span></div>
@@ -826,7 +826,7 @@
         <option value="inherit">Inherit existing rule settings</option>
       </select>
       <p class="field-hint">Brokered is the default. Plaintext is an explicit exception and is still limited to credentials whose rule permits redemption. Inherit preserves each existing rule and is used by legacy groups.</p>
-      <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group and aligns each credential to the group's asset groups; removing a member does not revoke access already granted.</p>
+      <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group and aligns each credential to the group's targets; removing a member does not revoke access already granted.</p>
       <div class="agent-schedule-editor">
         <div class="section-head">
           <div>
@@ -936,7 +936,7 @@
     <div class="sheet-head">
       <div>
         <h2 id="asset-form-title">Add asset</h2>
-        <p id="asset-sheet-meta" class="muted">A host, network, or URL that a credential can open.</p>
+        <p id="asset-sheet-meta" class="muted">An IP, subnet, or domain that a credential can open.</p>
       </div>
       <button id="asset-sheet-close" type="button" class="quiet sheet-close" aria-label="Close asset settings">Close</button>
     </div>
@@ -948,24 +948,20 @@
       <div>
         <label for="asset-kind">Type</label>
         <select id="asset-kind">
-          <option value="host">Host</option>
-          <option value="network">Network</option>
-          <option value="url">URL</option>
+          <option value="network">IP or subnet</option>
+          <option value="domain">Domain</option>
         </select>
       </div>
       <div class="span-2">
         <label for="asset-address">Address</label>
         <input id="asset-address" type="text" maxlength="512" required placeholder="service.example">
       </div>
-      <div>
-        <label for="asset-port">Port <span class="optional">hosts only</span></label>
-        <input id="asset-port" type="number" min="0" max="65535" value="22">
-      </div>
+      <input id="asset-port" type="hidden" value="0">
       <div class="span-2">
         <label for="asset-notes">Notes <span class="optional">optional</span></label>
         <textarea id="asset-notes" rows="2" maxlength="1024"></textarea>
       </div>
-      <p id="asset-hint" class="field-hint span-2">A host is one exact destination. A network uses CIDR notation and is a grouping scope, not an SSH target. A URL is an HTTP origin with an optional path prefix.</p>
+      <p id="asset-hint" class="field-hint span-2">An IP or subnet authorizes any host and any port inside it; a domain authorizes that name (or a *.wildcard) on any port. The MCP client chooses the concrete target.</p>
     </form>
     <div class="sheet-actions">
       <button id="asset-submit" type="submit" form="asset-form">Add asset</button>

@@ -290,29 +290,32 @@ Supporting controls:
 ### Brokered SSH and assets
 
 Authorization is **agent + credential + asset inside an environment**, never a command allowlist.
-An asset is a `host` (exact address and port), a `network` (CIDR selector), or a `url` (HTTP/HTTPS
-origin plus an optional path prefix). A credential may align to many assets and asset groups;
+An asset is an IP/subnet (`network`) or a domain (`domain`, optionally `*.parent`). Legacy `host`
+and `url` rows remain readable for existing deployments, but are not the new asset model. A
+credential may align to many assets and asset groups;
 alignment says what the credential can open. An environment authorizes agents, credentials and
 assets; the target is reachable only when all four edges exist, and removing any edge closes the
-path immediately. Saving an environment aligns each of its credentials to every asset group the
-environment authorizes, so adding an asset group does not leave those credentials stranded; direct
-asset alignments remain explicit. A network asset is a grouping scope, not automatic SSH access to every address
-in the CIDR.
+path immediately. Saving an environment aligns each of its credentials to every target the
+environment authorizes, so adding an IP/subnet, domain or asset group does not leave those
+credentials stranded. A network asset authorizes any host and any port inside its CIDR; the agent
+chooses the concrete target at execution.
 
 For an SSH or password credential, the agent cannot redeem the secret; it calls `ssh_exec` with
-an `asset_id` and a command. The daemon checks the signed `ExecRequest`, including its `issued_at`
-and nonce, before spending a one-use grant, then verifies `access_asset_allows(agent, item, asset)`.
-The asset must be a host; its address and port become the destination, and the credential supplies
+an `asset_id`, a target (for a network asset), an optional port, and a command. The daemon checks
+the signed `ExecRequest`, including its `issued_at` and nonce, before spending a one-use grant, then
+verifies `access_asset_allows(agent, item, asset)` and that the target is inside the network CIDR.
+A domain asset pins the name (or wildcard subtree); a network asset lets the agent choose any host
+and port inside it. The credential supplies
 the username and authentication kind. Command arguments are data after the destination: the daemon
 does not match them against an allowlist and does not reject shell metacharacters, because the
 broker is not a command-control system. `lotus-exec` runs the command with pinned `known_hosts`,
 no local shell, a capped output and a timeout that kills the local process group. A timed-out
 remote command may continue on the target; the executor cannot reliably terminate it.
 
-For HTTP, a proxy policy names a URL asset instead of a host/path allowlist. The daemon compares
-the request's scheme, host, port and path boundary to the asset (`/v1` permits `/v1` and `/v1/x`,
-not `/v10`), and also requires environment access to the asset. Legacy host/path policies remain
-readable. The daemon attaches the secret and returns only the upstream response; the agent never
+For HTTP, a proxy policy names an IP/subnet or domain asset instead of a host/path allowlist. An
+IP/subnet allows any host and port inside its CIDR; a domain allows that name (or wildcard) on any
+port. Legacy URL assets keep their scheme, host, port and path boundary. All require environment
+access to the asset. Legacy host/path policies remain readable. The daemon attaches the secret and returns only the upstream response; the agent never
 sees the credential.
 
 Item types declare their supported use modes. `password` supports redeem, proxy and SSH exec;

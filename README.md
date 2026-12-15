@@ -21,7 +21,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.17.2, pre-release.** The suite contains 150 tests; formatting and
+**Status: v0.18.0, pre-release.** The suite contains 152 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -34,11 +34,12 @@ audit, and the off-host audit anchor is still an open design decision.
 - **A local unlock gate.** The GUI binds to `127.0.0.1`; the vault serves nothing
   until it is unlocked. Locking is one click, and the daemon auto-locks after
   15 minutes idle.
-- **Assets, not command policy.** Hosts, networks and URLs are first-class
-  targets. A credential can be aligned to many assets and asset groups; an
-  environment authorizes which of those targets its agents may reach. There is
-  no command allowlist, because the broker does not police what the remote
-  account can do once it is authorized.
+- **Assets, not command policy.** An asset is an IP/subnet or a domain
+  (optionally `*.parent`). It authorizes any host and port in that scope, and
+  the MCP client chooses the concrete target. A credential can be aligned to
+  many assets and asset groups; an environment authorizes which of those
+  targets its agents may reach. There is no command allowlist, because the
+  broker does not police what the remote account can do once it is authorized.
 - **Group-scoped access, not a policy editor.** An environment bundles
   credentials, agents and target assets. Membership is the access boundary;
   there is no approval queue and no per-agent policy form.
@@ -46,12 +47,12 @@ audit, and the off-host audit anchor is still an open design decision.
   sheet, where direct credentials can be granted or removed in place.
 - **One-use grants.** An authorized agent asks for a credential, receives a
   short-lived grant, redeems it once, and gets only that secret.
-- **Brokered SSH.** An SSH or password credential is aligned to a host asset.
+- **Brokered SSH.** An SSH or password credential is aligned to an IP/subnet or domain asset.
   The agent receives command output only; `lotus-exec` holds the key or password
   and opens the connection. It requires the separate executor service.
-- **Brokered HTTP.** A token or password credential is aligned to a URL asset.
-  The daemon pins the origin and path prefix, attaches the secret, and returns
-  only the upstream response.
+- **Brokered HTTP.** A token or password credential is aligned to an IP/subnet or domain asset.
+  The daemon verifies the target scope, attaches the secret, and returns only the
+  upstream response.
 - **Agent-owned identity.** ML-DSA-65 signs requests. ML-KEM-768 wraps the
   unlock key for agents in an **unlock group**, so an agent can wake the vault
   without ever receiving the passphrase.
@@ -164,8 +165,8 @@ The broker exposes nine tools:
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
 | `request_credential` | Ask for a one-use grant for an item |
 | `redeem_credential` | Redeem the grant and return the secret once |
-| `ssh_exec` | Use an SSH item against an authorized asset without receiving its key or password |
-| `proxy_request` | Make an HTTP request without receiving the token; the URL asset and method policy apply |
+| `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password |
+| `proxy_request` | Make an HTTP request without receiving the token; the IP/subnet or domain asset and method policy apply |
 
 Enrollment is approved in the local GUI. The agent prints a six-digit code; the
 GUI shows the same code, and approving the request adds the agent to an access

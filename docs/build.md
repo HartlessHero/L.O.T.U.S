@@ -23,7 +23,7 @@ scoped, time-bound grants that are written to a tamper-evident audit log before 
 | M6 | Agent API and MCP surface | Parity tests; no admin verbs on the agent listener |
 | M7 | Backup, restore, recovery key | Counter and audit-head rollback refused |
 | M8 | Hardening and signed release | Sandbox, mlock, static binary, reproducible build, SBOM |
-| M9 | Assets and target-based authorization | Host, network and URL assets; many-to-many alignment; environment asset intersection; Brokered SSH and HTTP by `asset_id` |
+| M9 | Assets and target-based authorization | IP/subnet and domain assets (legacy host/URL readable); many-to-many alignment; environment asset intersection; Brokered SSH and HTTP by `asset_id`, with concrete targets chosen by the MCP client |
 | M10 | TLS network GUI and audit bloom | Optional non-loopback GUI listener with source-IP allowlist, runtime start/stop, Activity bloom |
 | M11 | Proxy web auth and audit pond | Basic and form-login proxy authentication; one stemless bloom per actor |
 
@@ -313,7 +313,7 @@ default; optional TCP `127.0.0.1:8711` or LAN with mutual TLS and `X25519MLKEM76
 | GET | `/agent/events` | own events only |
 | POST | `/agent/request` | ask for a grant (item, mode, purpose, ttl) |
 | POST | `/agent/redeem` | spend a grant; signed request |
-| POST | `/agent/proxy` | daemon attaches the secret and calls an authorized URL asset |
+| POST | `/agent/proxy` | daemon attaches the secret and calls an authorized IP/subnet or domain asset |
 | POST | `/agent/mcp` | MCP JSON-RPC 2.0 over the agent listener |
 
 MCP tools are `whoami`, `list_items`, `request_grant`, `redeem_grant`, `proxy_request`,
@@ -363,8 +363,8 @@ A denial with no event is a bug. Every action in the catalogue in
    expiry, uses, and signature; decrements uses; audits `grant.redeem`; then returns the secret
    encrypted to the agent's hybrid key.
 6. Proxy requests never return the secret. The daemon validates the grant and the agent's
-   environment access to the policy's URL asset, checks the request against the asset's origin and
-   path prefix, attaches the secret, applies method and header allowlists, a body cap and a
+   environment access to the policy's IP/subnet or domain asset, checks a network target's address or
+   the domain/wildcard match, attaches the secret, applies method and header allowlists, a body cap and a
    timeout, and audits `proxy.request`, `proxy.allow` or `proxy.deny`, and
    `proxy.upstream_error`. Legacy host/path policies remain readable but new routes use assets.
 
@@ -525,7 +525,7 @@ Every v1 invariant has a passing test in CI. INV-10 is the exception and is not 
 stateful signer ships in v1, only the `Signer` trait. The restore drill refuses rollback. The
 release is reproducible and signed, with an SBOM. Signed releases are intentionally deferred
 until the operator says otherwise; this section describes the intended v1 bar, not the current
-0.17.2 build. `lotus-verify` validates an exported bundle
+0.18.0 build. `lotus-verify` validates an exported bundle
 without the daemon. The threat model has had an external review, and the GUI and agent API have
 had a penetration test. The user guide, agent integration guide and audit verification guide are
 written.

@@ -311,6 +311,13 @@ pub struct ExecRequest {
     pub item_id: String,
     pub grant_id: String,
     pub asset_id: String,
+    /// Optional destination for a network asset. A host asset ignores this
+    /// field and uses its stored address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    /// Optional SSH port for a network asset; zero means 22.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub port: u16,
     pub command: Vec<String>,
     pub nonce: String,
     pub issued_at: i64,
@@ -320,6 +327,10 @@ pub struct ExecRequest {
 
 fn default_exec_timeout() -> u64 {
     30
+}
+
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

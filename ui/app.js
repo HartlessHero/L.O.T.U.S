@@ -108,7 +108,7 @@ const TAB_TITLES = {
 const TAB_SUBTITLES = {
   environment: "Manage access groups and see exactly what each agent can reach.",
   credentials: "Add, inspect, and reveal stored secrets.",
-  assets: "Hosts, networks and URLs that credentials can open.",
+  assets: "IPs, subnets and domains that credentials can open.",
   agents: "Machine identities and their access paths.",
   schedules: "Control when an agent may act.",
   requests: "One-time grants and narrow proxy routes.",
@@ -428,7 +428,10 @@ function assetGroupById(id) {
 }
 
 function assetKindLabel(kind) {
-  return kind === "network" ? "Network" : kind === "url" ? "URL" : "Host";
+  if (kind === "network") return "IP/subnet";
+  if (kind === "domain") return "Domain";
+  if (kind === "url") return "URL";
+  return "Host";
 }
 
 function assetLabel(asset) {
@@ -756,7 +759,7 @@ function renderAssetFocusInspector() {
       (entry) => !state.assetGroups.some((candidate) => candidate.asset_ids.includes(entry.id)),
     ).length;
     el("asset-focus-meta").textContent = `${plural(state.assets.length, "asset", "assets")} · ${plural(state.assetGroups.length, "asset group", "asset groups")} · ${plural(ungroupedCount, "ungrouped", "ungrouped")}`;
-    el("asset-focus-note").textContent = "Hosts, networks and URLs credentials can open, grouped the way you think about them. Environment decides which targets are authorized.";
+    el("asset-focus-note").textContent = "IPs, subnets and domains credentials can open, grouped the way you think about them. Environment decides which targets are authorized.";
     addAssetFocusAction("New asset group", "", () => {
       resetAssetGroupForm();
       openAssetGroupSheet(el("asset-focus-actions"));
@@ -960,16 +963,12 @@ function syncAssetFields() {
   el("asset-port").disabled = !host;
   if (!host) el("asset-port").value = "0";
   else if (el("asset-port").value === "0") el("asset-port").value = "22";
-  el("asset-address").placeholder = kind === "host"
-    ? "service.example"
-    : kind === "network"
-      ? "192.168.2.0/24"
-      : "https://api.example.com/v1";
-  el("asset-hint").textContent = kind === "host"
-    ? "A host is one exact destination. The credential's username supplies the login."
-    : kind === "network"
-      ? "A network uses CIDR notation. It is a grouping scope; it does not authorize every host in the range for SSH."
-      : "A URL is an HTTP origin with an optional path prefix. It is used by proxy routes.";
+  el("asset-address").placeholder = kind === "network"
+    ? "192.168.2.0/24 or 192.168.2.10"
+    : "radarr.home or *.home";
+  el("asset-hint").textContent = kind === "network"
+    ? "An IP or subnet authorizes any host and any port inside it for aligned credentials."
+    : "A domain authorizes that name on any port. Use *.example.com to include subdomains.";
 }
 
 let assetSheetReturnFocus = null;
@@ -1051,8 +1050,8 @@ function closeAlignmentSheet() {
 function resetAssetForm() {
   editingAsset = null;
   el("asset-form").reset();
-  el("asset-kind").value = "host";
-  el("asset-port").value = "22";
+  el("asset-kind").value = "network";
+  el("asset-port").value = "0";
   el("asset-form-title").textContent = "Add asset";
   el("asset-submit").textContent = "Add asset";
   if (el("asset-delete")) el("asset-delete").hidden = true;
@@ -1064,8 +1063,25 @@ function beginAssetEdit(id) {
   if (!asset) return;
   editingAsset = id;
   el("asset-name").value = asset.name;
-  el("asset-kind").value = asset.kind;
-  el("asset-address").value = asset.address;
+  let kind = asset.kind;
+  let address = asset.address;
+  if (kind === "host") {
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(asset.address)) {
+      kind = "network";
+      address = `${asset.address}/32`;
+    } else {
+      kind = "domain";
+    }
+  } else if (kind === "url") {
+    try {
+      kind = "domain";
+      address = new URL(asset.address).hostname;
+    } catch {
+      kind = "domain";
+    }
+  }
+  el("asset-kind").value = kind;
+  el("asset-address").value = address;
   el("asset-port").value = String(asset.port || 0);
   el("asset-notes").value = asset.notes || "";
   el("asset-form-title").textContent = "Edit asset";
@@ -4305,7 +4321,7 @@ function renderPolicies() {
   if (!list) return;
   const assetSelect = el("policy-asset");
   const currentAsset = assetSelect.value;
-  const urlAssets = state.assets.filter((asset) => asset.kind === "url");
+  const urlAssets = state.assets.filter((asset) => asset.kind === "url" || asset.kind === "network" || asset.kind === "domain");
   assetSelect.textContent = "";
   const legacy = document.createElement("option");
   legacy.value = "";
@@ -4339,7 +4355,7 @@ function renderPolicies() {
     const hosts = proxy.allowed_hosts?.length ? proxy.allowed_hosts.join(", ") : "no hosts";
     const paths = proxy.allowed_paths?.length ? proxy.allowed_paths.join(", ") : "all paths";
     meta.textContent = asset
-      ? `URL asset · ${assetLabel(asset)}`
+      ? `${assetKindLabel(asset.kind)} asset · ${assetLabel(asset)}`
       : `${hosts} · ${paths}`;
     body.append(title, meta);
     row.append(body);

@@ -340,6 +340,15 @@ impl Broker {
             .get("asset_id")
             .and_then(Value::as_str)
             .ok_or_else(|| "asset_id is required".to_owned())?;
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let port = match args.get("port").and_then(Value::as_u64).unwrap_or(0) {
+            0..=65535 => args.get("port").and_then(Value::as_u64).unwrap_or(0) as u16,
+            _ => return Err("port must be between 1 and 65535".to_owned()),
+        };
         let command: Vec<String> = args
             .get("command")
             .and_then(Value::as_array)
@@ -376,6 +385,8 @@ impl Broker {
             item_id: item_id.to_owned(),
             grant_id,
             asset_id: asset_id.to_owned(),
+            target,
+            port,
             command,
             nonce: hex::encode(nonce),
             issued_at: SystemTime::now()
@@ -537,12 +548,14 @@ fn tools() -> Value {
         ),
         tool(
             "ssh_exec",
-            "Use an SSH credential against an authorized asset without receiving it. Lotus runs the command and returns only its output.",
+            "Use an SSH credential against an authorized IP/subnet or domain asset without receiving it. For an IP/subnet, pass target inside its CIDR and any SSH port; for a domain, target is optional and must match the name or wildcard. Lotus runs the command and returns only its output.",
             json!({
                 "type":"object",
                 "properties":{
                     "item_id":{"type":"string"},
                     "asset_id":{"type":"string"},
+                    "target":{"type":"string"},
+                    "port":{"type":"integer","minimum":1,"maximum":65535},
                     "command":{"type":"array","items":{"type":"string"},"minItems":1},
                     "timeout_s":{"type":"integer","minimum":1,"maximum":300}
                 },
