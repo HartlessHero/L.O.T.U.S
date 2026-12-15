@@ -26,7 +26,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "11";
+const SCHEMA_VERSION: &str = "12";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -143,6 +143,19 @@ pub struct AssetGroup {
     pub name: String,
     pub description: Option<String>,
     pub asset_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A user-defined folder for credentials. Membership is organizational only;
+/// it never grants access to an agent. Access still comes from environments,
+/// access groups and asset alignment.
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialGroup {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub item_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -443,6 +456,20 @@ CREATE TABLE IF NOT EXISTS asset_group_assets (
     PRIMARY KEY(asset_group_id, asset_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS credential_groups (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    description TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS credential_group_items (
+    credential_group_id TEXT NOT NULL REFERENCES credential_groups(id) ON DELETE CASCADE,
+    item_id             BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    PRIMARY KEY(credential_group_id, item_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS credential_assets (
     item_id  BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -631,6 +658,12 @@ pub enum StoreError {
 
     #[error("asset already exists")]
     AssetExists,
+
+    #[error("credential group name already exists")]
+    CredentialGroupExists,
+
+    #[error("invalid credential group: {0}")]
+    InvalidCredentialGroup(&'static str),
 
     #[error("grant is not redeemable")]
     GrantUnavailable,
@@ -929,7 +962,10 @@ impl Store {
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "11" => {}
+                "12" => {}
+                "11" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "10" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -2472,6 +2508,172 @@ impl Store {
         Ok(())
     }
 
+    pub fn create_credential_group(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        item_ids: &[String],
+    ) -> Result<CredentialGroup, StoreError> {
+        let name = valid_credential_group_name(name)?;
+        let description = description.map(str::trim).filter(|text| !text.is_empty());
+        for item_id in item_ids {
+            self.require_item_hex(item_id)?;
+        }
+        let id = random_id_hex()?;
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO credential_groups (id, name, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, name, description, now],
+        )
+        .map_err(credential_group_error)?;
+        for item_id in item_ids {
+            let item_id = ItemId::from_hex(item_id).map_err(|_| StoreError::NotFound)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO credential_group_items (credential_group_id, item_id)
+                 VALUES (?1, ?2)",
+                params![id, &item_id.0[..]],
+            )?;
+        }
+        tx.commit()?;
+        self.get_credential_group(&id)
+    }
+
+    pub fn update_credential_group(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        item_ids: &[String],
+    ) -> Result<CredentialGroup, StoreError> {
+        let name = valid_credential_group_name(name)?;
+        let description = description.map(str::trim).filter(|text| !text.is_empty());
+        for item_id in item_ids {
+            self.require_item_hex(item_id)?;
+        }
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx
+            .execute(
+                "UPDATE credential_groups SET name = ?1, description = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![name, description, now, id],
+            )
+            .map_err(credential_group_error)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM credential_group_items WHERE credential_group_id = ?1",
+            params![id],
+        )?;
+        for item_id in item_ids {
+            let item_id = ItemId::from_hex(item_id).map_err(|_| StoreError::NotFound)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO credential_group_items (credential_group_id, item_id)
+                 VALUES (?1, ?2)",
+                params![id, &item_id.0[..]],
+            )?;
+        }
+        tx.commit()?;
+        self.get_credential_group(id)
+    }
+
+    pub fn list_credential_groups(&self) -> Result<Vec<CredentialGroup>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, description, created_at, updated_at
+             FROM credential_groups ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let (id, name, description, created_at, updated_at) = row?;
+            groups.push(CredentialGroup {
+                item_ids: self.credential_group_item_ids(&id)?,
+                id,
+                name,
+                description,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(groups)
+    }
+
+    pub fn get_credential_group(&self, id: &str) -> Result<CredentialGroup, StoreError> {
+        let row: Option<(String, String, Option<String>, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name, description, created_at, updated_at
+                 FROM credential_groups WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (id, name, description, created_at, updated_at) = row.ok_or(StoreError::NotFound)?;
+        Ok(CredentialGroup {
+            item_ids: self.credential_group_item_ids(&id)?,
+            id,
+            name,
+            description,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn delete_credential_group(&self, id: &str) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM credential_groups WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn credential_group_item_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT lower(hex(item_id)) FROM credential_group_items
+             WHERE credential_group_id = ?1 ORDER BY item_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    fn require_item_hex(&self, id: &str) -> Result<(), StoreError> {
+        let item_id = ItemId::from_hex(id).map_err(|_| StoreError::NotFound)?;
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM items WHERE id = ?1",
+                params![&item_id.0[..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn asset_group_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT asset_id FROM asset_group_assets WHERE asset_group_id = ?1 ORDER BY asset_id",
@@ -3834,6 +4036,23 @@ fn valid_asset_group_name(value: &str) -> Result<String, StoreError> {
     Ok(value.to_owned())
 }
 
+fn valid_credential_group_name(value: &str) -> Result<String, StoreError> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(StoreError::InvalidCredentialGroup("name"));
+    }
+    Ok(value.to_owned())
+}
+
+fn credential_group_error(error: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(inner, _) = &error
+        && inner.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return StoreError::CredentialGroupExists;
+    }
+    StoreError::Sqlite(error)
+}
+
 fn normalize_asset(
     kind: &AssetKind,
     address: &str,
@@ -4086,6 +4305,60 @@ mod tests {
                 .expect("policy")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn credential_groups_are_organizational_only() {
+        let (store, vault) = initialized();
+        let first = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("first item");
+        let second = store
+            .insert_item(&vault, ItemType::Token, &payload())
+            .expect("second item");
+        let group = store
+            .create_credential_group(
+                "Media",
+                Some("Living room and downloads"),
+                &[first.to_hex(), second.to_hex()],
+            )
+            .expect("credential group");
+        assert_eq!(group.name, "Media");
+        assert_eq!(group.item_ids.len(), 2);
+        assert_eq!(store.list_credential_groups().expect("groups").len(), 1);
+
+        let updated = store
+            .update_credential_group("missing", "No", None, &[])
+            .expect_err("missing group");
+        assert!(matches!(updated, StoreError::NotFound));
+
+        let edited = store
+            .update_credential_group(&group.id, "Media credentials", None, &[second.to_hex()])
+            .expect("update");
+        assert_eq!(edited.name, "Media credentials");
+        assert_eq!(edited.item_ids, vec![second.to_hex()]);
+
+        store
+            .delete_credential_group(&group.id)
+            .expect("delete group");
+        assert!(store.list_credential_groups().expect("groups").is_empty());
+        assert!(
+            store.get_item(&vault, &first).is_ok(),
+            "items survive group deletion"
+        );
+        assert!(store.get_item(&vault, &second).is_ok());
+    }
+
+    #[test]
+    fn credential_group_names_are_unique() {
+        let (store, _vault) = initialized();
+        store
+            .create_credential_group("Media", None, &[])
+            .expect("first group");
+        let duplicate = store
+            .create_credential_group("media", None, &[])
+            .expect_err("duplicate name");
+        assert!(matches!(duplicate, StoreError::CredentialGroupExists));
     }
 
     #[test]
@@ -4499,7 +4772,7 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"11");
+        assert_eq!(version, b"12");
         assert!(store.list_agents().expect("agents").is_empty());
         let proposal_table: i64 = store
             .conn
@@ -4510,6 +4783,15 @@ mod tests {
             )
             .expect("proposal table");
         assert_eq!(proposal_table, 1);
+        let credential_group_table: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='credential_groups'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("credential group table");
+        assert_eq!(credential_group_table, 1);
     }
 
     #[test]

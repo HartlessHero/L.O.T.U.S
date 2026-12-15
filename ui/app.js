@@ -10,6 +10,7 @@ const state = {
   groups: [],
   assets: [],
   assetGroups: [],
+  credentialGroups: [],
   enrollments: [],
   proposals: [],
   proposalFilter: "pending",
@@ -30,6 +31,8 @@ const state = {
 let pendingEnrollment = null;
 let selectedProposalId = null;
 const selectedProposalIds = new Set();
+let selectedCredentialGroup = null;
+let editingCredentialGroup = null;
 let editingGroup = null;
 let editingItem = null;
 let editingAsset = null;
@@ -112,11 +115,11 @@ const TAB_TITLES = {
 
 const TAB_SUBTITLES = {
   environment: "Manage access groups and see exactly what each agent can reach.",
-  credentials: "Add, inspect, and reveal stored secrets.",
+  credentials: "Organize, inspect, and reveal stored secrets.",
   assets: "IPs, subnets and domains that credentials can open.",
   agents: "Machine identities and their access paths.",
-  proposals: "Changes staged by agents, waiting for your review.",
-  schedules: "Control when an agent may act.",
+  proposals: "Review proposed changes and prior decisions.",
+  schedules: "Control when agents and groups may act.",
   requests: "One-time grants and narrow proxy routes.",
   activity: "Every vault change, request, and decision.",
   backups: "Encrypted vault and audit-chain snapshots.",
@@ -150,6 +153,12 @@ const ACTION_LABELS = {
   "group.update": "edited an access group",
   "group.delete": "deleted an access group",
   "group.apply": "applied group access",
+  "asset.group.create": "created an asset group",
+  "asset.group.update": "edited an asset group",
+  "asset.group.delete": "deleted an asset group",
+  "credential.group.create": "created a credential group",
+  "credential.group.update": "edited a credential group",
+  "credential.group.delete": "deleted a credential group",
   "policy.create": "created a proxy route",
   "policy.update": "edited a proxy route",
   "policy.delete": "deleted a proxy route",
@@ -168,6 +177,7 @@ const ACTION_LABELS = {
   "proposal.approve": "approved a proposal",
   "proposal.apply": "applied a proposal",
   "proposal.reject": "rejected a proposal",
+  "proposal.delete": "moved a proposal to Deleted",
 };
 
 function activateTab(name) {
@@ -183,9 +193,9 @@ function activateTab(name) {
   if (subtitle) subtitle.textContent = TAB_SUBTITLES[title] || "";
   const pageActions = {
     environment: ["env-focus-new-group", "env-focus-add-credential"],
-    credentials: ["credential-add"],
+    credentials: ["credential-add", "credential-focus-new-group"],
     agents: ["agent-add"],
-    assets: ["asset-focus-new-group", "asset-focus-new-asset"],
+    assets: ["asset-focus-new-asset", "asset-focus-new-group"],
   };
   const visibleActions = new Set(pageActions[title] || []);
   for (const button of document.querySelectorAll("#page-actions button")) {
@@ -365,18 +375,287 @@ async function loadItems() {
   renderAlignments();
 }
 
+function credentialGroupById(id) {
+  return state.credentialGroups.find((group) => group.id === id) || null;
+}
+
+function credentialFocusNode(kind, id, title, subtitle, badge = "") {
+  const li = document.createElement("li");
+  li.className = `env-focus-item env-focus-${kind}`;
+  li.dataset.kind = kind;
+  li.dataset.nodeId = id;
+  li.dataset.label = title;
+  const node = document.createElement("div");
+  node.className = "env-focus-node";
+  node.tabIndex = 0;
+  node.dataset.kind = kind;
+  node.dataset.id = id;
+  const isSelected = kind === "root"
+    ? !selectedCredentialGroup && !state.selected
+    : kind === "credentialgroup"
+      ? selectedCredentialGroup === id
+      : state.selected?.id === id;
+  if (isSelected) node.classList.add("selected");
+  const caret = document.createElement("button");
+  caret.type = "button";
+  caret.className = "env-focus-caret empty";
+  caret.textContent = "";
+  caret.tabIndex = -1;
+  const mark = document.createElement("span");
+  mark.className = "env-focus-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = kind === "root" ? "CR" : kind === "credentialgroup" ? "CG" : "C";
+  const main = document.createElement("div");
+  main.className = "env-focus-main";
+  const titleRow = document.createElement("div");
+  titleRow.className = "env-focus-title";
+  const strong = document.createElement("strong");
+  strong.textContent = title;
+  titleRow.append(strong);
+  if (badge) {
+    const badgeNode = document.createElement("span");
+    badgeNode.className = "env-focus-badge";
+    badgeNode.textContent = badge;
+    titleRow.append(badgeNode);
+  }
+  const sub = document.createElement("div");
+  sub.className = "env-focus-sub";
+  sub.textContent = subtitle || "";
+  main.append(titleRow, sub);
+  node.append(caret, mark, main);
+  const select = () => {
+    if (kind === "root") {
+      selectedCredentialGroup = null;
+      state.selected = null;
+      show("detail", false);
+      show("detail-empty", true);
+      renderCredentialFocus();
+    } else if (kind === "credentialgroup") {
+      selectedCredentialGroup = id;
+      state.selected = null;
+      show("detail", false);
+      show("detail-empty", true);
+      renderCredentialFocus();
+    } else {
+      selectedCredentialGroup = null;
+      selectItem(id).catch((error) => message(error.message, "error"));
+    }
+  };
+  node.addEventListener("click", (event) => {
+    if (event.target.closest("button")) return;
+    select();
+  });
+  node.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      select();
+    }
+  });
+  li.append(node);
+  return { li, node };
+}
+
+function renderCredentialGroupMembersList(group) {
+  const list = el("credential-group-members-list");
+  if (!list) return;
+  list.textContent = "";
+  const members = group.item_ids.map((id) => itemById(id)).filter(Boolean);
+  for (const item of members) {
+    const row = document.createElement("li");
+    row.className = "group-row";
+    const name = document.createElement("span");
+    name.className = "group-name";
+    name.textContent = item.name || item.id;
+    const meta = document.createElement("span");
+    meta.className = "group-meta";
+    meta.textContent = `${item.type} · ${hostForItem(item)}`;
+    row.append(name, meta);
+    list.append(row);
+  }
+  if (!members.length) {
+    const row = document.createElement("li");
+    row.className = "muted";
+    row.textContent = "No credentials in this group yet.";
+    list.append(row);
+  }
+}
+
+function addCredentialGroupAction(label, className, handler) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = label;
+  button.addEventListener("click", handler);
+  el("credential-group-actions").append(button);
+}
+
+function renderCredentialFocusInspector() {
+  const group = selectedCredentialGroup ? credentialGroupById(selectedCredentialGroup) : null;
+  const item = state.selected && itemById(state.selected.id) ? state.selected : null;
+  if (!group && !item) {
+    selectedCredentialGroup = null;
+    state.selected = null;
+  }
+  const title = el("credential-focus-title");
+  const kind = el("credential-focus-kind");
+  const meta = el("credential-focus-meta");
+  const detail = el("detail");
+  const detailEmpty = el("detail-empty");
+  const groupDetail = el("credential-group-detail");
+  const rootDetail = el("credential-root-detail");
+  detail.hidden = true;
+  detailEmpty.hidden = true;
+  groupDetail.hidden = true;
+  rootDetail.hidden = true;
+
+  if (group) {
+    const members = group.item_ids.map((id) => itemById(id)).filter(Boolean);
+    title.textContent = group.name;
+    kind.textContent = "Credential group";
+    meta.textContent = `${plural(members.length, "credential", "credentials")} · organization only`;
+    el("credential-group-description").textContent = group.description || "No description.";
+    el("credential-group-note").textContent = "Group membership is a label. It does not grant access; Environment and asset alignment still decide use.";
+    renderCredentialGroupMembersList(group);
+    el("credential-group-actions").textContent = "";
+    addCredentialGroupAction("Edit group", "", () => beginCredentialGroupEdit(group.id));
+    addCredentialGroupAction("Delete group", "danger", () => deleteCredentialGroupFromTree(group.id));
+    groupDetail.hidden = false;
+    return;
+  }
+
+  if (item) {
+    title.textContent = item.name || item.id;
+    kind.textContent = "Credential";
+    meta.textContent = `${item.type} · ${hostForItem(item)}`;
+    detail.hidden = false;
+    return;
+  }
+
+  const grouped = new Set(state.credentialGroups.flatMap((entry) => entry.item_ids));
+  const ungrouped = state.items.filter((entry) => !grouped.has(entry.id));
+  title.textContent = "Credentials";
+  kind.textContent = "Root";
+  meta.textContent = `${plural(state.items.length, "credential", "credentials")} · ${plural(state.credentialGroups.length, "group", "groups")} · ${plural(ungrouped.length, "ungrouped", "ungrouped")}`;
+  el("credential-root-note").textContent = "Credentials are stored secrets. Groups organize them; Environment and asset alignment decide which agents may use them.";
+  el("credential-root-actions").textContent = "";
+  const newGroup = document.createElement("button");
+  newGroup.type = "button";
+  newGroup.className = "quiet";
+  newGroup.textContent = "+ New credential group";
+  newGroup.addEventListener("click", () => {
+    resetCredentialGroupForm();
+    openCredentialGroupSheet(newGroup);
+  });
+  const add = document.createElement("button");
+  add.type = "button";
+  add.textContent = "+ New credential";
+  add.addEventListener("click", () => {
+    resetCredentialForm();
+    openCredentialSheet(add);
+  });
+  el("credential-root-actions").append(newGroup, add);
+  rootDetail.hidden = false;
+}
+
+function renderCredentialFocus() {
+  const container = el("credential-focus-tree");
+  if (!container) return;
+  const query = (el("item-search")?.value || "").trim().toLowerCase();
+  const matches = (item) =>
+    !query || `${item.name || ""} ${item.type} ${hostForItem(item)}`.toLowerCase().includes(query);
+  const items = state.items.filter(matches);
+  const groups = state.credentialGroups
+    .map((group) => ({
+      group,
+      members: group.item_ids.map((id) => itemById(id)).filter((item) => item && matches(item)),
+    }))
+    .filter(({ group, members }) => !query || group.name.toLowerCase().includes(query) || members.length);
+  const grouped = new Set(state.credentialGroups.flatMap((group) => group.item_ids));
+  const ungrouped = items.filter((item) => !grouped.has(item.id));
+  el("credential-focus-item-count").textContent = String(state.items.length);
+  el("credential-focus-group-count").textContent = String(state.credentialGroups.length);
+  el("credential-focus-ungrouped-count").textContent = String(state.items.filter((item) => !grouped.has(item.id)).length);
+  el("credential-focus-item-label").textContent = state.items.length === 1 ? "credential" : "credentials";
+  el("credential-focus-group-label").textContent = state.credentialGroups.length === 1 ? "group" : "groups";
+  const empty = el("credential-focus-empty");
+  empty.hidden = items.length + groups.length > 0;
+  empty.textContent = state.items.length + state.credentialGroups.length
+    ? "No credentials match that filter."
+    : "No credentials or credential groups yet. Add a credential or create a group to begin.";
+
+  if (selectedCredentialGroup && !credentialGroupById(selectedCredentialGroup)) selectedCredentialGroup = null;
+  if (state.selected && !itemById(state.selected.id)) state.selected = null;
+
+  const root = credentialFocusNode(
+    "root",
+    "credentials-root",
+    "Credentials",
+    `${plural(state.items.length, "credential", "credentials")} · ${plural(state.credentialGroups.length, "group", "groups")} · ${plural(state.items.filter((item) => !grouped.has(item.id)).length, "ungrouped", "ungrouped")}`,
+    "root",
+  );
+  const children = document.createElement("ul");
+  children.className = "tree";
+  for (const { group, members } of groups) {
+    const groupNode = credentialFocusNode(
+      "credentialgroup",
+      group.id,
+      group.name,
+      plural(group.item_ids.length, "credential", "credentials"),
+      "group",
+    );
+    const groupChildren = document.createElement("ul");
+    groupChildren.className = "tree";
+    for (const item of members) {
+      groupChildren.append(
+        credentialFocusNode(
+          "credential",
+          item.id,
+          item.name || item.id,
+          `${item.type} · ${hostForItem(item)}`,
+          item.type,
+        ).li,
+      );
+    }
+    attachAssetFocusChildren(groupNode.li, groupNode.node, groupChildren);
+    children.append(groupNode.li);
+  }
+  for (const item of ungrouped) {
+    children.append(
+      credentialFocusNode(
+        "credential",
+        item.id,
+        item.name || item.id,
+        `${item.type} · ${hostForItem(item)}`,
+        item.type,
+      ).li,
+    );
+  }
+  attachAssetFocusChildren(root.li, root.node, children);
+  container.textContent = "";
+  container.append(root.li);
+  renderCredentialFocusInspector();
+}
+
 function renderItems() {
   const list = el("item-list");
+  if (!list) {
+    renderCredentialFocus();
+    return;
+  }
   list.textContent = "";
   const query = (el("item-search")?.value || "").trim().toLowerCase();
   const visible = state.items.filter((item) =>
     !query || `${item.name || ""} ${item.type} ${hostForItem(item)}`.toLowerCase().includes(query),
   );
-  el("empty-state").hidden = visible.length !== 0;
-  el("empty-state").textContent = state.items.length
-    ? "No credentials match that filter."
-    : "No credentials yet. Use + Add credential to create your first one.";
-  el("item-count").textContent = `${state.items.length} total`;
+  const empty = el("empty-state");
+  if (empty) {
+    empty.hidden = visible.length !== 0;
+    empty.textContent = state.items.length
+      ? "No credentials match that filter."
+      : "No credentials yet. Use + New credential to create your first one.";
+  }
+  const count = el("item-count");
+  if (count) count.textContent = `${state.items.length} total`;
 
   for (const item of visible) {
     const row = document.createElement("li");
@@ -396,10 +675,11 @@ function renderItems() {
     row.append(button);
     list.append(row);
   }
+  renderCredentialFocus();
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, proposals] =
+  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, proposals] =
     await Promise.all([
       api("/api/agents"),
       api("/api/policies"),
@@ -411,6 +691,7 @@ async function loadManagement() {
       api("/api/enrollments"),
       api("/api/assets"),
       api("/api/asset-groups"),
+      api("/api/credential-groups"),
       api("/api/proposals"),
     ]);
   state.agents = agents.agents || [];
@@ -423,6 +704,7 @@ async function loadManagement() {
   state.enrollments = enrollments.enrollments || [];
   state.assets = assets.assets || [];
   state.assetGroups = assetGroups.asset_groups || [];
+  state.credentialGroups = credentialGroups.credential_groups || [];
   state.proposals = proposals.proposals || [];
   renderAgents();
   renderProposals();
@@ -434,6 +716,7 @@ async function loadManagement() {
   renderEnrollments();
   renderAssets();
   renderAssetGroups();
+  renderCredentialFocus();
   renderAlignments();
   renderEnvironment();
   renderEvents();
@@ -731,9 +1014,9 @@ async function deleteSelectedProposals() {
   }
   renderProposals();
   if (deleted === ids.length) {
-    message(`${deleted} proposal${deleted === 1 ? "" : "s"} deleted.`);
+    message(`${deleted} proposal${deleted === 1 ? "" : "s"} moved to Deleted.`);
   } else {
-    message(`${deleted} of ${ids.length} deleted. ${firstError}`, "error");
+    message(`${deleted} of ${ids.length} moved to Deleted. ${firstError}`, "error");
   }
   deleteButton.disabled = false;
 }
@@ -784,7 +1067,7 @@ async function deleteProposal() {
       method: "POST",
       body: JSON.stringify({}),
     });
-    message("Proposal deleted.");
+    message("Proposal moved to Deleted.");
     selectedProposalId = null;
     await loadManagement();
     renderProposals();
@@ -1380,10 +1663,11 @@ function syncAssetFields() {
 
 let assetSheetReturnFocus = null;
 let assetGroupSheetReturnFocus = null;
+let credentialGroupSheetReturnFocus = null;
 let alignmentSheetReturnFocus = null;
 
 function anySheetOpen() {
-  return ["group-sheet", "agent-sheet", "asset-sheet", "asset-group-sheet", "alignment-sheet", "credential-sheet", "agent-enroll-sheet"]
+  return ["group-sheet", "agent-sheet", "asset-sheet", "asset-group-sheet", "credential-group-sheet", "alignment-sheet", "credential-sheet", "agent-enroll-sheet"]
     .some((id) => el(id) && !el(id).hidden);
 }
 
@@ -1393,11 +1677,87 @@ function closeSheetScrim() {
   document.body.classList.remove("sheet-open");
 }
 
+function openCredentialGroupSheet(opener = null) {
+  credentialGroupSheetReturnFocus = opener || document.activeElement;
+  closeAssetSheet();
+  closeAssetGroupSheet();
+  closeAlignmentSheet();
+  closeCredentialSheet();
+  closeAgentEnrollSheet();
+  el("sheet-scrim").hidden = false;
+  el("credential-group-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("credential-group-name").focus();
+}
+
+function closeCredentialGroupSheet() {
+  if (!el("credential-group-sheet") || el("credential-group-sheet").hidden) return;
+  el("credential-group-sheet").hidden = true;
+  closeSheetScrim();
+  if (credentialGroupSheetReturnFocus && !credentialGroupSheetReturnFocus.hidden) {
+    credentialGroupSheetReturnFocus.focus();
+  }
+  credentialGroupSheetReturnFocus = null;
+}
+
+function renderCredentialGroupMembers() {
+  const container = el("credential-group-members");
+  if (!container) return;
+  const selected = editingCredentialGroup
+    ? new Set(credentialGroupById(editingCredentialGroup)?.item_ids || [])
+    : new Set();
+  checkList(
+    container,
+    state.items.map((item) => ({ value: item.id, label: `${item.name || item.id} · ${item.type}` })),
+    selected,
+    "credential-group-members",
+  );
+}
+
+function resetCredentialGroupForm() {
+  editingCredentialGroup = null;
+  el("credential-group-form").reset();
+  el("credential-group-form-title").textContent = "New credential group";
+  el("credential-group-submit").textContent = "Create group";
+  if (el("credential-group-delete")) el("credential-group-delete").hidden = true;
+  renderCredentialGroupMembers();
+}
+
+function beginCredentialGroupEdit(id) {
+  const group = credentialGroupById(id);
+  if (!group) return;
+  editingCredentialGroup = id;
+  el("credential-group-name").value = group.name;
+  el("credential-group-description").value = group.description || "";
+  el("credential-group-form-title").textContent = "Edit credential group";
+  el("credential-group-submit").textContent = "Save group";
+  if (el("credential-group-delete")) el("credential-group-delete").hidden = false;
+  renderCredentialGroupMembers();
+  openCredentialGroupSheet();
+}
+
+async function deleteCredentialGroupFromTree(id) {
+  const group = credentialGroupById(id);
+  if (!group) return;
+  if (!confirm(`Delete credential group “${group.name}”? Credentials stay in the vault; only this grouping is removed.`)) {
+    return;
+  }
+  try {
+    await api(`/api/credential-groups/${id}/delete`, { method: "POST" });
+    if (selectedCredentialGroup === id) selectedCredentialGroup = null;
+    await loadManagement();
+    message("Credential group deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+}
+
 function openAssetSheet(opener = null) {
   assetSheetReturnFocus = opener || document.activeElement;
   closeAssetGroupSheet();
   closeAlignmentSheet();
   closeCredentialSheet();
+  closeCredentialGroupSheet();
   closeAgentEnrollSheet();
   el("sheet-scrim").hidden = false;
   el("asset-sheet").hidden = false;
@@ -1418,6 +1778,7 @@ function openAssetGroupSheet(opener = null) {
   closeAssetSheet();
   closeAlignmentSheet();
   closeCredentialSheet();
+  closeCredentialGroupSheet();
   closeAgentEnrollSheet();
   el("sheet-scrim").hidden = false;
   el("asset-group-sheet").hidden = false;
@@ -1438,6 +1799,7 @@ function openAlignmentSheet(opener = null) {
   closeAssetSheet();
   closeAssetGroupSheet();
   closeCredentialSheet();
+  closeCredentialGroupSheet();
   closeAgentEnrollSheet();
   renderAlignments();
   el("sheet-scrim").hidden = false;
@@ -4833,6 +5195,7 @@ let agentEnrollReturnFocus = null;
 function openCredentialSheet(opener = null) {
   credentialSheetReturnFocus = opener || document.activeElement;
   closeAgentEnrollSheet();
+  closeCredentialGroupSheet();
   el("sheet-scrim").hidden = false;
   el("credential-sheet").hidden = false;
   document.body.classList.add("sheet-open");
@@ -4856,6 +5219,7 @@ function resetAgentForm() {
 function openAgentEnrollSheet(opener = null) {
   agentEnrollReturnFocus = opener || document.activeElement;
   closeCredentialSheet();
+  closeCredentialGroupSheet();
   el("sheet-scrim").hidden = false;
   el("agent-enroll-sheet").hidden = false;
   document.body.classList.add("sheet-open");
@@ -5538,6 +5902,63 @@ el("asset-group-delete").addEventListener("click", async () => {
   } catch (error) {
     message(error.message, "error");
   }
+});
+
+el("credential-group-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  const itemIds = [...document.querySelectorAll("#credential-group-members input:checked")].map(
+    (input) => input.value,
+  );
+  const editingId = editingCredentialGroup;
+  const editing = Boolean(editingId);
+  const payload = {
+    name: el("credential-group-name").value,
+    description: el("credential-group-description").value || null,
+    item_ids: itemIds,
+  };
+  try {
+    const saved = await api(
+      editing ? `/api/credential-groups/${editingId}` : "/api/credential-groups",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    const groupId = editing ? editingId : saved.credential_group?.id || null;
+    resetCredentialGroupForm();
+    closeCredentialGroupSheet();
+    selectedCredentialGroup = groupId;
+    await loadManagement();
+    message(editing ? "Credential group updated." : "Credential group created.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+
+el("credential-group-delete").addEventListener("click", async () => {
+  if (!editingCredentialGroup) return;
+  const id = editingCredentialGroup;
+  const group = credentialGroupById(id);
+  if (!confirm(`Delete credential group “${group?.name || "this group"}”? Credentials stay in the vault.`)) {
+    return;
+  }
+  try {
+    await api(`/api/credential-groups/${id}/delete`, { method: "POST" });
+    if (selectedCredentialGroup === id) selectedCredentialGroup = null;
+    resetCredentialGroupForm();
+    closeCredentialGroupSheet();
+    await loadManagement();
+    message("Credential group deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+
+el("credential-group-sheet-close").addEventListener("click", () => {
+  resetCredentialGroupForm();
+  closeCredentialGroupSheet();
+});
+el("credential-focus-new-group").addEventListener("click", () => {
+  resetCredentialGroupForm();
+  openCredentialGroupSheet(el("credential-focus-new-group"));
 });
 
 el("alignment-save").addEventListener("click", async () => {

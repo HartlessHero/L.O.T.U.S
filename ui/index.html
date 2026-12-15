@@ -136,11 +136,12 @@
           </div>
           <div id="page-actions" class="workspace-actions" aria-label="Page actions">
             <button id="env-focus-new-group" type="button">+ New group</button>
-            <button id="env-focus-add-credential" type="button" class="quiet">+ Credential</button>
-            <button id="credential-add" type="button">+ Add credential</button>
-            <button id="agent-add" type="button">+ Add agent</button>
-            <button id="asset-focus-new-group" type="button">+ Asset group</button>
-            <button id="asset-focus-new-asset" type="button" class="quiet">+ Asset</button>
+            <button id="env-focus-add-credential" type="button" class="quiet">+ New credential</button>
+            <button id="credential-add" type="button">+ New credential</button>
+            <button id="credential-focus-new-group" type="button" class="quiet">+ New credential group</button>
+            <button id="agent-add" type="button">+ New agent</button>
+            <button id="asset-focus-new-asset" type="button">+ New asset</button>
+            <button id="asset-focus-new-group" type="button" class="quiet">+ New asset group</button>
           </div>
         </header>
 
@@ -276,39 +277,74 @@
 
 
         <section id="tab-credentials" class="tab-panel" role="tabpanel" aria-label="Credentials" hidden>
-          <div class="split">
-            <section class="card">
-              <div class="section-head">
-                <h3>All credentials</h3>
-                <span id="item-count" class="count"></span>
-              </div>
-              <input id="item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter credentials">
-              <ul id="item-list" class="item-list"></ul>
-              <p id="empty-state" class="empty-state" hidden>No credentials yet. Use + Add credential to create your first one.</p>
-            </section>
-
-            <section class="card detail-card">
-              <div id="detail-empty" class="muted">Select a credential to view its details.</div>
-              <article id="detail" hidden>
-                <div class="detail-head">
-                  <div>
-                    <h2 id="detail-name"></h2>
-                    <p id="detail-meta" class="muted"></p>
-                  </div>
-                  <div class="button-row">
-                    <button id="copy-username" type="button" class="quiet" hidden>Copy username</button>
-                    <button id="copy-secret" type="button" class="quiet" hidden>Copy secret</button>
-                    <button id="edit-credential" type="button" class="quiet">Edit</button>
-                    <button id="reveal-button" type="button">Reveal secret</button>
+          <div class="env-focus">
+            <section class="card env-focus-canvas">
+              <div class="env-focus-head">
+                <div>
+                  <h3>Credential tree</h3>
+                  <p class="muted">Credential groups organize the vault. They do not grant access; Environment and asset alignment decide who can use a credential.</p>
+                </div>
+                <div class="env-focus-head-actions">
+                  <input id="item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter credentials">
+                  <div class="env-focus-stats" aria-label="Credential totals">
+                    <span><b id="credential-focus-item-count">0</b> <span id="credential-focus-item-label">credentials</span></span>
+                    <span><b id="credential-focus-group-count">0</b> <span id="credential-focus-group-label">groups</span></span>
+                    <span><b id="credential-focus-ungrouped-count">0</b> ungrouped</span>
                   </div>
                 </div>
-                <dl id="detail-fields" class="detail-fields"></dl>
-                <pre id="detail-secret" class="secret" hidden></pre>
-                <button id="delete-button" type="button" class="danger">Delete credential</button>
-              </article>
+              </div>
+              <div id="credential-focus-tree" class="env-focus-tree"></div>
+              <p id="credential-focus-empty" class="empty-state" hidden>No credentials or credential groups yet. Add a credential or create a group to begin.</p>
+              <ul id="item-list" class="item-list" hidden></ul>
+              <p id="empty-state" class="empty-state" hidden></p>
+              <div class="env-focus-foot">
+                <span class="env-focus-legend credential-group"><i></i>Credential group</span>
+                <span class="env-focus-legend credential"><i></i>Credential</span>
+                <span class="env-focus-hint">A credential can sit in more than one group; the groups are labels, not permissions.</span>
+              </div>
             </section>
-          </div>
 
+            <aside class="card env-focus-inspector" id="credential-focus-inspector" aria-live="polite">
+              <div class="env-focus-inspector-head">
+                <p class="eyebrow">Selected</p>
+                <div class="env-focus-inspector-title">
+                  <h2 id="credential-focus-title">Credentials</h2>
+                  <span id="credential-focus-kind" class="env-focus-kind">Root</span>
+                </div>
+                <p id="credential-focus-meta" class="muted">Select a branch in the tree.</p>
+              </div>
+              <div class="env-focus-inspector-body">
+                <div id="detail-empty" class="muted">Select a credential to view its details.</div>
+                <article id="detail" hidden>
+                  <div class="detail-head">
+                    <div>
+                      <h2 id="detail-name" hidden></h2>
+                      <p id="detail-meta" class="muted" hidden></p>
+                    </div>
+                    <div class="button-row">
+                      <button id="copy-username" type="button" class="quiet" hidden>Copy username</button>
+                      <button id="copy-secret" type="button" class="quiet" hidden>Copy secret</button>
+                      <button id="edit-credential" type="button" class="quiet">Edit</button>
+                      <button id="reveal-button" type="button">Reveal secret</button>
+                    </div>
+                  </div>
+                  <dl id="detail-fields" class="detail-fields"></dl>
+                  <pre id="detail-secret" class="secret" hidden></pre>
+                  <button id="delete-button" type="button" class="danger">Delete credential</button>
+                </article>
+                <div id="credential-group-detail" hidden>
+                  <p id="credential-group-description" class="muted"></p>
+                  <p id="credential-group-note" class="field-hint"></p>
+                  <ul id="credential-group-members-list" class="tree-panel"></ul>
+                  <div id="credential-group-actions" class="button-row"></div>
+                </div>
+                <div id="credential-root-detail" hidden>
+                  <p id="credential-root-note" class="muted"></p>
+                  <div id="credential-root-actions" class="button-row"></div>
+                </div>
+              </div>
+            </aside>
+          </div>
         </section>
 
         <section id="tab-assets" class="tab-panel" role="tabpanel" aria-label="Assets" hidden>
@@ -1056,6 +1092,29 @@
     <div class="sheet-actions">
       <button id="asset-group-submit" type="submit" form="asset-group-form">Add asset group</button>
       <button id="asset-group-delete" type="button" class="danger" hidden>Delete asset group</button>
+    </div>
+  </aside>
+
+  <aside id="credential-group-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="credential-group-form-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="credential-group-form-title">New credential group</h2>
+        <p class="muted">A folder for credentials. Membership does not grant access.</p>
+      </div>
+      <button id="credential-group-sheet-close" type="button" class="quiet sheet-close" aria-label="Close credential group">Close</button>
+    </div>
+    <form id="credential-group-form" class="create-form sheet-form">
+      <label for="credential-group-name">Name</label>
+      <input id="credential-group-name" type="text" maxlength="128" required>
+      <label for="credential-group-description">Description <span class="optional">optional</span></label>
+      <textarea id="credential-group-description" rows="2" maxlength="512"></textarea>
+      <label>Credentials in this group</label>
+      <div id="credential-group-members" class="check-list"></div>
+      <p class="field-hint">Click a credential to include it. Groups are organizational only; access comes from Environment and asset alignment.</p>
+    </form>
+    <div class="sheet-actions">
+      <button id="credential-group-submit" type="submit" form="credential-group-form">Create group</button>
+      <button id="credential-group-delete" type="button" class="danger" hidden>Delete group</button>
     </div>
   </aside>
 

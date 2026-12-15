@@ -517,6 +517,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/asset-groups/{id}", post(update_asset_group))
         .route("/api/asset-groups/{id}/delete", post(delete_asset_group))
+        .route(
+            "/api/credential-groups",
+            get(list_credential_groups).post(create_credential_group),
+        )
+        .route("/api/credential-groups/{id}", post(update_credential_group))
+        .route(
+            "/api/credential-groups/{id}/delete",
+            post(delete_credential_group),
+        )
         .route("/api/ssh/generate", post(generate_ssh_key))
         .route("/api/agents", get(list_agents).post(enroll_agent))
         .route("/api/enrollments", get(list_enrollments))
@@ -2196,6 +2205,15 @@ struct AssetGroupRequest {
 }
 
 #[derive(Deserialize)]
+struct CredentialGroupRequest {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    item_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct ItemAssetsRequest {
     #[serde(default)]
     asset_ids: Vec<String>,
@@ -2991,6 +3009,22 @@ fn asset_store_error(error: StoreError) -> ApiError {
     }
 }
 
+fn credential_group_store_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::InvalidCredentialGroup(_) => {
+            api_error(StatusCode::BAD_REQUEST, "invalid credential group name")
+        }
+        StoreError::CredentialGroupExists => {
+            api_error(StatusCode::CONFLICT, "credential group already exists")
+        }
+        StoreError::NotFound => api_error(
+            StatusCode::NOT_FOUND,
+            "credential group or credential not found",
+        ),
+        other => internal(&other),
+    }
+}
+
 fn format_static(prefix: &'static str, value: &'static str) -> &'static str {
     match (prefix, value) {
         ("invalid asset: ", "name") => "invalid asset name",
@@ -3186,6 +3220,104 @@ async fn delete_asset_group(
         Decision::Allow,
         Some("gui"),
         Some(format!("assetgroup:{id}")),
+    )?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+async fn list_credential_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let groups = inner
+        .store
+        .list_credential_groups()
+        .map_err(credential_group_store_error)?;
+    Ok(Json(json!({ "credential_groups": groups })).into_response())
+}
+
+async fn create_credential_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CredentialGroupRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let group = inner
+        .store
+        .create_credential_group(
+            &request.name,
+            request.description.as_deref(),
+            &request.item_ids,
+        )
+        .map_err(credential_group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "credential.group.create",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("credentialgroup:{}", group.id)),
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "credential_group": group })),
+    )
+        .into_response())
+}
+
+async fn update_credential_group(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<CredentialGroupRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let group = inner
+        .store
+        .update_credential_group(
+            &id,
+            &request.name,
+            request.description.as_deref(),
+            &request.item_ids,
+        )
+        .map_err(credential_group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "credential.group.update",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("credentialgroup:{}", group.id)),
+    )?;
+    Ok(Json(json!({ "credential_group": group })).into_response())
+}
+
+async fn delete_credential_group(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .delete_credential_group(&id)
+        .map_err(credential_group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "credential.group.delete",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("credentialgroup:{id}")),
     )?;
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -7534,6 +7666,117 @@ mod tests {
         let body = body(response).await;
         let csrf = body["csrf_token"].as_str().expect("csrf").to_owned();
         (cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn credential_groups_round_trip_and_do_not_delete_credentials() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let (cookie, csrf) = login_tokens(&app).await;
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/items",
+                    Some(json!({
+                        "type": "token",
+                        "name": "Grouped credential",
+                        "url": "http://radarr.home:7878",
+                        "header": "X-Api-Key",
+                        "secret": "group-secret"
+                    })),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("item");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"]
+            .as_str()
+            .expect("item id")
+            .to_owned();
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/credential-groups",
+                    Some(json!({
+                        "name": "Media",
+                        "description": "Media credentials",
+                        "item_ids": [item_id]
+                    })),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("create group");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = body(response).await;
+        assert_eq!(created["credential_group"]["name"], "Media");
+        let group_id = created["credential_group"]["id"]
+            .as_str()
+            .expect("group id")
+            .to_owned();
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/credential-groups", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("list groups");
+        let listed = body(response).await;
+        assert_eq!(listed["credential_groups"][0]["item_ids"][0], item_id);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &format!("/api/credential-groups/{group_id}"),
+                    Some(json!({"name": "Media credentials", "item_ids": [item_id]})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("update group");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    &format!("/api/credential-groups/{group_id}/delete"),
+                    Some(json!({})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("delete group");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/items", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("items after group delete");
+        let items = body(response).await;
+        assert_eq!(items["items"].as_array().expect("items").len(), 1);
     }
 
     #[tokio::test]

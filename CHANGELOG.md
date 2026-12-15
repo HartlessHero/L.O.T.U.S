@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.24.0 — 2026-12-15
+
+- Add credential groups: user-defined folders for credentials with a name, description, and many-to-many membership. They never grant access; Environment and asset alignment remain the authorization path.
+- Redesign the Credentials page as the same tree-and-inspector layout as Environment and Assets, with credential-group and ungrouped branches, a group editor, and group/credential counts.
+- Unify page creation actions to “+ New …” and clarify credential-group membership in the inspector.
 ## 0.23.0 — 2026-12-15
 
 - Split proposals into **Proposed**, **Approved**, and **Deleted** sections, with Proposed selected by default and per-section counts.
