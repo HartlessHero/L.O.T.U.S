@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.42 — 2026-12-16
+
+- Pass the actual drop target through policy routing so a group with the same inventory ID under multiple grafts resolves to the correct branch.
+
 ## 0.31.41 — 2026-12-16
 
 - Graft drops onto an asset or credential group no longer edit that inventory group; they add policy to the enclosing graft instead.

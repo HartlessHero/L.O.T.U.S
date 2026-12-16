@@ -3820,7 +3820,7 @@ async function restoreGraftMembers(kind, id) {
   }
 }
 
-async function applyNestedMembership(kind, id, parentKind, parentId) {
+async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
   try {
     await restoreGraftMembers(kind, id);
     await restoreGraftIfHidden(kind, id);
@@ -3837,10 +3837,10 @@ async function applyNestedMembership(kind, id, parentKind, parentId) {
       }
     }
     if (["assetgroup", "credentialgroup"].includes(parentKind)) {
-      const targetLi = document.querySelector(
+      const targetNode = targetLi || document.querySelector(
         `#env-focus-tree li.env-focus-item[data-kind="${CSS.escape(parentKind)}"][data-node-id="${CSS.escape(parentId)}"]`,
       );
-      const graftLi = targetLi?.closest('li.env-focus-group[data-kind="group"]');
+      const graftLi = targetNode?.closest('li.env-focus-group[data-kind="group"]');
       if (!graftLi) {
         message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
         return;
@@ -3907,7 +3907,7 @@ function installGraftDropFallback() {
     const payload = graftDragPayload(event);
     if (!payload) return;
     event.preventDefault();
-    applyNestedMembership(payload.kind, payload.id, target.dataset.kind, target.dataset.nodeId);
+    applyNestedMembership(payload.kind, payload.id, target.dataset.kind, target.dataset.nodeId, target);
   });
 }
 
