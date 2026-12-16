@@ -3597,7 +3597,7 @@ function renderGraftInventory() {
   host.append(
     graftInventoryBox("Agents", "agent", [
       { title: "Agent groups", entries: agentGroups, kind: "group" },
-      { title: "", entries: agents, kind: "agent" },
+      { title: "Agents", entries: agents, kind: "agent" },
     ]),
     graftInventoryBox("Assets", "asset", [
       { title: "Asset groups", entries: assetGroups, kind: "assetgroup" },

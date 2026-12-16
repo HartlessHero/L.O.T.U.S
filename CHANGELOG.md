@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.36 — 2026-12-16
+
+- Added the missing **Agents** subsection heading in the graft inventory, matching the Assets and Credentials inventory formatting.
+
 ## 0.31.35 — 2026-12-16
 
 - Restore a previously hidden inventory item before linking it, and report a restore instead of an already-linked warning.
