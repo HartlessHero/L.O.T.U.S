@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.45 — 2026-12-16
+
+- Split agent groups from Grafts. The Agents page owns `agent_groups`; a Graft references them and expands membership live (schema 19).
+- Adding or removing an agent on the Agents page now changes every Graft that references the group, with no apply pass.
+- The Graft tree shows an agent group as one reference node; its members are not copied and have no individual remove control.
+- Migration creates one inventory agent group per legacy access group, links the Graft to it, and moves the members.
+- Fixed an undefined `setFocusSelection` reference so Graft row clicks and hierarchy moves work.
+
 ## 0.31.44 — 2026-12-16
 
 - Credentials and Assets tree rows now carry the same delete icon as Agents.

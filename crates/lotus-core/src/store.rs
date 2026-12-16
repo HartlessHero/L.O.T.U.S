@@ -27,7 +27,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "18";
+const SCHEMA_VERSION: &str = "19";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -84,8 +84,22 @@ pub struct Group {
     pub item_ids: Vec<String>,
     pub credential_group_ids: Vec<String>,
     pub agent_ids: Vec<String>,
+    pub direct_agent_ids: Vec<String>,
+    pub agent_group_ids: Vec<String>,
     pub asset_ids: Vec<String>,
     pub asset_group_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// An inventory folder of agents, owned by the Agents page. A Graft references
+/// one or more agent groups; membership changes here flow to every Graft.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentGroup {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub agent_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -446,6 +460,36 @@ CREATE TABLE IF NOT EXISTS group_agents (
     PRIMARY KEY(group_id, agent_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS agent_groups (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    description TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_group_agents (
+    agent_group_id TEXT NOT NULL REFERENCES agent_groups(id) ON DELETE CASCADE,
+    agent_id       TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    PRIMARY KEY(agent_group_id, agent_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS group_agent_groups (
+    group_id       TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    agent_group_id TEXT NOT NULL REFERENCES agent_groups(id) ON DELETE CASCADE,
+    PRIMARY KEY(group_id, agent_group_id)
+) STRICT;
+
+-- Effective agent membership for a Graft: direct agents plus every agent in
+-- each linked inventory agent group. The view keeps Graft live when an agent
+-- group changes on the Agents page.
+CREATE VIEW IF NOT EXISTS group_effective_agents AS
+SELECT group_id, agent_id FROM group_agents
+UNION
+SELECT gag.group_id, aga.agent_id
+FROM group_agent_groups gag
+JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id;
+
 CREATE TABLE IF NOT EXISTS assets (
     id         TEXT PRIMARY KEY,
     name       TEXT NOT NULL,
@@ -677,6 +721,23 @@ JOIN credential_group_items sibling ON sibling.credential_group_id = own.credent
 
 fn refresh_group_effective_items_view(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(GROUP_EFFECTIVE_ITEMS_VIEW)
+}
+
+/// The effective-agent view is derived from the policy graph. A Graft may list
+/// an inventory agent group by reference; adding or removing an agent on the
+/// Agents page changes every Graft that references the group, with no apply.
+const GROUP_EFFECTIVE_AGENTS_VIEW: &str = r#"
+DROP VIEW IF EXISTS group_effective_agents;
+CREATE VIEW group_effective_agents AS
+SELECT group_id, agent_id FROM group_agents
+UNION
+SELECT gag.group_id, aga.agent_id
+FROM group_agent_groups gag
+JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id;
+"#;
+
+fn refresh_group_effective_agents_view(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(GROUP_EFFECTIVE_AGENTS_VIEW)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1043,11 +1104,19 @@ impl Store {
         ensure_v15_columns(&conn)?;
         ensure_v16_columns(&conn)?;
         refresh_group_effective_items_view(&conn)?;
+        refresh_group_effective_agents_view(&conn)?;
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
+            if version != "19" {
+                migrate_v19_agent_groups(&conn)?;
+                refresh_group_effective_agents_view(&conn)?;
+            }
             match version {
-                "18" => {}
+                "19" => {}
+                "18" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "17" => {
                     conn.execute("DROP TABLE IF EXISTS graft_hidden", [])?;
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
@@ -2330,7 +2399,7 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT g.id
              FROM groups g
-             JOIN group_agents ga ON ga.group_id = g.id
+             JOIN group_effective_agents ga ON ga.group_id = g.id
              JOIN group_effective_items gi ON gi.group_id = g.id
              WHERE ga.agent_id = ?1 AND gi.item_id = ?2
              ORDER BY g.id",
@@ -2358,7 +2427,7 @@ impl Store {
     pub fn agent_group_item_ids(&self, agent_id: &str) -> Result<Vec<ItemId>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT DISTINCT gi.item_id
-             FROM group_agents ga
+             FROM group_effective_agents ga
              JOIN group_effective_items gi ON gi.group_id = ga.group_id
              WHERE ga.agent_id = ?1
              ORDER BY gi.item_id",
@@ -2383,7 +2452,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*)
-             FROM group_agents ga
+             FROM group_effective_agents ga
              JOIN group_effective_items gi ON gi.group_id = ga.group_id
              WHERE ga.agent_id = ?1 AND gi.item_id = ?2",
             params![agent_id, &item_id.0[..]],
@@ -3096,7 +3165,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT 1 FROM groups g
-                 JOIN group_agents ga ON ga.group_id = g.id AND ga.agent_id = ?1
+                 JOIN group_effective_agents ga ON ga.group_id = g.id AND ga.agent_id = ?1
                  JOIN group_effective_items gi ON gi.group_id = g.id AND gi.item_id = ?2
                  WHERE EXISTS (
                      SELECT 1 FROM group_assets ga2
@@ -3369,6 +3438,34 @@ impl Store {
         asset_ids: &[String],
         asset_group_ids: &[String],
     ) -> Result<Group, StoreError> {
+        self.create_group_with_agent_groups(
+            name,
+            high_risk,
+            can_unlock,
+            access_mode,
+            item_ids,
+            credential_group_ids,
+            agent_ids,
+            &[],
+            asset_ids,
+            asset_group_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_group_with_agent_groups(
+        &self,
+        name: &str,
+        high_risk: bool,
+        can_unlock: bool,
+        access_mode: GroupAccessMode,
+        item_ids: &[ItemId],
+        credential_group_ids: &[String],
+        agent_ids: &[String],
+        agent_group_ids: &[String],
+        asset_ids: &[String],
+        asset_group_ids: &[String],
+    ) -> Result<Group, StoreError> {
         let name = valid_group_name(name)?;
         for item_id in item_ids {
             let exists: Option<i64> = self
@@ -3388,6 +3485,9 @@ impl Store {
         }
         for agent_id in agent_ids {
             self.get_agent(agent_id)?;
+        }
+        for agent_group_id in agent_group_ids {
+            self.get_agent_group(agent_group_id)?;
         }
         for asset_id in asset_ids {
             self.get_asset(asset_id)?;
@@ -3431,6 +3531,13 @@ impl Store {
                 params![id, agent_id],
             )?;
         }
+        for agent_group_id in agent_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_agent_groups (group_id, agent_group_id)
+                 VALUES (?1, ?2)",
+                params![id, agent_group_id],
+            )?;
+        }
         for asset_id in asset_ids {
             tx.execute(
                 "INSERT OR IGNORE INTO group_assets (group_id, asset_id) VALUES (?1, ?2)",
@@ -3464,6 +3571,35 @@ impl Store {
         asset_ids: &[String],
         asset_group_ids: &[String],
     ) -> Result<Group, StoreError> {
+        let agent_group_ids = self.group_agent_group_ids(id)?;
+        self.update_group_with_agent_groups(
+            id,
+            name,
+            high_risk,
+            access_mode,
+            item_ids,
+            credential_group_ids,
+            agent_ids,
+            &agent_group_ids,
+            asset_ids,
+            asset_group_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_group_with_agent_groups(
+        &self,
+        id: &str,
+        name: &str,
+        high_risk: bool,
+        access_mode: GroupAccessMode,
+        item_ids: &[ItemId],
+        credential_group_ids: &[String],
+        agent_ids: &[String],
+        agent_group_ids: &[String],
+        asset_ids: &[String],
+        asset_group_ids: &[String],
+    ) -> Result<Group, StoreError> {
         let name = valid_group_name(name)?;
         for item_id in item_ids {
             let exists: Option<i64> = self
@@ -3483,6 +3619,9 @@ impl Store {
         }
         for agent_id in agent_ids {
             self.get_agent(agent_id)?;
+        }
+        for agent_group_id in agent_group_ids {
+            self.get_agent_group(agent_group_id)?;
         }
         for asset_id in asset_ids {
             self.get_asset(asset_id)?;
@@ -3514,6 +3653,10 @@ impl Store {
             params![id],
         )?;
         tx.execute("DELETE FROM group_agents WHERE group_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM group_agent_groups WHERE group_id = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM group_assets WHERE group_id = ?1", params![id])?;
         tx.execute(
             "DELETE FROM group_asset_groups WHERE group_id = ?1",
@@ -3536,6 +3679,13 @@ impl Store {
             tx.execute(
                 "INSERT OR IGNORE INTO group_agents (group_id, agent_id) VALUES (?1, ?2)",
                 params![id, agent_id],
+            )?;
+        }
+        for agent_group_id in agent_group_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_agent_groups (group_id, agent_group_id)
+                 VALUES (?1, ?2)",
+                params![id, agent_group_id],
             )?;
         }
         for asset_id in asset_ids {
@@ -3588,6 +3738,13 @@ impl Store {
                     .collect(),
             ),
             "asset" | "assetgroup" => (group.agent_ids.clone(), Vec::new()),
+            "agentgroup" => (
+                self.get_agent_group(entity_id)?.agent_ids,
+                self.group_item_ids(group_id)?
+                    .iter()
+                    .filter_map(|hex| ItemId::from_hex(hex).ok())
+                    .collect(),
+            ),
             _ => return Err(StoreError::NotFound),
         };
         let changed = match kind {
@@ -3601,6 +3758,10 @@ impl Store {
             )?,
             "assetgroup" => self.conn.execute(
                 "DELETE FROM group_asset_groups WHERE group_id = ?1 AND asset_group_id = ?2",
+                params![group_id, entity_id],
+            )?,
+            "agentgroup" => self.conn.execute(
+                "DELETE FROM group_agent_groups WHERE group_id = ?1 AND agent_group_id = ?2",
                 params![group_id, entity_id],
             )?,
             "credentialgroup" => self.conn.execute(
@@ -3633,6 +3794,136 @@ impl Store {
         Ok((changed > 0, revoked))
     }
 
+    pub fn create_agent_group(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        agent_ids: &[String],
+    ) -> Result<AgentGroup, StoreError> {
+        let name = valid_group_name(name)?;
+        for agent_id in agent_ids {
+            self.get_agent(agent_id)?;
+        }
+        let id = random_id_hex()?;
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO agent_groups (id, name, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, name, description, now],
+        )
+        .map_err(group_error)?;
+        for agent_id in agent_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_group_agents (agent_group_id, agent_id)
+                 VALUES (?1, ?2)",
+                params![id, agent_id],
+            )?;
+        }
+        tx.commit()?;
+        self.get_agent_group(&id)
+    }
+
+    pub fn list_agent_groups(&self) -> Result<Vec<AgentGroup>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id FROM agent_groups ORDER BY name COLLATE NOCASE, id")?;
+        let ids: Vec<String> = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.iter().map(|id| self.get_agent_group(id)).collect()
+    }
+
+    pub fn get_agent_group(&self, id: &str) -> Result<AgentGroup, StoreError> {
+        let row: Option<(String, String, Option<String>, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name, description, created_at, updated_at
+                 FROM agent_groups WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (id, name, description, created_at, updated_at) = row.ok_or(StoreError::NotFound)?;
+        Ok(AgentGroup {
+            agent_ids: self.agent_group_agent_ids(&id)?,
+            id,
+            name,
+            description,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn update_agent_group(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        agent_ids: &[String],
+    ) -> Result<AgentGroup, StoreError> {
+        let name = valid_group_name(name)?;
+        for agent_id in agent_ids {
+            self.get_agent(agent_id)?;
+        }
+        let now = now_rfc3339()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx
+            .execute(
+                "UPDATE agent_groups SET name = ?1, description = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![name, description, now, id],
+            )
+            .map_err(group_error)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM agent_group_agents WHERE agent_group_id = ?1",
+            params![id],
+        )?;
+        for agent_id in agent_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_group_agents (agent_group_id, agent_id)
+                 VALUES (?1, ?2)",
+                params![id, agent_id],
+            )?;
+        }
+        tx.commit()?;
+        self.get_agent_group(id)
+    }
+
+    pub fn delete_agent_group(&self, id: &str) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM agent_groups WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn agent_group_agent_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT agent_id FROM agent_group_agents WHERE agent_group_id = ?1
+             ORDER BY agent_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
     pub fn list_groups(&self) -> Result<Vec<Group>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT id, name, high_risk, can_unlock, access_mode, created_at, updated_at
@@ -3656,6 +3947,8 @@ impl Store {
                 item_ids: self.group_item_ids(&id)?,
                 credential_group_ids: self.group_credential_group_ids(&id)?,
                 agent_ids: self.group_agent_ids(&id)?,
+                direct_agent_ids: self.group_direct_agent_ids(&id)?,
+                agent_group_ids: self.group_agent_group_ids(&id)?,
                 asset_ids: self.group_asset_ids(&id)?,
                 asset_group_ids: self.group_asset_group_ids(&id)?,
                 id,
@@ -3696,6 +3989,8 @@ impl Store {
             item_ids: self.group_item_ids(&id)?,
             credential_group_ids: self.group_credential_group_ids(&id)?,
             agent_ids: self.group_agent_ids(&id)?,
+            direct_agent_ids: self.group_direct_agent_ids(&id)?,
+            agent_group_ids: self.group_agent_group_ids(&id)?,
             asset_ids: self.group_asset_ids(&id)?,
             asset_group_ids: self.group_asset_group_ids(&id)?,
             id,
@@ -4073,9 +4368,34 @@ impl Store {
     }
 
     fn group_agent_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT agent_id FROM group_effective_agents WHERE group_id = ?1 ORDER BY agent_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    fn group_direct_agent_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self
             .conn
             .prepare("SELECT agent_id FROM group_agents WHERE group_id = ?1 ORDER BY agent_id")?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    fn group_agent_group_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT agent_group_id FROM group_agent_groups WHERE group_id = ?1
+             ORDER BY agent_group_id",
+        )?;
         let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
         for row in rows {
@@ -4183,7 +4503,7 @@ impl Store {
         let found: i64 = self.conn.query_row(
             "SELECT EXISTS(
                  SELECT 1
-                 FROM group_agents ga
+                 FROM group_effective_agents ga
                  JOIN group_effective_items gi ON gi.group_id = ga.group_id
                  WHERE ga.agent_id = ?1 AND gi.item_id = ?2
              )",
@@ -4715,6 +5035,34 @@ fn ensure_v16_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn migrate_v19_agent_groups(conn: &Connection) -> Result<(), StoreError> {
+    // Before schema 19, `groups` was both the Agents-page group and the Graft.
+    // Materialize one inventory agent group per legacy group with direct agents,
+    // link the Graft to it, then make the group the single source of membership.
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO agent_groups (id, name, description, created_at, updated_at)
+         SELECT lower(hex(randomblob(16))), g.name, NULL, g.created_at, g.updated_at
+         FROM groups g
+         WHERE EXISTS (SELECT 1 FROM group_agents ga WHERE ga.group_id = g.id)
+           AND NOT EXISTS (SELECT 1 FROM group_agent_groups gag WHERE gag.group_id = g.id);
+
+         INSERT OR IGNORE INTO group_agent_groups (group_id, agent_group_id)
+         SELECT g.id, ag.id
+         FROM groups g
+         JOIN agent_groups ag ON ag.name = g.name
+         WHERE EXISTS (SELECT 1 FROM group_agents ga WHERE ga.group_id = g.id);
+
+         INSERT OR IGNORE INTO agent_group_agents (agent_group_id, agent_id)
+         SELECT gag.agent_group_id, ga.agent_id
+         FROM group_agent_groups gag
+         JOIN group_agents ga ON ga.group_id = gag.group_id;
+
+         DELETE FROM group_agents
+         WHERE group_id IN (SELECT group_id FROM group_agent_groups);",
+    )?;
+    Ok(())
+}
+
 fn ensure_v15_columns(conn: &Connection) -> Result<(), StoreError> {
     if !column_exists(conn, "assets", "allow_private")? {
         conn.execute(
@@ -4863,6 +5211,51 @@ mod tests {
                 .expect("second unlink")
                 .0
         );
+    }
+
+    #[test]
+    fn graft_agent_group_reference_is_live() {
+        let (store, _vault) = initialized();
+        let first_key = crate::AgentKey::generate();
+        let first = store
+            .create_agent("group-first", &first_key.verifying_key_hex())
+            .expect("first agent");
+        let second_key = crate::AgentKey::generate();
+        let second = store
+            .create_agent("group-second", &second_key.verifying_key_hex())
+            .expect("second agent");
+        let inventory = store
+            .create_agent_group("Ops", None, std::slice::from_ref(&first.id))
+            .expect("agent group");
+        let graft = store
+            .create_group_with_agent_groups(
+                "Graft",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&inventory.id),
+                &[],
+                &[],
+            )
+            .expect("graft");
+        assert_eq!(graft.agent_ids, vec![first.id.clone()]);
+        assert_eq!(graft.direct_agent_ids, Vec::<String>::new());
+        assert_eq!(graft.agent_group_ids, vec![inventory.id.clone()]);
+
+        store
+            .update_agent_group(
+                &inventory.id,
+                "Ops",
+                None,
+                &[first.id.clone(), second.id.clone()],
+            )
+            .expect("update agent group");
+        let refreshed = store.get_group(&graft.id).expect("graft");
+        assert!(refreshed.agent_ids.contains(&second.id));
+        assert!(refreshed.direct_agent_ids.is_empty());
     }
 
     fn payload() -> ItemPayload {

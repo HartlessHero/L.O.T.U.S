@@ -571,6 +571,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(list_events))
         .route("/api/audit/verify", post(verify_audit))
         .route("/api/groups", get(list_groups).post(create_group))
+        .route(
+            "/api/agent-groups",
+            get(list_agent_groups).post(create_agent_group),
+        )
+        .route("/api/agent-groups/{id}", post(update_agent_group))
+        .route("/api/agent-groups/{id}/delete", post(delete_agent_group))
         .route("/api/groups/{id}", post(update_group))
         .route("/api/groups/{id}/delete", post(delete_group))
         .route("/api/groups/{id}/unlink", post(unlink_group_member))
@@ -2470,9 +2476,20 @@ struct GroupRequest {
     #[serde(default)]
     agent_ids: Vec<String>,
     #[serde(default)]
+    agent_group_ids: Option<Vec<String>>,
+    #[serde(default)]
     asset_ids: Vec<String>,
     #[serde(default)]
     asset_group_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct AgentGroupRequest {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    agent_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -3738,16 +3755,108 @@ async fn list_groups(
     Ok(Json(json!({"groups": groups})).into_response())
 }
 
+async fn list_agent_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let groups = inner.store.list_agent_groups().map_err(group_store_error)?;
+    Ok(Json(json!({ "agent_groups": groups })).into_response())
+}
+
+async fn create_agent_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AgentGroupRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let group = inner
+        .store
+        .create_agent_group(
+            &request.name,
+            request.description.as_deref(),
+            &request.agent_ids,
+        )
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "agent_group.create",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("agentgroup:{}", group.id)),
+    )?;
+    Ok((StatusCode::CREATED, Json(json!({ "agent_group": group }))).into_response())
+}
+
+async fn update_agent_group(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<AgentGroupRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let group = inner
+        .store
+        .update_agent_group(
+            &id,
+            &request.name,
+            request.description.as_deref(),
+            &request.agent_ids,
+        )
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "agent_group.update",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("agentgroup:{}", group.id)),
+    )?;
+    Ok(Json(json!({ "agent_group": group })).into_response())
+}
+
+async fn delete_agent_group(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .delete_agent_group(&id)
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "agent_group.delete",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("agentgroup:{id}")),
+    )?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
 async fn unlink_group_member(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     Json(request): Json<UnlinkGroupMemberRequest>,
 ) -> Result<Response, ApiError> {
-    const KINDS: [&str; 5] = [
+    const KINDS: [&str; 6] = [
         "agent",
         "asset",
         "assetgroup",
+        "agentgroup",
         "credentialgroup",
         "credential",
     ];
@@ -3792,7 +3901,7 @@ async fn create_group(
     inner.last_activity = Instant::now();
     let group = inner
         .store
-        .create_group(
+        .create_group_with_agent_groups(
             &request.name,
             request.high_risk,
             request.can_unlock,
@@ -3800,6 +3909,7 @@ async fn create_group(
             &item_ids,
             &request.credential_group_ids,
             &request.agent_ids,
+            &request.agent_group_ids.clone().unwrap_or_default(),
             &request.asset_ids,
             &request.asset_group_ids,
         )
@@ -3866,7 +3976,7 @@ async fn update_group(
     };
     let group = inner
         .store
-        .update_group(
+        .update_group_with_agent_groups(
             &id,
             &request.name,
             request.high_risk,
@@ -3874,6 +3984,10 @@ async fn update_group(
             &item_ids,
             &request.credential_group_ids,
             &request.agent_ids,
+            &request
+                .agent_group_ids
+                .clone()
+                .unwrap_or_else(|| current.agent_group_ids.clone()),
             &request.asset_ids,
             &request.asset_group_ids,
         )
