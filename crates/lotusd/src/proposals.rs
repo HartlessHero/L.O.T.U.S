@@ -312,12 +312,20 @@ pub fn validate(change: &ProposalChange) -> Result<(), String> {
         ProposalChange::CredentialCreate { credential } => {
             non_empty(&credential.name, "name", 128)?;
             let item_type = ItemType::parse(&credential.item_type)
-                .map_err(|_| "item_type must be password, token, or ssh".to_owned())?;
+                .map_err(|_| "item_type must be password, token, ssh, cisco, or snmp".to_owned())?;
             if !matches!(
                 item_type,
-                ItemType::Password | ItemType::Token | ItemType::SshKey
+                ItemType::Password
+                    | ItemType::Token
+                    | ItemType::SshKey
+                    | ItemType::Cisco
+                    | ItemType::Snmp
             ) {
-                return Err("item_type must be password, token, or ssh".into());
+                return Err("item_type must be password, token, ssh, cisco, or snmp".into());
+            }
+            if !credential.fields.is_empty() {
+                crate::credential_fields(item_type, Some(&credential.fields))
+                    .map_err(|_| "invalid credential fields".to_owned())?;
             }
             if let Some(value) = &credential.username {
                 non_empty(value, "username", 256)?;

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.2 — 2026-12-16
+
+- Allow `credential.create` proposals for Cisco and SNMP items. The staging validator previously accepted only password, token, and SSH items, so an SNMP proposal was rejected before its fields could be validated.
+
 ## 0.31.1 — 2026-12-16
 
 - `propose_change` can carry type-specific credential fields. `credential.create` and `credential.update` accept a `fields` map for SNMP and Cisco items, so an agent can stage a complete SNMPv3 credential (version, username, auth and privacy protocols and passwords) for Bearer approval instead of only an empty shell.
