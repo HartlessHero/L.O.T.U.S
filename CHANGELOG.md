@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.40 — 2026-12-16
+
+- Deduplicate repeated group references when rendering the graft tree.
+
 ## 0.31.39 — 2026-12-16
 
 - Render only the asset and credential groups actually assigned to a graft, instead of every group that happens to contain one of its assets.

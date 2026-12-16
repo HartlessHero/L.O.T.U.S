@@ -5169,7 +5169,7 @@ function credentialGroupsForItems(items) {
 function appendEnvironmentAssetGroups(parent, assets, key, assignedAssetGroupIds = null) {
   const visibleAssets = assets.filter((asset) => graftVisible("asset", asset.id));
   const groups = assignedAssetGroupIds
-    ? assignedAssetGroupIds
+    ? [...new Set(assignedAssetGroupIds)]
         .map((id) => assetGroupById(id))
         .filter((assetGroup) => assetGroup && graftVisible("assetgroup", assetGroup.id))
         .map((assetGroup) => ({
@@ -5220,7 +5220,7 @@ function appendEnvironmentAssetGroups(parent, assets, key, assignedAssetGroupIds
 function appendEnvironmentCredentials(parent, items, key, assignedCredentialGroupIds = null) {
   const visibleItems = items.filter((item) => graftVisible("credential", item.id));
   const groups = assignedCredentialGroupIds
-    ? assignedCredentialGroupIds
+    ? [...new Set(assignedCredentialGroupIds)]
         .map((id) => credentialGroupById(id))
         .filter((credentialGroup) => credentialGroup && graftVisible("credentialgroup", credentialGroup.id))
         .map((credentialGroup) => ({
