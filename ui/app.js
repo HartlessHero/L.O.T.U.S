@@ -28,6 +28,7 @@ const state = {
   selectedAsset: null,
   hiddenGraft: new Set(),
   expandedGraftGroups: new Set(),
+  pendingGraftMember: null,
   status: null,
 };
 
@@ -3517,6 +3518,19 @@ function graftInventoryChip(kind, id, label, meta) {
     chip.classList.add("dragging");
   });
   chip.addEventListener("dragend", () => chip.classList.remove("dragging"));
+  const choose = () => {
+    state.pendingGraftMember = { kind, id, label };
+    document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
+    chip.classList.add("pending");
+    message(`Selected ${label}. Click an access group to add it.`);
+  };
+  chip.addEventListener("click", choose);
+  chip.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      choose();
+    }
+  });
   return chip;
 }
 
@@ -3820,6 +3834,34 @@ async function applyNestedMembership(kind, id, parentKind, parentId) {
   } catch (error) {
     message(error.message, "error");
   }
+}
+
+function installGraftDropFallback() {
+  const tree = el("env-focus-tree");
+  if (!tree || tree.dataset.dropFallback) return;
+  tree.dataset.dropFallback = "1";
+  const accepts = (event) => !envFocusDragging
+    && ((event.dataTransfer?.types || []).includes("application/x-lotus-graft-member")
+      || (event.dataTransfer?.types || []).includes("text/plain"));
+  tree.addEventListener("dragenter", (event) => {
+    if (!event.target.closest("li.env-focus-item") || !accepts(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  });
+  tree.addEventListener("dragover", (event) => {
+    if (!event.target.closest("li.env-focus-item") || !accepts(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  });
+  tree.addEventListener("drop", (event) => {
+    if (event.defaultPrevented || envFocusDragging) return;
+    const target = event.target.closest("li.env-focus-item");
+    if (!target) return;
+    const payload = graftDragPayload(event);
+    if (!payload) return;
+    event.preventDefault();
+    applyNestedMembership(payload.kind, payload.id, target.dataset.kind, target.dataset.nodeId);
+  });
 }
 
 function makeNestDropTarget(node, targetKind, targetId) {
@@ -4476,6 +4518,15 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     : (nextKind, nextId) => setFocusSelection(nextKind, nextId);
   node.addEventListener("click", (event) => {
     if (event.target.closest("button")) return;
+    if (state.pendingGraftMember) {
+      const pending = state.pendingGraftMember;
+      state.pendingGraftMember = null;
+      document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
+      event.preventDefault();
+      event.stopPropagation();
+      applyNestedMembership(pending.kind, pending.id, kind, id);
+      return;
+    }
     select(options.selectKind || kind, options.selectId || id);
   });
   node.addEventListener("keydown", (event) => {
@@ -8193,6 +8244,7 @@ el("agent-enroll-close").addEventListener("click", () => {
 el("item-search").addEventListener("input", renderItems);
 
 setupAgentKeyDrop();
+installGraftDropFallback();
 toggleSeasonWindow();
 activateTab("environment");
 refreshStatus().catch((error) => message(error.message));

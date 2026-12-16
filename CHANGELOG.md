@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.32 — 2026-12-16
+
+- Added a tree-level drop fallback so inventory drops still resolve if a row handler misses, plus click-to-place on inventory chips as a keyboard/touch fallback.
+- Unified top-level card surfaces across the remaining pages with the Graft section surface.
+
 ## 0.31.31 — 2026-12-16
 
 - Resolve Agents, Assets, and Credentials branch drops to the owning access group, so dropping an asset group onto the Agents branch writes real membership instead of only moving the row.
