@@ -884,6 +884,27 @@ body.sheet-open { overflow: hidden; }
 #env-focus-tree .env-focus-item.env-focus-direct { --env-tree-line: rgba(182, 160, 224, 0.42); }
 #env-focus-tree .env-focus-item > ul { border-left-color: var(--env-tree-line); }
 #env-focus-tree .env-focus-item::before { border-top-color: var(--env-tree-line); }
+#env-focus-tree .env-focus-item.env-focus-group > .env-focus-node {
+  background: rgba(147, 169, 183, 0.08);
+  border-color: rgba(147, 169, 183, 0.22);
+}
+#env-focus-tree .env-focus-item.env-focus-group > ul {
+  margin-top: 0.3rem;
+  padding-top: 0.3rem;
+  padding-bottom: 0.4rem;
+  background: rgba(147, 169, 183, 0.035);
+  border-radius: 0 8px 8px 0;
+}
+.env-focus-group-caption {
+  list-style: none;
+  margin: 0.1rem 0 0.25rem;
+  padding: 0 0 0 0.1rem !important;
+  color: var(--muted);
+  font-size: 0.6rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.env-focus-group-caption::before { display: none !important; }
 .env-focus-item { min-width: 0; }
 .env-focus-node {
   display: grid;

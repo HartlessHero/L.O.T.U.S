@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.13 — 2026-12-16
+
+- Access groups now read as containers, not items: a layers glyph, a **Group** badge, a tinted group node and a **Group inventory** caption above their contents.
+- Asset groups and credential groups use the same layers glyph in their family color, while their child assets and credentials keep the server and key glyphs.
+
 ## 0.31.12 — 2026-12-16
 
 - Redesigned the credential key glyph (sidebar menu, inventory, tree) rather than only recoloring it.

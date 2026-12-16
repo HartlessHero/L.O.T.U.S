@@ -3290,6 +3290,9 @@ function graftTypeCategory(kind) {
 
 function graftTypeIconSvg(kind) {
   const category = graftTypeCategory(kind);
+  if (kind === "assetgroup" || kind === "credentialgroup") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg>';
+  }
   if (category === "agent") {
     return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 17h6"/></svg>';
   }
@@ -3299,7 +3302,7 @@ function graftTypeIconSvg(kind) {
   if (category === "credential") {
     return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.8 3.2a5.8 5.8 0 0 0-5.4 7.9L3 17.5V21h3.5v-2.2h2.2v-2.2h2.2l1.5-1.5a5.8 5.8 0 1 0 2.4-11.9Z"/><circle cx="16" cy="8" r="1.3"/></svg>';
   }
-  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M6 8v3a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V8"/><path d="M12 14v2"/></svg>';
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg>';
 }
 
 function graftTypeIcon(kind, className = "graft-type-icon") {
@@ -4611,7 +4614,7 @@ function focusEnvironmentGroupAll(group) {
     group.id,
     group.name,
     `${plural(agents.length, "agent", "agents")} · ${plural(assets.length, "asset", "assets")} · ${plural(items.length, "credential", "credentials")}`,
-    group.can_unlock ? "admin · unlock" : "access group",
+    group.can_unlock ? "admin · unlock" : "Group",
     { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
   );
   const children = focusList(`focus:environment:group:${group.id}`);
@@ -4638,7 +4641,13 @@ function focusEnvironmentGroupAll(group) {
   }
   appendEnvironmentAssetGroups(children, assets, `group:${group.id}`);
   appendEnvironmentCredentials(children, items, `group:${group.id}`);
-  if (children.children.length) attachFocusChildren(li, node, children);
+  if (children.children.length) {
+    const caption = document.createElement("li");
+    caption.className = "env-focus-group-caption";
+    caption.textContent = "Group inventory";
+    children.prepend(caption);
+    attachFocusChildren(li, node, children);
+  }
   makeGraftDropTarget(node, group.id);
   return { li, node };
 }
