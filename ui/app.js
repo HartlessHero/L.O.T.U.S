@@ -3283,6 +3283,25 @@ function renderAgentSheet(agentId) {
   renderAgentDirectEditor(agentId);
 }
 
+function openGraftSettings(kind, id, opener = null) {
+  if (!id) return;
+  if (kind === "group") {
+    beginGroupEdit(id, opener);
+  } else if (kind === "agent") {
+    openAgentSheet(id, opener);
+  } else if (kind === "credential") {
+    selectItem(id)
+      .then(() => beginCredentialEdit())
+      .catch((error) => message(error.message));
+  } else if (kind === "credentialgroup") {
+    beginCredentialGroupEdit(id);
+  } else if (kind === "asset") {
+    beginAssetEdit(id);
+  } else if (kind === "assetgroup") {
+    beginAssetGroupEdit(id);
+  }
+}
+
 function envCard(kind, id, title, meta, hint, risk = false) {
   const card = document.createElement("div");
   card.className = `env-card ${kind}-card${risk ? " high-risk" : ""}`;
@@ -3409,10 +3428,13 @@ async function saveGroupMembership(group, itemIds, agentIds) {
     method: "POST",
     body: JSON.stringify({
       name: group.name,
-      high_risk: false,
+      high_risk: Boolean(group.high_risk),
       can_unlock: Boolean(group.can_unlock),
       item_ids: itemIds,
+      credential_group_ids: group.credential_group_ids || [],
       agent_ids: agentIds,
+      asset_ids: group.asset_ids || [],
+      asset_group_ids: group.asset_group_ids || [],
     }),
   });
   await api(
@@ -4157,7 +4179,6 @@ function renderEnvironmentFocusInspector() {
       selectItem(item.id).catch((error) => message(error.message));
     });
     addFocusAction("Edit credential", "quiet", () => {
-      activateTab("credentials");
       selectItem(item.id)
         .then(() => beginCredentialEdit())
         .catch((error) => message(error.message));
@@ -4559,7 +4580,6 @@ function focusEnvironmentAgent(agent) {
 
 function focusEnvironmentAgentGroup(group) {
   const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
-  if (!agents.length) return null;
   const { li, node } = focusNode(
     "group",
     group.id,
@@ -7246,6 +7266,17 @@ for (const button of document.querySelectorAll("#env-focus-lens [data-env-lens]"
 }
 el("env-focus-up").addEventListener("click", () => moveFocusSelected(-1));
 el("env-focus-down").addEventListener("click", () => moveFocusSelected(1));
+
+el("env-focus-tree").addEventListener("click", (event) => {
+  if (event.target.closest("button")) return;
+  const node = event.target.closest(".env-focus-node");
+  if (!node) return;
+  const kind = node.dataset.kind;
+  const id = node.dataset.id;
+  if (["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(kind)) {
+    openGraftSettings(kind, id, node);
+  }
+});
 
 el("env-tree-edit").addEventListener("click", () => {
   const selected = state.selectedEnvironment;

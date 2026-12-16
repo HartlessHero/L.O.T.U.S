@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.5 — 2026-12-16
+
+- Graft tree nodes now open their own settings on click: access group editor, agent access sheet, credential editor, credential-group editor, asset editor and asset-group editor. Caret and order buttons still only expand or reorder.
+- Empty access groups appear in the Agents lens so they can be selected and populated.
+- Editing a credential from Graft no longer leaves the tab, and drag updates preserve existing credential-group, asset and asset-group links instead of replacing them with an empty list.
+- Replaced the Graft nav mark with a tree-branch icon.
+
 ## 0.31.4 — 2026-12-16
 
 - Renamed the Environment section to **Graft** and replaced the house icon with a graft/branch mark; UI copy, aria labels and docs follow the new name. API routes and internal identifiers stay `environment`.
