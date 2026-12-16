@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.7 — 2026-12-16
+
+- The Settings section now leads the Graft inspector, directly under the selected node's header.
+- Fix credential-group selection so it no longer falls back to an access group, and skip hidden nodes when choosing the default selection.
+
 ## 0.31.6 — 2026-12-16
 
 - Graft settings now render in the right-hand inspector itself. Clicking a group, agent, credential, credential group, asset or asset group swaps the sheet into the "Settings" section under the selected node's summary, instead of opening a modal over the tree.

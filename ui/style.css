@@ -580,6 +580,9 @@ body.sheet-open { overflow: hidden; }
 .env-focus-inspector #env-focus-settings > .sheet .sheet-head h2 { font-size: 1rem; }
 .env-focus-inspector #env-focus-settings > .sheet .sheet-actions { position: static; background: transparent; }
 .env-focus-inspector #env-focus-settings > .sheet .form-grid { grid-template-columns: minmax(0, 1fr); }
+.env-focus-inspector #env-focus-settings > .sheet #asset-delete,
+.env-focus-inspector #env-focus-settings > .sheet #asset-group-delete,
+.env-focus-inspector #env-focus-settings > .sheet #credential-group-delete { display: none; }
 .env-focus-removed { opacity: 0.55; border-style: dashed; }
 .env-focus-show-removed { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--muted); }
 

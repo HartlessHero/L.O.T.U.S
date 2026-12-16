@@ -3653,19 +3653,22 @@ function renderEnvironment() {
   el("env-asset-empty").hidden = state.assets.length > 0;
 
   const current = state.selectedEnvironment;
-  const stillExists = current?.kind === "root"
+  const stillExists = current?.kind === "root" || current?.kind === "direct"
     ? true
-    : current?.kind === "group" ? Boolean(groupById(current.id))
-    : current?.kind === "agent" ? Boolean(agentById(current.id))
-    : current?.kind === "credential" ? Boolean(itemById(current.id))
-    : current?.kind === "asset" ? Boolean(assetById(current.id))
-    : current?.kind === "assetgroup" ? Boolean(assetGroupById(current.id))
+    : current?.kind === "group" ? Boolean(groupById(current.id)) && graftVisible("group", current.id)
+    : current?.kind === "agent" ? Boolean(agentById(current.id)) && graftVisible("agent", current.id)
+    : current?.kind === "credential" ? Boolean(itemById(current.id)) && graftVisible("credential", current.id)
+    : current?.kind === "asset" ? Boolean(assetById(current.id)) && graftVisible("asset", current.id)
+    : current?.kind === "assetgroup" ? Boolean(assetGroupById(current.id)) && graftVisible("assetgroup", current.id)
+    : current?.kind === "credentialgroup" ? Boolean(credentialGroupById(current.id)) && graftVisible("credentialgroup", current.id)
     : false;
   if (!stillExists) {
-    state.selectedEnvironment = state.groups.length
-      ? { kind: "group", id: state.groups[0].id }
-      : state.agents.length
-        ? { kind: "agent", id: state.agents[0].id }
+    const firstGroup = state.groups.find((group) => graftVisible("group", group.id));
+    const firstAgent = state.agents.find((agent) => graftVisible("agent", agent.id));
+    state.selectedEnvironment = firstGroup
+      ? { kind: "group", id: firstGroup.id }
+      : firstAgent
+        ? { kind: "agent", id: firstAgent.id }
         : null;
   }
   syncEnvironmentSelection();
@@ -4216,7 +4219,6 @@ function renderEnvironmentFocusInspector() {
       ...group.item_ids.map((id) => itemById(id)).filter(Boolean).map((entry) => entry.name || entry.id),
     ]);
     addFocusAction("Edit group", "", () => beginGroupEdit(group.id, el("env-focus-actions")));
-    addFocusAction("Delete group", "danger", () => deleteGroup(group.id, group.name));
   } else if (agent) {
     const groups = groupsForAgent(agent.id);
     const direct = directItemsForAgent(agent.id);
@@ -4820,12 +4822,24 @@ function environmentLensRoot() {
 }
 
 function environmentSelectionForLens(lens) {
-  if (lens === "agents" && state.groups.length) return { kind: "group", id: state.groups[0].id };
-  if (lens === "agents" && state.agents.length) return { kind: "agent", id: state.agents[0].id };
-  if (lens === "assets" && state.assetGroups.length) return { kind: "assetgroup", id: state.assetGroups[0].id };
-  if (lens === "assets" && state.assets.length) return { kind: "asset", id: state.assets[0].id };
-  if (lens === "credentials" && state.credentialGroups.length) return { kind: "credentialgroup", id: state.credentialGroups[0].id };
-  if (lens === "credentials" && state.items.length) return { kind: "credential", id: state.items[0].id };
+  if (lens === "agents") {
+    const group = state.groups.find((entry) => graftVisible("group", entry.id));
+    if (group) return { kind: "group", id: group.id };
+    const agent = state.agents.find((entry) => graftVisible("agent", entry.id));
+    if (agent) return { kind: "agent", id: agent.id };
+  }
+  if (lens === "assets") {
+    const assetGroup = state.assetGroups.find((entry) => graftVisible("assetgroup", entry.id));
+    if (assetGroup) return { kind: "assetgroup", id: assetGroup.id };
+    const asset = state.assets.find((entry) => graftVisible("asset", entry.id));
+    if (asset) return { kind: "asset", id: asset.id };
+  }
+  if (lens === "credentials") {
+    const credentialGroup = state.credentialGroups.find((entry) => graftVisible("credentialgroup", entry.id));
+    if (credentialGroup) return { kind: "credentialgroup", id: credentialGroup.id };
+    const item = state.items.find((entry) => graftVisible("credential", entry.id));
+    if (item) return { kind: "credential", id: item.id };
+  }
   return null;
 }
 
