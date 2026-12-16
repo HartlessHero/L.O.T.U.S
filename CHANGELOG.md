@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.23 — 2026-12-16
+
+- Removed **Show removed** and the removed-item filter from the inventory rail. The rail always lists the full inventory; removal still hides the item from the canvas.
+
 ## 0.31.22 — 2026-12-16
 
 - Ungrouped asset groups and credential groups now appear at the top level of the canvas, so any group can be dragged into an access group.

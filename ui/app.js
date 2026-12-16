@@ -27,7 +27,6 @@ const state = {
   selectedAgentTree: null,
   selectedAsset: null,
   hiddenGraft: new Set(),
-  showRemovedGraft: false,
   expandedGraftGroups: new Set(),
   status: null,
 };
@@ -3568,19 +3567,14 @@ function renderGraftInventory() {
   if (!host) return;
   host.textContent = "";
   const agents = state.agents
-    .filter((agent) => graftVisible("agent", agent.id))
     .map((agent) => graftInventoryChip("agent", agent.id, agent.name, agent.status));
   const assets = state.assets
-    .filter((asset) => graftVisible("asset", asset.id))
     .map((asset) => graftInventoryChip("asset", asset.id, asset.name, assetKindLabel(asset.kind)));
   const assetGroups = state.assetGroups
-    .filter((group) => graftVisible("assetgroup", group.id))
     .map((group) => graftInventoryChip("assetgroup", group.id, group.name, plural(group.asset_ids.length, "asset", "assets")));
   const credentialGroups = state.credentialGroups
-    .filter((group) => graftVisible("credentialgroup", group.id))
     .map((group) => graftInventoryChip("credentialgroup", group.id, group.name, plural(group.item_ids.length, "credential", "credentials")));
   const credentials = state.items
-    .filter((item) => graftVisible("credential", item.id))
     .map((item) => graftInventoryChip("credential", item.id, item.name || item.id, itemTypeLabel(item.type)));
   host.append(
     graftInventoryBox("Agents", "agent", [
@@ -4941,7 +4935,7 @@ function graftHidden(kind, id) {
 }
 
 function graftVisible(kind, id) {
-  return state.showRemovedGraft || !graftHidden(kind, id);
+  return !graftHidden(kind, id);
 }
 
 async function setGraftHidden(kind, id, hidden) {
@@ -7884,14 +7878,6 @@ el("env-focus-new-asset").addEventListener("click", () => {
   resetAssetForm();
   openAssetSheet(el("env-focus-new-asset"));
 });
-const showRemoved = el("env-focus-show-removed");
-if (showRemoved) {
-  showRemoved.checked = state.showRemovedGraft;
-  showRemoved.addEventListener("change", () => {
-    state.showRemovedGraft = showRemoved.checked;
-    renderEnvironment();
-  });
-}
 el("graft-undo").addEventListener("click", undoGraftHierarchy);
 el("graft-redo").addEventListener("click", redoGraftHierarchy);
 updateGraftHistoryButtons();
