@@ -3490,9 +3490,10 @@ function graftTypeIcon(kind, className = "graft-type-icon") {
 }
 
 function graftInventoryChip(kind, id, label, meta) {
-  const chip = document.createElement("button");
-  chip.type = "button";
+  const chip = document.createElement("div");
   chip.className = `graft-inventory-chip ${kind}`;
+  chip.setAttribute("role", "button");
+  chip.tabIndex = 0;
   chip.draggable = true;
   chip.dataset.kind = kind;
   chip.dataset.id = id;
@@ -3805,6 +3806,7 @@ async function applyNestedMembership(kind, id, parentKind, parentId) {
 
 function makeNestDropTarget(node, targetKind, targetId) {
   node.addEventListener("dragover", (event) => {
+    if (event.target.closest("li.env-focus-item") !== node) return;
     const types = event.dataTransfer?.types || [];
     if (!types.includes("application/x-lotus-graft-member") && !types.includes("text/plain")) return;
     event.preventDefault();
@@ -3813,6 +3815,7 @@ function makeNestDropTarget(node, targetKind, targetId) {
   });
   node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
   node.addEventListener("drop", (event) => {
+    if (event.target.closest("li.env-focus-item") !== node) return;
     const payload = graftDragPayload(event);
     if (!payload) return;
     if (payload.kind === targetKind && ["agent", "asset", "credential"].includes(targetKind)) return;
@@ -4446,7 +4449,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
 
   node.append(caret, mark, main, tools);
   makeLikeItemDropTarget(node, kind, id);
-  makeNestDropTarget(node, kind, id);
+  makeNestDropTarget(li, kind, id);
   const select = options.selection === "agent"
     ? (nextKind, nextId) => setAgentFocusSelection(nextKind, nextId)
     : (nextKind, nextId) => setFocusSelection(nextKind, nextId);

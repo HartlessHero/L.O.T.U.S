@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.26 — 2026-12-16
+
+- Made inventory rows native drag sources rather than buttons.
+- Made the whole graft section row a drop target, including the boxed padding, instead of only the title line.
+
 ## 0.31.25 — 2026-12-16
 
 - Dropping a removed object into a graft restores it automatically, so a hidden asset group can be added back.
