@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.29.0, pre-release.** The suite contains 171 tests; formatting and
+**Status: v0.29.1, pre-release.** The suite contains 189 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -260,6 +260,8 @@ until the legal and security reviews are complete. See [`LEGAL.md`](LEGAL.md).
 - [Security architecture](docs/security-architecture.md) — threat model,
   cryptography, invariants, assurance plan.
 - [Build plan](docs/build.md) — milestones, crate layout, schema, deployment.
+- [Backup and restore drill](docs/backup-restore-drill.md) — round trip, recovery phrase, guardrails.
+- [Mutation testing](docs/mutation-testing.md) — scope, results and accepted survivors.
 - [Agent enrollment](docs/agent-enrollment.md) — MCP and manual enrollment,
   unlock groups, credential use.
 - [Audit event schema](docs/audit-event.schema.json) — hash-chain record format.

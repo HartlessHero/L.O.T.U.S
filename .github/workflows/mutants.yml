@@ -1,0 +1,42 @@
+name: mutants
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: mutation testing (lotus-core crypto and parsing)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+      - name: Run mutants
+        run: |
+          cargo mutants -p lotus-core \
+            --file crates/lotus-core/src/envelope.rs \
+            --file crates/lotus-core/src/recovery.rs \
+            --file crates/lotus-core/src/kdf.rs \
+            --file crates/lotus-core/src/aead.rs \
+            --file crates/lotus-core/src/vault.rs \
+            --file crates/lotus-core/src/item.rs \
+            --file crates/lotus-core/src/secret.rs \
+            --file crates/lotus-core/src/backup.rs \
+            --jobs 4 --timeout 120 --build-timeout 300 \
+            -- -- --skip ten_thousand_events_verify_offline
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants
+          path: mutants.out

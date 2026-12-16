@@ -1,0 +1,45 @@
+[package]
+name = "lotus-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[dependencies.lotus-core]
+path = "../crates/lotus-core"
+
+[[bin]]
+name = "envelope_parse"
+path = "fuzz_targets/envelope_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recovery_phrase"
+path = "fuzz_targets/recovery_phrase.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_event_line"
+path = "fuzz_targets/audit_event_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed_agent_requests"
+path = "fuzz_targets/signed_agent_requests.rs"
+test = false
+doc = false
+bench = false

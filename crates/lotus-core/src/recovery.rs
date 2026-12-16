@@ -233,4 +233,27 @@ mod tests {
         assert!(RecoveryEnvelope::parse("v1:recovery:AAAA:BBBB").is_err());
         assert!(RecoveryEnvelope::parse("v1:recovery:!!!!").is_err());
     }
+
+    #[test]
+    fn recovery_envelope_rejects_a_truncated_payload() {
+        // Exactly nonce + tag bytes is not enough; a payload shorter than that must
+        // fail for the same reason.
+        for length in [12usize, 30, 36] {
+            let payload = URL_SAFE_NO_PAD.encode(vec![0u8; length]);
+            let encoded = format!("v1:recovery:{payload}");
+            assert!(
+                matches!(
+                    RecoveryEnvelope::parse(&encoded),
+                    Err(Error::MalformedEnvelope("recovery length"))
+                ),
+                "{length}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_key_debug_is_redacted() {
+        let key = RecoveryKey::generate().expect("key");
+        assert_eq!(format!("{key:?}"), "RecoveryKey(<redacted>)");
+    }
 }

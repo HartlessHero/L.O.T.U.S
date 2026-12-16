@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.29.1 — 2026-12-16
+
+- Restore now checks whether `agent.sock` is live instead of treating a leftover socket file as a running daemon, so a clean stop no longer blocks the next restore. Permission errors fail closed.
+- Add `docs/backup-restore-drill.md`: backup, offline verify, restore into two fresh data directories, recovery-phrase use, and the rollback and vault-mismatch guards, all exercised on a disposable instance.
+- Add `fuzz/` with four `cargo-fuzz` targets (envelope parsing, recovery phrase, audit event line, signed agent requests), a seed corpus and a dictionary.
+- Add a CI fuzz job and a scheduled mutation-testing workflow scoped to the crypto and parsing files in `lotus-core`.
+- Close the mutation gaps found in the first run: backup schedule defaults, manifest version/format and audit-head agreement, equal/newer/divergent restore heads, foreign-vault refusal, envelope field and ciphertext boundaries, KDF duplicate and salt bounds, recovery payload length, and redacted `Debug` output.
+- Remove a dead empty-KEM check in the hybrid envelope parser; `decode` already rejects an empty base64 field.
+
 ## 0.29.0 — 2026-12-16
 
 - Add a per-asset `allow_private` flag (schema 15). New domain assets default to false; assets that existed before the migration keep the flag set so homelab RFC1918/ULA targets keep working.

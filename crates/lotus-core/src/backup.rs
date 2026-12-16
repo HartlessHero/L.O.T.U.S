@@ -323,6 +323,22 @@ pub fn restore_bundle_with_key(
     restore_bundle_inner(bundle, data_dir, allow_rollback, Some(audit_key))
 }
 
+/// A socket file can outlive a stopped daemon; only a successful connect means a process is still
+/// serving this data directory. Permission errors fail closed.
+fn daemon_is_listening(data_dir: &Path) -> bool {
+    let socket = data_dir.join("agent.sock");
+    if !socket.exists() {
+        return false;
+    }
+    match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(_) => true,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+        ),
+    }
+}
+
 fn restore_bundle_inner(
     bundle: &Path,
     data_dir: &Path,
@@ -330,7 +346,7 @@ fn restore_bundle_inner(
     audit_key: Option<&AuditKey>,
 ) -> Result<BackupManifest, BackupError> {
     let manifest = verify_backup_inner(bundle, audit_key)?;
-    if data_dir.join("agent.sock").exists() {
+    if daemon_is_listening(data_dir) {
         return Err(BackupError::DaemonRunning);
     }
 
@@ -593,5 +609,281 @@ mod tests {
         let mut audit = AuditLog::create(dir.path().join("audit"), key).expect("audit");
         let error = create_bundle(&store, &mut audit, &bundle, &AuditKey::generate());
         assert!(matches!(error, Err(BackupError::Invalid(_))));
+    }
+
+    #[test]
+    fn restore_distinguishes_a_live_daemon_from_a_stale_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("data");
+        let mut store = Store::open(data.join("vault.db")).expect("store");
+        let vault = store
+            .initialize_with_recovery(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("init")
+            .0;
+        let audit_key = store.audit_key(&vault).expect("audit key");
+        let mut audit = AuditLog::create(data.join("audit"), audit_key).expect("audit");
+        audit.append(event("item.create")).expect("event");
+        let signing_key = store.audit_key(&vault).expect("signing key");
+        let bundle = dir.path().join("bundle");
+        create_bundle(&store, &mut audit, &bundle, &signing_key).expect("backup");
+
+        let live = dir.path().join("live");
+        fs::create_dir_all(&live).expect("live dir");
+        let listener = std::os::unix::net::UnixListener::bind(live.join("agent.sock"))
+            .expect("bind live socket");
+        assert!(matches!(
+            restore_bundle_with_key(&bundle, &live, false, &signing_key),
+            Err(BackupError::DaemonRunning)
+        ));
+        drop(listener);
+
+        let stale = dir.path().join("stale");
+        fs::create_dir_all(&stale).expect("stale dir");
+        let listener = std::os::unix::net::UnixListener::bind(stale.join("agent.sock"))
+            .expect("bind stale socket");
+        drop(listener);
+        restore_bundle_with_key(&bundle, &stale, false, &signing_key)
+            .expect("restore over a stale socket");
+        assert!(stale.join("vault.db").exists());
+    }
+
+    #[test]
+    fn backup_destination_kind_strings_are_stable() {
+        assert_eq!(BackupDestinationKind::Local.as_str(), "local");
+        assert_eq!(BackupDestinationKind::Nfs.as_str(), "nfs");
+        assert_eq!(BackupDestinationKind::Smb.as_str(), "smb");
+    }
+
+    #[test]
+    fn backup_schedule_defaults_are_stable() {
+        let schedule = BackupSchedule::default();
+        assert_eq!(schedule.frequency, BackupFrequency::Off);
+        assert_eq!(schedule.time, "02:00");
+        assert_eq!(schedule.weekday, 1);
+        assert_eq!(schedule.timezone, "America/Chicago");
+    }
+
+    #[test]
+    fn backup_destination_debug_redacts_the_password() {
+        let destination = BackupDestination {
+            server: "nas.home".to_owned(),
+            password: "hunter2".to_owned(),
+            ..BackupDestination::default()
+        };
+        let text = format!("{destination:?}");
+        assert!(text.contains("<redacted>"));
+        assert!(!text.contains("hunter2"));
+    }
+
+    #[test]
+    fn now_rfc3339_is_a_parseable_timestamp() {
+        let stamp = now_rfc3339().expect("clock");
+        OffsetDateTime::parse(&stamp, &Rfc3339).expect("RFC 3339 timestamp");
+        assert!(stamp.ends_with('Z'));
+    }
+
+    #[test]
+    fn verify_rejects_a_manifest_with_an_unknown_version_or_format() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("bundle");
+        fs::create_dir_all(&bundle).expect("bundle");
+        let key = AuditKey::generate();
+        let base = serde_json::json!({
+            "v": 1,
+            "format": "lotus-bearer-backup-v1",
+            "vault_id": "v",
+            "created_at": "2026-01-01T00:00:00Z",
+            "audit_head_seq": 0,
+            "audit_head_hash": "0".repeat(64),
+            "audit_public_key": key.verifying_key_hex(),
+        });
+        for (field, value) in [
+            ("v", serde_json::json!(2)),
+            ("format", serde_json::json!("some-other-format")),
+        ] {
+            let mut manifest = base.clone();
+            manifest[field] = value;
+            fs::write(
+                bundle.join("manifest.json"),
+                serde_json::to_vec(&manifest).expect("manifest"),
+            )
+            .expect("write manifest");
+            let error = verify_backup_with_key(&bundle, &key).expect_err("unsupported manifest");
+            assert!(
+                matches!(error, BackupError::Invalid("unsupported backup manifest")),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_rejects_a_manifest_that_disagrees_with_the_audit_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("data");
+        let mut store = Store::open(data.join("vault.db")).expect("store");
+        let vault = store
+            .initialize_with_recovery(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("init")
+            .0;
+        let audit_key = store.audit_key(&vault).expect("audit key");
+        let mut audit = AuditLog::create(data.join("audit"), audit_key).expect("audit");
+        audit.append(event("item.create")).expect("event");
+        let signing_key = store.audit_key(&vault).expect("signing key");
+        let bundle = dir.path().join("bundle");
+        create_bundle(&store, &mut audit, &bundle, &signing_key).expect("backup");
+
+        let original_manifest = fs::read(bundle.join("manifest.json")).expect("manifest");
+        let original_signature = fs::read(bundle.join("manifest.sig")).expect("signature");
+        for (field, value) in [
+            ("audit_head_seq", serde_json::json!(1)),
+            ("audit_head_hash", serde_json::json!("f".repeat(64))),
+        ] {
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&original_manifest).expect("manifest json");
+            manifest[field] = value;
+            let signature = signing_key
+                .sign(&canonical_json(&manifest))
+                .expect("re-sign manifest");
+            fs::write(
+                bundle.join("manifest.json"),
+                serde_json::to_vec(&manifest).expect("manifest"),
+            )
+            .expect("write manifest");
+            fs::write(bundle.join("manifest.sig"), hex::encode(signature)).expect("write sig");
+            let error = verify_backup_with_key(&bundle, &signing_key).expect_err("head mismatch");
+            assert!(
+                matches!(
+                    error,
+                    BackupError::Invalid("backup and audit heads disagree")
+                ),
+                "{field}"
+            );
+            fs::write(bundle.join("manifest.json"), &original_manifest).expect("restore manifest");
+            fs::write(bundle.join("manifest.sig"), &original_signature).expect("restore signature");
+        }
+    }
+
+    #[test]
+    fn restore_allows_a_newer_bundle_and_the_same_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("data");
+        let mut store = Store::open(data.join("vault.db")).expect("store");
+        let vault = store
+            .initialize_with_recovery(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("init")
+            .0;
+        let audit_key = store.audit_key(&vault).expect("audit key");
+        let mut audit = AuditLog::create(data.join("audit"), audit_key).expect("audit");
+        audit.append(event("item.create")).expect("event");
+        let signing_key = store.audit_key(&vault).expect("signing key");
+        let first = dir.path().join("first");
+        create_bundle(&store, &mut audit, &first, &signing_key).expect("first backup");
+
+        // A target that sits at the first bundle's head, so the second bundle is genuinely newer.
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).expect("target");
+        fs::copy(first.join("vault.db"), target.join("vault.db")).expect("copy db");
+        copy_audit(&first.join("audit"), &target.join("audit")).expect("copy audit");
+
+        let audit_key = store.audit_key(&vault).expect("reopen key");
+        let mut audit = AuditLog::open(data.join("audit"), audit_key).expect("reopen audit");
+        audit.append(event("item.update")).expect("second event");
+        let signing_key = store.audit_key(&vault).expect("signing key");
+        let second = dir.path().join("second");
+        create_bundle(&store, &mut audit, &second, &signing_key).expect("second backup");
+        drop(audit);
+        drop(store);
+
+        restore_bundle_with_key(&second, &target, false, &signing_key)
+            .expect("newer head restores");
+        restore_bundle_with_key(&second, &target, false, &signing_key).expect("same head restores");
+        assert_eq!(current_audit_head(&target).expect("head").0, Some(1));
+    }
+
+    #[test]
+    fn restore_refuses_a_same_sequence_with_a_different_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("data");
+        let mut store = Store::open(data.join("vault.db")).expect("store");
+        let vault = store
+            .initialize_with_recovery(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("init")
+            .0;
+        let audit_key = store.audit_key(&vault).expect("audit key");
+        let mut audit = AuditLog::create(data.join("audit"), audit_key).expect("audit");
+        audit.append(event("item.create")).expect("event");
+        let signing_key = store.audit_key(&vault).expect("signing key");
+        let base = dir.path().join("base");
+        create_bundle(&store, &mut audit, &base, &signing_key).expect("base backup");
+
+        let other = dir.path().join("other");
+        fs::create_dir_all(&other).expect("other dir");
+        fs::copy(base.join("vault.db"), other.join("vault.db")).expect("copy db");
+        copy_audit(&base.join("audit"), &other.join("audit")).expect("copy audit");
+
+        let audit_key = store.audit_key(&vault).expect("fork key");
+        let mut audit = AuditLog::open(data.join("audit"), audit_key).expect("fork audit");
+        audit.append(event("item.update")).expect("fork event");
+        drop(audit);
+        drop(store);
+
+        let other_store = Store::open(other.join("vault.db")).expect("other store");
+        let other_vault = other_store.unlock(b"passphrase").expect("unlock other");
+        let other_key = other_store
+            .audit_key(&other_vault)
+            .expect("other audit key");
+        let mut other_audit = AuditLog::open(other.join("audit"), other_key).expect("other audit");
+        other_audit
+            .append(event("item.delete"))
+            .expect("other event");
+        let other_signing = other_store
+            .audit_key(&other_vault)
+            .expect("other signing key");
+        let divergent = dir.path().join("divergent");
+        create_bundle(&other_store, &mut other_audit, &divergent, &other_signing)
+            .expect("divergent backup");
+        drop(other_audit);
+        drop(other_store);
+
+        assert_eq!(current_audit_head(&data).expect("head").0, Some(1));
+        let error = restore_bundle_with_key(&divergent, &data, false, &other_signing)
+            .expect_err("same sequence, different hash");
+        assert!(matches!(error, BackupError::Rollback));
+    }
+
+    #[test]
+    fn restore_refuses_a_bundle_from_another_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_dir = dir.path().join("source");
+        fs::create_dir_all(&source_dir).expect("source");
+        let mut source = Store::open(source_dir.join("vault.db")).expect("source store");
+        let vault = source
+            .initialize_with_recovery(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("init")
+            .0;
+        let audit_key = source.audit_key(&vault).expect("audit key");
+        let mut audit = AuditLog::create(source_dir.join("audit"), audit_key).expect("audit");
+        audit.append(event("item.create")).expect("event");
+        let signing_key = source.audit_key(&vault).expect("signing key");
+        let bundle = dir.path().join("bundle");
+        create_bundle(&source, &mut audit, &bundle, &signing_key).expect("backup");
+        drop(audit);
+        drop(source);
+
+        let target_dir = dir.path().join("target");
+        fs::create_dir_all(&target_dir).expect("target");
+        let mut target = Store::open(target_dir.join("vault.db")).expect("target store");
+        target
+            .initialize_with_recovery(b"other passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .expect("target init");
+        drop(target);
+
+        let error = restore_bundle_with_key(&bundle, &target_dir, false, &signing_key)
+            .expect_err("foreign vault");
+        assert!(matches!(error, BackupError::VaultMismatch));
     }
 }

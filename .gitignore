@@ -21,3 +21,11 @@ state.json
 __pycache__/
 *.pyc
 .DS_Store
+/fuzz/target
+/fuzz/corpus/*/*
+!/fuzz/corpus/envelope_parse/aead
+!/fuzz/corpus/envelope_parse/passphrase
+!/fuzz/corpus/recovery_phrase/zero-entropy
+/fuzz/artifacts/
+/mutants.out/
+/mutants*.out/

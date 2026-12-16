@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["fuzz"]
 members = [
     "crates/lotus-core",
     "crates/lotusd",
@@ -10,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.29.0"
+version = "0.29.1"
 edition = "2024"
 rust-version = "1.100"
 

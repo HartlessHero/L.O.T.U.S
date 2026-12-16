@@ -91,9 +91,6 @@ impl Envelope {
                 }
                 let ephemeral_key = decode(parts[2])?;
                 let kem_ciphertext = decode(parts[3])?;
-                if ephemeral_key.is_empty() || kem_ciphertext.is_empty() {
-                    return Err(Error::MalformedEnvelope("empty KEM field"));
-                }
                 let nonce = fixed::<{ aead::NONCE_LEN }>(parts[4], "bad nonce")?;
                 let ciphertext = decode(parts[5])?;
                 if ciphertext.len() < aead::TAG_LEN {
@@ -265,6 +262,99 @@ mod tests {
         assert!(matches!(
             Envelope::parse(&encoded),
             Err(Error::MalformedEnvelope("bad salt"))
+        ));
+    }
+
+    #[test]
+    fn rejects_too_few_fields_with_the_right_error() {
+        assert!(matches!(
+            Envelope::parse("v1"),
+            Err(Error::MalformedEnvelope("too few fields"))
+        ));
+        assert!(matches!(
+            Envelope::parse("v1:argon2id"),
+            Err(Error::MalformedEnvelope("wrong field count"))
+        ));
+    }
+
+    #[test]
+    fn ciphertext_must_be_at_least_a_tag() {
+        let short_passphrase = format!(
+            "v1:argon2id:m=256,t=2,p=1:{}:{}:{}",
+            encode(&[0u8; 16]),
+            encode(&[0u8; 24]),
+            encode(&[0u8; 8])
+        );
+        assert!(matches!(
+            Envelope::parse(&short_passphrase),
+            Err(Error::MalformedEnvelope("ciphertext too short"))
+        ));
+        let exact_passphrase = format!(
+            "v1:argon2id:m=256,t=2,p=1:{}:{}:{}",
+            encode(&[0u8; 16]),
+            encode(&[0u8; 24]),
+            encode(&[0u8; 16])
+        );
+        assert!(Envelope::parse(&exact_passphrase).is_ok());
+
+        let short_aead = format!(
+            "v1:xchacha20poly1305:{}:{}",
+            encode(&[0u8; 24]),
+            encode(&[0u8; 8])
+        );
+        assert!(matches!(
+            Envelope::parse(&short_aead),
+            Err(Error::MalformedEnvelope("ciphertext too short"))
+        ));
+        let exact_aead = format!(
+            "v1:xchacha20poly1305:{}:{}",
+            encode(&[0u8; 24]),
+            encode(&[0u8; 16])
+        );
+        assert!(Envelope::parse(&exact_aead).is_ok());
+
+        let short_hybrid = format!(
+            "v2:hybrid-x25519-mlkem768:{}:{}:{}:{}",
+            encode(&[1u8; 32]),
+            encode(&[2u8; 32]),
+            encode(&[0u8; 24]),
+            encode(&[0u8; 8])
+        );
+        assert!(matches!(
+            Envelope::parse(&short_hybrid),
+            Err(Error::MalformedEnvelope("ciphertext too short"))
+        ));
+        let exact_hybrid = format!(
+            "v2:hybrid-x25519-mlkem768:{}:{}:{}:{}",
+            encode(&[1u8; 32]),
+            encode(&[2u8; 32]),
+            encode(&[0u8; 24]),
+            encode(&[0u8; 16])
+        );
+        assert!(Envelope::parse(&exact_hybrid).is_ok());
+    }
+
+    #[test]
+    fn rejects_an_empty_hybrid_kem_field() {
+        let empty_ephemeral = format!(
+            "v2:hybrid-x25519-mlkem768::{}:{}:{}",
+            encode(&[1u8; 32]),
+            encode(&[0u8; 24]),
+            encode(&[0u8; 16])
+        );
+        assert!(matches!(
+            Envelope::parse(&empty_ephemeral),
+            Err(Error::MalformedEnvelope("empty base64 field"))
+        ));
+        let empty_kem = format!(
+            "v2:hybrid-x25519-mlkem768:{}::{}:{}",
+            encode(&[1u8; 32]),
+            encode(&[0u8; 24]),
+            encode(&[0u8; 16])
+        );
+        assert!(matches!(
+            Envelope::parse(&empty_kem),
+            Err(Error::MalformedEnvelope("empty base64 field"))
         ));
     }
 }

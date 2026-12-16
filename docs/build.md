@@ -398,10 +398,36 @@ denials raise an alert. Authentication failures return one uniform body and are 
 Rows marked **open** are known gaps, not passing guarantees.
 
 CI stages, in order: `fmt` → `clippy -D warnings` → unit → integration → `cargo-deny` →
-`cargo-audit` → SBOM. Nightly: `cargo-fuzz` (audit, envelope, API body)
-and `cargo-mutants` on authz and audit. Every release: kill -9 during append and during item
-write, then a restore drill. A reproducible-build job and a signed-release process are not yet
-implemented.
+`cargo-audit` → SBOM. A push also runs four `cargo-fuzz` targets for two minutes each
+(`envelope_parse`, `recovery_phrase`, `audit_event_line`, `signed_agent_requests`); mutation testing
+runs weekly and on demand. Every release: kill -9 during append and during item write, then a
+restore drill (`docs/backup-restore-drill.md`). A reproducible-build job and a signed-release
+process are not yet implemented.
+
+### Fuzzing and mutation testing
+
+The fuzz crate is `fuzz/`; targets link `lotus-core` and assert parser round trips.
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --locked
+cargo +nightly fuzz run envelope_parse -- -max_total_time=60
+cargo +nightly fuzz run recovery_phrase -- -max_total_time=60
+cargo +nightly fuzz run audit_event_line -- -max_total_time=60
+cargo +nightly fuzz run signed_agent_requests -- -max_total_time=60
+```
+
+Mutation testing is scoped to the parsing and key-handling files:
+
+```sh
+cargo install cargo-mutants --locked
+cargo mutants -p lotus-core \
+  --file crates/lotus-core/src/envelope.rs --file crates/lotus-core/src/recovery.rs \
+  --file crates/lotus-core/src/kdf.rs --file crates/lotus-core/src/aead.rs \
+  --file crates/lotus-core/src/vault.rs --file crates/lotus-core/src/item.rs \
+  --file crates/lotus-core/src/secret.rs --file crates/lotus-core/src/backup.rs \
+  --jobs 4 --timeout 120
+```
 
 ## 12. Milestone acceptance
 

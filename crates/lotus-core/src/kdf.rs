@@ -118,6 +118,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_and_missing_parameters() {
+        assert!(KdfParams::parse("m=256,m=512,t=2,p=1").is_err());
+        assert!(KdfParams::parse("m=256,t=2,t=3,p=1").is_err());
+        assert!(KdfParams::parse("t=2,p=1").is_err());
+        assert!(KdfParams::parse("m=256,p=1").is_err());
+        assert!(KdfParams::parse("m=256,t=2").is_err());
+    }
+
+    #[test]
+    fn salt_length_bounds_are_enforced() {
+        let params = KdfParams::new(256, 2, 1).expect("valid params");
+        assert!(derive_root_key(b"pw", &[0u8; 7], params).is_err());
+        assert!(derive_root_key(b"pw", &[0u8; 65], params).is_err());
+        assert!(derive_root_key(b"pw", &[0u8; 8], params).is_ok());
+        assert!(derive_root_key(b"pw", &[0u8; 64], params).is_ok());
+    }
+
+    #[test]
     fn token_round_trips() {
         let params = KdfParams::new(19_456, 2, 1).expect("valid params");
         assert_eq!(KdfParams::parse(&params.token()).unwrap(), params);
