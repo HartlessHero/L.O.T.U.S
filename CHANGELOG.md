@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.33 — 2026-12-16
+
+- Clarified the inventory chip hint: drag onto an access group or click to select, then click a group.
+
 ## 0.31.32 — 2026-12-16
 
 - Added a tree-level drop fallback so inventory drops still resolve if a row handler misses, plus click-to-place on inventory chips as a keyboard/touch fallback.

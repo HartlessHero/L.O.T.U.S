@@ -3498,7 +3498,7 @@ function graftInventoryChip(kind, id, label, meta) {
   chip.draggable = true;
   chip.dataset.kind = kind;
   chip.dataset.id = id;
-  chip.title = `Drag ${label} onto an access group`;
+  chip.title = `Drag ${label} onto an access group, or click to select it`;
   chip.append(graftTypeIcon(kind));
   const name = document.createElement("span");
   name.className = "graft-inventory-name";
