@@ -27,7 +27,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "16";
+const SCHEMA_VERSION: &str = "17";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -1042,12 +1042,17 @@ impl Store {
         ensure_v14_columns(&conn)?;
         ensure_v15_columns(&conn)?;
         ensure_v16_columns(&conn)?;
+        ensure_v17_table(&conn)?;
         refresh_group_effective_items_view(&conn)?;
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "16" => {}
+                "17" => {}
+                "16" => {
+                    ensure_v17_table(&conn)?;
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "15" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -3549,6 +3554,40 @@ impl Store {
         self.get_group(id)
     }
 
+    /// Hide an entity from the Graft tree without deleting it. The object stays
+    /// in its own section and its memberships are untouched.
+    pub fn set_graft_hidden(
+        &self,
+        kind: &str,
+        entity_id: &str,
+        hidden: bool,
+    ) -> Result<(), StoreError> {
+        if hidden {
+            let now = now_rfc3339()?;
+            self.conn.execute(
+                "INSERT INTO graft_hidden (kind, entity_id, hidden_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(kind, entity_id) DO UPDATE SET hidden_at = excluded.hidden_at",
+                params![kind, entity_id, now],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM graft_hidden WHERE kind = ?1 AND entity_id = ?2",
+                params![kind, entity_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_graft_hidden(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT kind, entity_id FROM graft_hidden ORDER BY kind, entity_id")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn list_groups(&self) -> Result<Vec<Group>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT id, name, high_risk, can_unlock, access_mode, created_at, updated_at
@@ -4631,6 +4670,18 @@ fn ensure_v16_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn ensure_v17_table(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS graft_hidden (
+            kind       TEXT NOT NULL,
+            entity_id  TEXT NOT NULL,
+            hidden_at  TEXT NOT NULL,
+            PRIMARY KEY (kind, entity_id)
+        ) STRICT;",
+    )?;
+    Ok(())
+}
+
 fn ensure_v15_columns(conn: &Connection) -> Result<(), StoreError> {
     if !column_exists(conn, "assets", "allow_private")? {
         conn.execute(
@@ -4712,6 +4763,23 @@ fn now_rfc3339() -> Result<String, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graft_hidden_is_persistent_and_reversible() {
+        let store = Store::open_in_memory().expect("store");
+        assert!(store.list_graft_hidden().expect("empty").is_empty());
+        store
+            .set_graft_hidden("agent", "agent-1", true)
+            .expect("hide");
+        assert_eq!(
+            store.list_graft_hidden().expect("hidden"),
+            vec![("agent".to_string(), "agent-1".to_string())]
+        );
+        store
+            .set_graft_hidden("agent", "agent-1", false)
+            .expect("restore");
+        assert!(store.list_graft_hidden().expect("empty").is_empty());
+    }
 
     fn payload() -> ItemPayload {
         ItemPayload {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.6 — 2026-12-16
+
+- Graft settings now render in the right-hand inspector itself. Clicking a group, agent, credential, credential group, asset or asset group swaps the sheet into the "Settings" section under the selected node's summary, instead of opening a modal over the tree.
+- Every Graft node has **Remove from Graft**. It records a `graft_hidden` row and hides the node from the tree; the underlying object and all memberships stay intact. A **Show removed** switch brings hidden nodes back dimmed, with **Restore to Graft**.
+- Schema 17 adds the `graft_hidden` table. The Graft agent view reloads the item snapshot with management data and expands a reachable credential group to its full membership, keeping agent credentials consistent with the Credentials tab.
+
 ## 0.31.5 — 2026-12-16
 
 - Graft tree nodes now open their own settings on click: access group editor, agent access sheet, credential editor, credential-group editor, asset editor and asset-group editor. Caret and order buttons still only expand or reorder.

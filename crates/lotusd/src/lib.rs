@@ -571,6 +571,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(list_events))
         .route("/api/audit/verify", post(verify_audit))
         .route("/api/groups", get(list_groups).post(create_group))
+        .route(
+            "/api/graft/hidden",
+            get(list_graft_hidden).post(set_graft_hidden),
+        )
         .route("/api/groups/{id}", post(update_group))
         .route("/api/groups/{id}/delete", post(delete_group))
         .route("/api/groups/{id}/apply", post(apply_group))
@@ -2448,6 +2452,14 @@ struct AgentAccessRequest {
 }
 
 #[derive(Deserialize)]
+struct GraftHiddenRequest {
+    kind: String,
+    id: String,
+    #[serde(default)]
+    hidden: bool,
+}
+
+#[derive(Deserialize)]
 struct GroupRequest {
     name: String,
     #[serde(default)]
@@ -3729,6 +3741,55 @@ async fn list_groups(
         .list_groups()
         .map_err(|error| internal(&error))?;
     Ok(Json(json!({"groups": groups})).into_response())
+}
+
+async fn list_graft_hidden(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let hidden = inner
+        .store
+        .list_graft_hidden()
+        .map_err(|error| internal(&error))?;
+    let entries: Vec<Value> = hidden
+        .into_iter()
+        .map(|(kind, id)| json!({"kind": kind, "id": id}))
+        .collect();
+    Ok(Json(json!({"hidden": entries})).into_response())
+}
+
+async fn set_graft_hidden(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraftHiddenRequest>,
+) -> Result<Response, ApiError> {
+    const KINDS: [&str; 6] = [
+        "group",
+        "agent",
+        "credential",
+        "credentialgroup",
+        "asset",
+        "assetgroup",
+    ];
+    if !KINDS.contains(&request.kind.as_str()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid Graft node kind",
+        ));
+    }
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .set_graft_hidden(&request.kind, &request.id, request.hidden)
+        .map_err(|error| internal(&error))?;
+    Ok(Json(json!({"ok": true})).into_response())
 }
 
 async fn create_group(

@@ -26,6 +26,8 @@ const state = {
   selectedEnvironment: null,
   selectedAgentTree: null,
   selectedAsset: null,
+  hiddenGraft: new Set(),
+  showRemovedGraft: false,
   status: null,
 };
 
@@ -234,6 +236,8 @@ function activateTab(name) {
   }
   if (title === "environment") {
     renderEnvironmentFocus();
+  } else {
+    restoreGraftSheets();
   }
   if (title === "activity") {
     loadEvents().catch((error) => message(error.message, "error"));
@@ -692,7 +696,7 @@ function renderItems() {
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals] =
+  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals, hidden] =
     await Promise.all([
       api("/api/agents"),
       api("/api/policies"),
@@ -707,6 +711,7 @@ async function loadManagement() {
       api("/api/credential-groups"),
       api("/api/items"),
       api("/api/proposals"),
+      api("/api/graft/hidden"),
     ]);
   state.agents = agents.agents || [];
   state.policies = policies.policies || [];
@@ -721,6 +726,7 @@ async function loadManagement() {
   state.credentialGroups = credentialGroups.credential_groups || [];
   state.items = items.items || [];
   state.proposals = proposals.proposals || [];
+  state.hiddenGraft = new Set((hidden.hidden || []).map((entry) => `${entry.kind}:${entry.id}`));
   renderAgents();
   renderProposals();
   renderPolicies();
@@ -1592,6 +1598,7 @@ function closeSheetScrim() {
   if (anySheetOpen()) return;
   el("sheet-scrim").hidden = true;
   document.body.classList.remove("sheet-open");
+  syncGraftSettingsEmpty();
 }
 
 function openCredentialGroupSheet(opener = null) {
@@ -3287,18 +3294,58 @@ function openGraftSettings(kind, id, opener = null) {
   if (!id) return;
   if (kind === "group") {
     beginGroupEdit(id, opener);
+    embedGraftSheet("group-sheet");
   } else if (kind === "agent") {
     openAgentSheet(id, opener);
+    embedGraftSheet("agent-sheet");
   } else if (kind === "credential") {
     selectItem(id)
       .then(() => beginCredentialEdit())
+      .then(() => embedGraftSheet("credential-sheet"))
       .catch((error) => message(error.message));
   } else if (kind === "credentialgroup") {
     beginCredentialGroupEdit(id);
+    embedGraftSheet("credential-group-sheet");
   } else if (kind === "asset") {
     beginAssetEdit(id);
+    embedGraftSheet("asset-sheet");
   } else if (kind === "assetgroup") {
     beginAssetGroupEdit(id);
+    embedGraftSheet("asset-group-sheet");
+  }
+}
+
+function embedGraftSheet(sheetId) {
+  const host = el("env-focus-settings");
+  const sheet = el(sheetId);
+  if (!host || !sheet) return;
+  for (const otherId of ["group-sheet", "agent-sheet", "credential-sheet", "credential-group-sheet", "asset-sheet", "asset-group-sheet"]) {
+    if (otherId === sheetId) continue;
+    const other = el(otherId);
+    if (other && other.parentElement === host) other.hidden = true;
+  }
+  host.append(sheet);
+  sheet.hidden = false;
+  sheet.classList.add("embedded");
+  el("sheet-scrim").hidden = true;
+  document.body.classList.remove("sheet-open");
+  el("env-focus-settings-empty").hidden = true;
+}
+
+function syncGraftSettingsEmpty() {
+  const host = el("env-focus-settings");
+  if (!host) return;
+  const visible = [...host.querySelectorAll(".sheet")].some((sheet) => !sheet.hidden);
+  el("env-focus-settings-empty").hidden = visible;
+}
+
+function restoreGraftSheets() {
+  const host = el("env-focus-settings");
+  if (!host) return;
+  for (const sheet of [...host.querySelectorAll(".sheet")]) {
+    sheet.hidden = true;
+    sheet.classList.remove("embedded");
+    document.body.append(sheet);
   }
 }
 
@@ -3682,6 +3729,9 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   const selected = options.selection === "agent" ? state.selectedAgentTree : state.selectedEnvironment;
   if (selected?.kind === kind && selected?.id === id) {
     node.classList.add("selected");
+  }
+  if (typeof graftHidden === "function" && graftHidden(kind, id)) {
+    node.classList.add("env-focus-removed");
   }
 
   const caret = document.createElement("button");
@@ -4090,11 +4140,26 @@ function renderFocusRelated(entries) {
   }
 }
 
+let lastInspectorSelection = null;
+
+function clearGraftSettings() {
+  const host = el("env-focus-settings");
+  if (!host) return;
+  for (const sheet of host.querySelectorAll(".sheet")) sheet.hidden = true;
+  const empty = el("env-focus-settings-empty");
+  if (empty) empty.hidden = false;
+}
+
 function renderEnvironmentFocusInspector() {
   const selected = state.selectedEnvironment;
   const node = document.querySelector("#env-focus-tree .env-focus-node.selected");
   const li = node?.closest("li");
   const kind = selected?.kind || "none";
+  const selectionKey = selected ? `${selected.kind}:${selected.id}` : "none";
+  if (selectionKey !== lastInspectorSelection) {
+    clearGraftSettings();
+    lastInspectorSelection = selectionKey;
+  }
   const title = li?.dataset.label || (kind === "none" ? "Select a branch" : "Selected");
   const path = li ? focusPathFrom(li) : [];
   const pathNode = el("env-focus-path");
@@ -4220,6 +4285,12 @@ function renderEnvironmentFocusInspector() {
   } else {
     el("env-focus-meta").textContent = "Select a group, agent, credential, or asset.";
     el("env-focus-note").textContent = "The tree is Graft. Use the arrows to arrange branches; access is edited from the actions.";
+  }
+  if (["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(kind)) {
+    const hidden = graftHidden(kind, selected.id);
+    addFocusAction(hidden ? "Restore to Graft" : "Remove from Graft", "danger", () => {
+      setGraftHidden(kind, selected.id, !hidden).catch((error) => message(error.message));
+    });
   }
 }
 
@@ -4427,6 +4498,23 @@ function focusDirectScope(scope) {
   return { li, node };
 }
 
+function graftHidden(kind, id) {
+  return state.hiddenGraft.has(`${kind}:${id}`);
+}
+
+function graftVisible(kind, id) {
+  return state.showRemovedGraft || !graftHidden(kind, id);
+}
+
+async function setGraftHidden(kind, id, hidden) {
+  await api("/api/graft/hidden", {
+    method: "POST",
+    body: JSON.stringify({ kind, id, hidden }),
+  });
+  await loadManagement();
+  message(hidden ? "Removed from Graft. The object is unchanged in its own section." : "Restored to Graft.");
+}
+
 function credentialsForAgent(agentId) {
   const inherited = new Set(
     groupsForAgent(agentId).flatMap((group) => group.item_ids),
@@ -4484,7 +4572,9 @@ function credentialGroupsForItems(items) {
 }
 
 function appendEnvironmentAssetGroups(parent, assets, key) {
-  const groups = assetGroupsForAssets(assets);
+  const visibleAssets = assets.filter((asset) => graftVisible("asset", asset.id));
+  const groups = assetGroupsForAssets(visibleAssets)
+    .filter((entry) => graftVisible("assetgroup", entry.assetGroup.id));
   const grouped = new Set(groups.flatMap((entry) => entry.members.map((asset) => asset.id)));
   for (const { assetGroup, members } of groups) {
     const branch = focusNode(
@@ -4501,7 +4591,7 @@ function appendEnvironmentAssetGroups(parent, assets, key) {
     attachFocusChildren(branch.li, branch.node, children);
     parent.append(branch.li);
   }
-  const direct = assets.filter((asset) => !grouped.has(asset.id));
+  const direct = visibleAssets.filter((asset) => !grouped.has(asset.id));
   if (direct.length) {
     if (!groups.length) {
       direct.forEach((asset) => parent.append(focusAssetItem(asset).li));
@@ -4523,7 +4613,9 @@ function appendEnvironmentAssetGroups(parent, assets, key) {
 }
 
 function appendEnvironmentCredentials(parent, items, key) {
-  const groups = credentialGroupsForItems(items);
+  const visibleItems = items.filter((item) => graftVisible("credential", item.id));
+  const groups = credentialGroupsForItems(visibleItems)
+    .filter((entry) => graftVisible("credentialgroup", entry.credentialGroup.id));
   const grouped = new Set(groups.flatMap((entry) => entry.members.map((item) => item.id)));
   for (const { credentialGroup, members } of groups) {
     const branch = focusNode(
@@ -4540,7 +4632,7 @@ function appendEnvironmentCredentials(parent, items, key) {
     attachFocusChildren(branch.li, branch.node, children);
     parent.append(branch.li);
   }
-  const direct = items.filter((item) => !grouped.has(item.id));
+  const direct = visibleItems.filter((item) => !grouped.has(item.id));
   if (!direct.length) return;
   if (!groups.length) {
     direct.forEach((item) => parent.append(focusCredentialItem(item).li));
@@ -4561,6 +4653,7 @@ function appendEnvironmentCredentials(parent, items, key) {
 }
 
 function focusEnvironmentAgent(agent) {
+  if (!graftVisible("agent", agent.id)) return null;
   const items = credentialsForAgent(agent.id);
   const assets = assetsForAgent(agent.id);
   const { li, node } = focusNode(
@@ -4579,7 +4672,8 @@ function focusEnvironmentAgent(agent) {
 }
 
 function focusEnvironmentAgentGroup(group) {
-  const agents = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
+  if (!graftVisible("group", group.id)) return null;
+  const agents = group.agent_ids.map((id) => agentById(id)).filter((agent) => agent && graftVisible("agent", agent.id));
   const { li, node } = focusNode(
     "group",
     group.id,
@@ -4596,7 +4690,7 @@ function focusEnvironmentAgentGroup(group) {
 }
 
 function focusEnvironmentUngroupedAgents() {
-  const agents = state.agents.filter((agent) => groupsForAgent(agent.id).length === 0);
+  const agents = state.agents.filter((agent) => groupsForAgent(agent.id).length === 0 && graftVisible("agent", agent.id));
   if (!agents.length) return null;
   const { li, node } = focusNode(
     "direct",
@@ -4613,6 +4707,7 @@ function focusEnvironmentUngroupedAgents() {
 }
 
 function focusEnvironmentAsset(asset) {
+  if (!graftVisible("asset", asset.id)) return null;
   const items = state.items.filter((item) => credentialUsesAsset(item, asset.id));
   const { li, node } = focusNode(
     "asset",
@@ -4629,7 +4724,8 @@ function focusEnvironmentAsset(asset) {
 }
 
 function focusEnvironmentAssetGroup(assetGroup) {
-  const assets = assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean);
+  if (!graftVisible("assetgroup", assetGroup.id)) return null;
+  const assets = assetGroup.asset_ids.map((id) => assetById(id)).filter((asset) => asset && graftVisible("asset", asset.id));
   const { li, node } = focusNode(
     "assetgroup",
     assetGroup.id,
@@ -4646,7 +4742,7 @@ function focusEnvironmentAssetGroup(assetGroup) {
 }
 
 function focusEnvironmentUngroupedAssets() {
-  const assets = state.assets.filter((asset) => !state.assetGroups.some((assetGroup) => assetGroup.asset_ids.includes(asset.id)));
+  const assets = state.assets.filter((asset) => !state.assetGroups.some((assetGroup) => assetGroup.asset_ids.includes(asset.id)) && graftVisible("asset", asset.id));
   if (!assets.length) return null;
   const { li, node } = focusNode(
     "direct",
@@ -4663,7 +4759,8 @@ function focusEnvironmentUngroupedAssets() {
 }
 
 function focusEnvironmentCredentialGroup(credentialGroup) {
-  const members = credentialGroup.item_ids.map((id) => itemById(id)).filter(Boolean);
+  if (!graftVisible("credentialgroup", credentialGroup.id)) return null;
+  const members = credentialGroup.item_ids.map((id) => itemById(id)).filter((item) => item && graftVisible("credential", item.id));
   const { li, node } = focusNode(
     "credentialgroup",
     credentialGroup.id,
@@ -4681,7 +4778,7 @@ function focusEnvironmentCredentialGroup(credentialGroup) {
 
 function focusEnvironmentUngroupedCredentials() {
   const grouped = new Set(state.credentialGroups.flatMap((credentialGroup) => credentialGroup.item_ids));
-  const items = state.items.filter((item) => !grouped.has(item.id));
+  const items = state.items.filter((item) => !grouped.has(item.id) && graftVisible("credential", item.id));
   if (!items.length) return null;
   const { li, node } = focusNode(
     "direct",
@@ -4707,18 +4804,16 @@ function environmentLensRoot() {
     return { entries, scope: "focus:environment:agents" };
   }
   if (environmentLens === "assets") {
-    const entries = state.assetGroups.map((assetGroup) => ({
-      id: assetGroup.id,
-      node: focusEnvironmentAssetGroup(assetGroup).li,
-    }));
+    const entries = state.assetGroups
+      .map((assetGroup) => ({ id: assetGroup.id, node: focusEnvironmentAssetGroup(assetGroup)?.li }))
+      .filter((entry) => entry.node);
     const ungrouped = focusEnvironmentUngroupedAssets();
     if (ungrouped) entries.push({ id: "ungrouped", node: ungrouped.li });
     return { entries, scope: "focus:environment:assets" };
   }
-  const entries = state.credentialGroups.map((credentialGroup) => ({
-    id: credentialGroup.id,
-    node: focusEnvironmentCredentialGroup(credentialGroup).li,
-  }));
+  const entries = state.credentialGroups
+    .map((credentialGroup) => ({ id: credentialGroup.id, node: focusEnvironmentCredentialGroup(credentialGroup)?.li }))
+    .filter((entry) => entry.node);
   const ungrouped = focusEnvironmentUngroupedCredentials();
   if (ungrouped) entries.push({ id: "ungrouped", node: ungrouped.li });
   return { entries, scope: "focus:environment:credentials" };
@@ -7262,6 +7357,14 @@ for (const button of document.querySelectorAll("#env-focus-lens [data-env-lens]"
   button.addEventListener("click", () => {
     const next = button.dataset.envLens;
     setEnvironmentLens(next);
+  });
+}
+const showRemoved = el("env-focus-show-removed");
+if (showRemoved) {
+  showRemoved.checked = state.showRemovedGraft;
+  showRemoved.addEventListener("change", () => {
+    state.showRemovedGraft = showRemoved.checked;
+    renderEnvironment();
   });
 }
 el("env-focus-up").addEventListener("click", () => moveFocusSelected(-1));

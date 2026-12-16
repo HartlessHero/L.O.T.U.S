@@ -565,6 +565,23 @@ legend { padding: 0 0.3rem; color: var(--muted); font-size: 0.8rem; }
 .sheet-actions { position: sticky; bottom: 0; display: flex; justify-content: flex-end; margin-top: auto; padding: 0.8rem 0 0; background: var(--panel); }
 .sheet-form { border-top: 0; }
 body.sheet-open { overflow: hidden; }
+.env-focus-inspector #env-focus-settings > .sheet {
+  position: static;
+  width: auto;
+  max-height: none;
+  z-index: auto;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
+  background: transparent;
+}
+.env-focus-inspector #env-focus-settings > .sheet .sheet-head h2 { font-size: 1rem; }
+.env-focus-inspector #env-focus-settings > .sheet .sheet-actions { position: static; background: transparent; }
+.env-focus-inspector #env-focus-settings > .sheet .form-grid { grid-template-columns: minmax(0, 1fr); }
+.env-focus-removed { opacity: 0.55; border-style: dashed; }
+.env-focus-show-removed { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--muted); }
 
 /* Enrollment */
 .enrollment { margin-top: 1rem; padding: 1rem; border: 1px solid var(--gold); border-radius: 8px; background: var(--gold-soft); }
