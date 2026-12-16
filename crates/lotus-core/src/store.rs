@@ -3559,13 +3559,37 @@ impl Store {
     /// Remove one direct reference from an access group without touching the
     /// inventory object. This is the only removal Graft performs: the object
     /// stays in inventory and can be added to another policy at any time.
+    /// Group-derived grant rows are revoked when no other group path remains.
     pub fn unlink_group_member(
         &self,
         group_id: &str,
         kind: &str,
         entity_id: &str,
-    ) -> Result<bool, StoreError> {
-        self.get_group(group_id)?;
+    ) -> Result<(bool, u32), StoreError> {
+        let group = self.get_group(group_id)?;
+        let (affected_agents, affected_items): (Vec<String>, Vec<ItemId>) = match kind {
+            "agent" => (
+                vec![entity_id.to_string()],
+                self.group_item_ids(group_id)?
+                    .iter()
+                    .filter_map(|hex| ItemId::from_hex(hex).ok())
+                    .collect(),
+            ),
+            "credential" => (
+                group.agent_ids.clone(),
+                vec![ItemId::from_hex(entity_id).map_err(|_| StoreError::NotFound)?],
+            ),
+            "credentialgroup" => (
+                group.agent_ids.clone(),
+                self.get_credential_group(entity_id)?
+                    .item_ids
+                    .iter()
+                    .filter_map(|hex| ItemId::from_hex(hex).ok())
+                    .collect(),
+            ),
+            "asset" | "assetgroup" => (group.agent_ids.clone(), Vec::new()),
+            _ => return Err(StoreError::NotFound),
+        };
         let changed = match kind {
             "agent" => self.conn.execute(
                 "DELETE FROM group_agents WHERE group_id = ?1 AND agent_id = ?2",
@@ -3593,7 +3617,20 @@ impl Store {
             }
             _ => return Err(StoreError::NotFound),
         };
-        Ok(changed > 0)
+        let mut revoked = 0u32;
+        for agent_id in &affected_agents {
+            for item in &affected_items {
+                if self.agent_group_item_allowed(agent_id, item)? {
+                    continue;
+                }
+                revoked += self.conn.execute(
+                    "DELETE FROM policies
+                     WHERE agent_id = ?1 AND item_id = ?2 AND mode = 'grant'",
+                    params![agent_id, &item.0[..]],
+                )? as u32;
+            }
+        }
+        Ok((changed > 0, revoked))
     }
 
     pub fn list_groups(&self) -> Result<Vec<Group>, StoreError> {
@@ -4786,25 +4823,45 @@ mod tests {
 
         assert!(
             store
-                .unlink_group_member(&group.id, "agent", &agent.id)
-                .expect("unlink agent")
+                .set_policy(&vault, &agent.id, &item, GrantMode::Grant, false, None)
+                .is_ok()
         );
         assert!(
             store
-                .unlink_group_member(&group.id, "credential", &item.to_hex())
-                .expect("unlink credential")
+                .policy_for(&vault, &agent.id, &item)
+                .expect("policy")
+                .is_some()
+        );
+
+        let (removed, revoked) = store
+            .unlink_group_member(&group.id, "credential", &item.to_hex())
+            .expect("unlink credential");
+        assert!(removed);
+        assert_eq!(revoked, 1);
+        assert!(
+            store
+                .policy_for(&vault, &agent.id, &item)
+                .expect("policy")
+                .is_none()
+        );
+        assert!(
+            store
+                .unlink_group_member(&group.id, "agent", &agent.id)
+                .expect("unlink agent")
+                .0
         );
 
         let after = store.get_group(&group.id).expect("group");
         assert!(after.agent_ids.is_empty());
         assert!(after.item_ids.is_empty());
-        // The policy reference is gone; the inventory records are untouched.
+        // The policy references are gone; the inventory records are untouched.
         assert!(store.get_agent(&agent.id).is_ok());
         assert!(store.get_item(&vault, &item).is_ok());
         assert!(
             !store
                 .unlink_group_member(&group.id, "agent", &agent.id)
                 .expect("second unlink")
+                .0
         );
     }
 

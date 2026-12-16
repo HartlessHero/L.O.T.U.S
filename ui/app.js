@@ -4455,8 +4455,9 @@ async function removeFromGraftPolicy(li, kind, id, title) {
     body: JSON.stringify({ kind, id }),
   });
   await loadManagement();
+  const revoked = Number(result.revoked || 0);
   message(result.removed
-    ? `${title} removed from ${group.name}. It stays in inventory.`
+    ? `${title} removed from ${group.name}. It stays in inventory.${revoked ? ` ${revoked} access rule${revoked === 1 ? "" : "s"} revoked.` : ""}`
     : `${title} was not a direct member of ${group.name}.`);
 }
 

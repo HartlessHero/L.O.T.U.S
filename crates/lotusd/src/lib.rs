@@ -3761,7 +3761,7 @@ async fn unlink_group_member(
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, true)?;
     inner.last_activity = Instant::now();
-    let removed = inner
+    let (removed, revoked) = inner
         .store
         .unlink_group_member(&id, &request.kind, &request.id)
         .map_err(group_store_error)?;
@@ -3772,7 +3772,7 @@ async fn unlink_group_member(
         Some("gui"),
         Some(format!("group:{}:{}:{}", id, request.kind, request.id)),
     )?;
-    Ok(Json(json!({"removed": removed})).into_response())
+    Ok(Json(json!({"removed": removed, "revoked": revoked})).into_response())
 }
 
 async fn create_group(

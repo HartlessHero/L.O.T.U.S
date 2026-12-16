@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.44 — 2026-12-16
+
+- Credentials and Assets tree rows now carry the same delete icon as Agents.
+- Removing a credential or credential group from a Graft also revokes the group-derived grant rows when no other group path remains.
+- Removing an agent from a Graft revokes its grant rows for the credentials that group provided.
+
 ## 0.31.43 — 2026-12-16
 
 - Inventory pages carry the delete icon on each tree row. Deleting removes the selected record, not the whole group.
