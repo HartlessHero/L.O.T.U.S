@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.27 — 2026-12-16
+
+- Accept any drag over a graft section so the drop handler always receives the inventory payload.
+
 ## 0.31.26 — 2026-12-16
 
 - Made inventory rows native drag sources rather than buttons.

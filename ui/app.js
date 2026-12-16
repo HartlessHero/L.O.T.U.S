@@ -3807,8 +3807,6 @@ async function applyNestedMembership(kind, id, parentKind, parentId) {
 function makeNestDropTarget(node, targetKind, targetId) {
   node.addEventListener("dragover", (event) => {
     if (event.target.closest("li.env-focus-item") !== node) return;
-    const types = event.dataTransfer?.types || [];
-    if (!types.includes("application/x-lotus-graft-member") && !types.includes("text/plain")) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
     node.classList.add("drop-over");
