@@ -3836,38 +3836,20 @@ async function applyNestedMembership(kind, id, parentKind, parentId) {
         parentId = branchGroupId;
       }
     }
+    if (["assetgroup", "credentialgroup"].includes(parentKind)) {
+      const targetLi = document.querySelector(
+        `#env-focus-tree li.env-focus-item[data-kind="${CSS.escape(parentKind)}"][data-node-id="${CSS.escape(parentId)}"]`,
+      );
+      const graftLi = targetLi?.closest('li.env-focus-group[data-kind="group"]');
+      if (!graftLi) {
+        message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
+        return;
+      }
+      parentKind = "group";
+      parentId = graftLi.dataset.nodeId;
+    }
     if (["asset", "assetgroup"].includes(parentKind) && ["credential", "credentialgroup"].includes(kind)) {
       await linkCredentialToAsset({ kind, id }, parentKind, parentId);
-      return;
-    }
-    if (parentKind === "assetgroup" && kind === "asset") {
-      const group = assetGroupById(parentId);
-      if (!group) return;
-      await api(`/api/asset-groups/${parentId}`, {
-        method: "POST",
-        body: JSON.stringify({
-          name: group.name,
-          description: group.description || "",
-          asset_ids: [...new Set([...group.asset_ids, id])],
-        }),
-      });
-      await loadManagement();
-      message("Asset nested and linked to its asset group.");
-      return;
-    }
-    if (parentKind === "credentialgroup" && kind === "credential") {
-      const group = credentialGroupById(parentId);
-      if (!group) return;
-      await api(`/api/credential-groups/${parentId}`, {
-        method: "POST",
-        body: JSON.stringify({
-          name: group.name,
-          description: group.description || "",
-          item_ids: [...new Set([...group.item_ids, id])],
-        }),
-      });
-      await loadManagement();
-      message("Credential nested and added to its credential group.");
       return;
     }
     if (parentKind === "group" && kind === "group") {
@@ -3956,6 +3938,15 @@ function makeNestDropTarget(node, targetKind, targetId) {
     if (!targetLi) return;
     if (["agents", "assets", "credentials"].includes(targetKind)) {
       applyNestedMembership(payload.kind, payload.id, targetKind, targetId);
+      return;
+    }
+    if (["assetgroup", "credentialgroup"].includes(targetKind)) {
+      const graftLi = targetLi.closest('li.env-focus-group[data-kind="group"]');
+      if (graftLi) {
+        applyNestedMembership(payload.kind, payload.id, "group", graftLi.dataset.nodeId);
+      } else {
+        message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
+      }
       return;
     }
     const before = snapshotFocusParents();
@@ -4590,6 +4581,15 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
       document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
       event.preventDefault();
       event.stopPropagation();
+      if (["assetgroup", "credentialgroup"].includes(kind)) {
+        const graftLi = li.closest('li.env-focus-group[data-kind="group"]');
+        if (graftLi) {
+          applyNestedMembership(pending.kind, pending.id, "group", graftLi.dataset.nodeId);
+        } else {
+          message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
+        }
+        return;
+      }
       applyNestedMembership(pending.kind, pending.id, kind, id);
       return;
     }

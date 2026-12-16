@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.41 — 2026-12-16
+
+- Graft drops onto an asset or credential group no longer edit that inventory group; they add policy to the enclosing graft instead.
+- Removed the inventory-mutating asset/credential group nesting paths from Graft.
+
 ## 0.31.40 — 2026-12-16
 
 - Deduplicate repeated group references when rendering the graft tree.
