@@ -3874,6 +3874,8 @@ impl Store {
         for agent_id in agent_ids {
             self.get_agent(agent_id)?;
         }
+        let previous_agents = self.agent_group_agent_ids(id)?;
+        let item_ids = self.agent_group_effective_item_ids(id)?;
         let now = now_rfc3339()?;
         let tx = self.conn.unchecked_transaction()?;
         let changed = tx
@@ -3898,17 +3900,73 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        let removed: Vec<String> = previous_agents
+            .into_iter()
+            .filter(|agent_id| !agent_ids.contains(agent_id))
+            .collect();
+        if !removed.is_empty() {
+            self.revoke_orphaned_agent_grants(&removed, &item_ids)?;
+        }
         self.get_agent_group(id)
     }
 
     pub fn delete_agent_group(&self, id: &str) -> Result<(), StoreError> {
+        let agents = self.agent_group_agent_ids(id)?;
+        let item_ids = self.agent_group_effective_item_ids(id)?;
         let changed = self
             .conn
             .execute("DELETE FROM agent_groups WHERE id = ?1", params![id])?;
         if changed == 0 {
             return Err(StoreError::NotFound);
         }
+        self.revoke_orphaned_agent_grants(&agents, &item_ids)?;
         Ok(())
+    }
+
+    /// Item ids a Graft receives through this agent group. Used to bound
+    /// revocation when a member leaves or the group is deleted.
+    fn agent_group_effective_item_ids(&self, id: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT gei.item_id
+             FROM group_agent_groups gag
+             JOIN group_effective_items gei ON gei.group_id = gag.group_id
+             WHERE gag.agent_group_id = ?1
+             ORDER BY gei.item_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Delete grants that no group path covers any more. `set_policy` rows and
+    /// applied rows are indistinguishable, so callers pass the exact agent/item
+    /// pairs the edited agent group contributed.
+    fn revoke_orphaned_agent_grants(
+        &self,
+        agent_ids: &[String],
+        item_ids: &[Vec<u8>],
+    ) -> Result<u32, StoreError> {
+        let mut revoked = 0;
+        for agent_id in agent_ids {
+            for item_id in item_ids {
+                revoked += self.conn.execute(
+                    "DELETE FROM policies
+                     WHERE agent_id = ?1 AND item_id = ?2 AND mode = 'grant'
+                       AND NOT EXISTS (
+                         SELECT 1
+                         FROM group_effective_agents gea
+                         JOIN group_effective_items gei ON gei.group_id = gea.group_id
+                         WHERE gea.agent_id = policies.agent_id
+                           AND gei.item_id = policies.item_id
+                       )",
+                    params![agent_id, item_id],
+                )? as u32;
+            }
+        }
+        Ok(revoked)
     }
 
     fn agent_group_agent_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
@@ -5256,6 +5314,59 @@ mod tests {
         let refreshed = store.get_group(&graft.id).expect("graft");
         assert!(refreshed.agent_ids.contains(&second.id));
         assert!(refreshed.direct_agent_ids.is_empty());
+    }
+
+    #[test]
+    fn removing_an_agent_group_member_revokes_orphaned_grants() {
+        let (store, vault) = initialized();
+        let first_key = crate::AgentKey::generate();
+        let first = store
+            .create_agent("revoke-first", &first_key.verifying_key_hex())
+            .expect("first agent");
+        let second_key = crate::AgentKey::generate();
+        let second = store
+            .create_agent("revoke-second", &second_key.verifying_key_hex())
+            .expect("second agent");
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let inventory = store
+            .create_agent_group("Ops", None, &[first.id.clone(), second.id.clone()])
+            .expect("agent group");
+        store
+            .create_group_with_agent_groups(
+                "Graft",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                &[],
+                &[],
+                std::slice::from_ref(&inventory.id),
+                &[],
+                &[],
+            )
+            .expect("graft");
+        store
+            .set_policy(&vault, &first.id, &item, GrantMode::Grant, false, None)
+            .expect("first policy");
+        store
+            .set_policy(&vault, &second.id, &item, GrantMode::Grant, false, None)
+            .expect("second policy");
+        assert_eq!(store.list_policies(&vault).expect("policies").len(), 2);
+
+        store
+            .update_agent_group(&inventory.id, "Ops", None, std::slice::from_ref(&first.id))
+            .expect("remove second from group");
+        let policies = store.list_policies(&vault).expect("policies");
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].agent_id, first.id);
+
+        store
+            .delete_agent_group(&inventory.id)
+            .expect("delete group");
+        assert!(store.list_policies(&vault).expect("policies").is_empty());
+        assert!(store.get_item(&vault, &item).is_ok());
     }
 
     fn payload() -> ItemPayload {

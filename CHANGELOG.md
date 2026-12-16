@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.47 — 2026-12-16
+
+- Removing an agent from an agent group now revokes any grant that no other group path covers.
+- Deleting an agent group revokes the same orphaned grants for its members. The credentials and agents themselves stay in inventory.
+
 ## 0.31.46 — 2026-12-16
 
 - Graft sheet edits now unlink removed direct members before saving, so removing a credential, agent, asset, asset group, or credential group also revokes its policy rows.
