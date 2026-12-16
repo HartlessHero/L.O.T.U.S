@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.18 — 2026-12-16
+
+- Removed the Graft canvas subtitle copy and moved **Show removed** into the inventory rail, so the canvas carries only the tree and totals.
+
 ## 0.31.17 — 2026-12-16
 
 - Restored the layers glyph for group rows; the paired-robot, server-stack and key-ring experiments are gone.
