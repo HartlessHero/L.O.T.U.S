@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.43 — 2026-12-16
+
+- Inventory pages carry the delete icon on each tree row. Deleting removes the selected record, not the whole group.
+- Graft no longer hides anything. The `graft_hidden` table, API routes and UI state are removed (schema 18).
+- Removing a node from Graft deletes only that policy reference. The object stays in inventory and can be re-added from the rail.
+- Adding a group to Graft no longer unions its members into the graft; group membership stays on its inventory page.
+- Inventory pages no longer show tab-left, tab-right or order controls; those remain in Graft.
+
 ## 0.31.42 — 2026-12-16
 
 - Pass the actual drop target through policy routing so a group with the same inventory ID under multiple grafts resolves to the correct branch.

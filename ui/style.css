@@ -588,7 +588,6 @@ body.sheet-open { overflow: hidden; }
 .env-focus-inspector #env-focus-settings > .sheet #asset-delete,
 .env-focus-inspector #env-focus-settings > .sheet #asset-group-delete,
 .env-focus-inspector #env-focus-settings > .sheet #credential-group-delete { display: none; }
-.env-focus-removed { opacity: 0.55; border-style: dashed; }
 .graft-inventory-box { border: 1px solid var(--line); border-left-width: 3px; border-radius: 10px; background: #0f1c25; overflow: hidden; }
 .graft-inventory-box.agent { border-left-color: var(--graft-agent); }
 .graft-inventory-box.asset { border-left-color: var(--graft-asset); }
@@ -1067,7 +1066,8 @@ body.sheet-open { overflow: hidden; }
 }
 .env-focus-tools button:hover { color: var(--text); border-color: var(--line); background: rgba(147, 169, 183, 0.08); }
 .env-focus-tools button svg { width: 14px; height: 14px; }
-.env-focus-tools .remove-from-graft:hover { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+.env-focus-tools .remove-from-policy:hover,
+.env-focus-tools .delete-inventory-item:hover { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
 .env-focus-item.dragging > .env-focus-node { opacity: 0.4; }
 .env-focus-node.drop-before::before {
   content: "";

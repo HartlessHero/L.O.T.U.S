@@ -26,7 +26,6 @@ const state = {
   selectedEnvironment: null,
   selectedAgentTree: null,
   selectedAsset: null,
-  hiddenGraft: new Set(),
   expandedGraftGroups: new Set(),
   pendingGraftMember: null,
   status: null,
@@ -589,6 +588,25 @@ function credentialGroupById(id) {
   return state.credentialGroups.find((group) => group.id === id) || null;
 }
 
+function appendInventoryDelete(node, allowedKinds, kind, id, title) {
+  if (!allowedKinds.includes(kind)) return;
+  const tools = document.createElement("div");
+  tools.className = "env-focus-tools";
+  const remove = focusToolButton(
+    "delete-inventory-item",
+    `Delete ${title}`,
+    `Delete ${title} from inventory`,
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 15H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
+  );
+  remove.addEventListener("click", (event) => {
+    event.stopPropagation();
+    Promise.resolve(deleteInventoryNode(kind, id, title))
+      .catch((error) => message(error.message, "error"));
+  });
+  tools.append(remove);
+  node.append(tools);
+}
+
 function credentialFocusNode(kind, id, title, subtitle, badge = "") {
   const li = document.createElement("li");
   li.className = `env-focus-item env-focus-${kind}`;
@@ -633,6 +651,7 @@ function credentialFocusNode(kind, id, title, subtitle, badge = "") {
   sub.textContent = subtitle || "";
   main.append(titleRow, sub);
   node.append(caret, mark, main);
+  appendInventoryDelete(node, ["credential", "credentialgroup"], kind, id, title);
   const select = () => {
     if (kind === "root") {
       selectedCredentialGroup = null;
@@ -868,7 +887,7 @@ function renderItems() {
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals, hidden] =
+  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals] =
     await Promise.all([
       api("/api/agents"),
       api("/api/policies"),
@@ -883,7 +902,6 @@ async function loadManagement() {
       api("/api/credential-groups"),
       api("/api/items"),
       api("/api/proposals"),
-      api("/api/graft/hidden"),
     ]);
   state.agents = agents.agents || [];
   state.policies = policies.policies || [];
@@ -898,7 +916,6 @@ async function loadManagement() {
   state.credentialGroups = credentialGroups.credential_groups || [];
   state.items = items.items || [];
   state.proposals = proposals.proposals || [];
-  state.hiddenGraft = new Set((hidden.hidden || []).map((entry) => `${entry.kind}:${entry.id}`));
   renderAgents();
   renderProposals();
   renderPolicies();
@@ -1448,6 +1465,7 @@ function assetFocusNode(kind, id, title, subtitle, badge = "") {
   sub.textContent = subtitle || "";
   main.append(titleRow, sub);
   node.append(caret, mark, main);
+  appendInventoryDelete(node, ["asset", "assetgroup"], kind, id, title);
   const select = () => {
     state.selectedAsset = { kind, id };
     renderAssetFocus();
@@ -3746,9 +3764,6 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
     ? (credentialGroupById(payload.id)?.item_ids || [])
     : [payload.id];
   if (!itemIds.length) return;
-  const wasHidden = graftHidden(payload.kind, payload.id);
-  await restoreGraftMembers(payload.kind, payload.id);
-  await restoreGraftIfHidden(payload.kind, payload.id);
   let linked = 0;
   for (const itemId of itemIds) {
     const current = await api(`/api/items/${itemId}/assets`);
@@ -3769,61 +3784,11 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
   await loadManagement();
   message(linked
     ? `Linked ${linked} credential${linked === 1 ? "" : "s"} to ${targetKind === "asset" ? "that asset" : "that asset group"}.`
-    : wasHidden
-      ? "Restored to the graft tree."
-      : "Those credentials are already linked.");
-}
-
-async function restoreGraftIfHidden(kind, id) {
-  if (!graftHidden(kind, id)) return;
-  await api("/api/graft/hidden", {
-    method: "POST",
-    body: JSON.stringify({ kind, id, hidden: false }),
-  });
-  state.hiddenGraft.delete(`${kind}:${id}`);
-}
-
-async function restoreGraftMembers(kind, id) {
-  if (kind === "assetgroup") {
-    const group = assetGroupById(id);
-    if (!group) return;
-    await restoreGraftIfHidden("assetgroup", id);
-    for (const assetId of group.asset_ids) {
-      await restoreGraftIfHidden("asset", assetId);
-    }
-  } else if (kind === "credentialgroup") {
-    const group = credentialGroupById(id);
-    if (!group) return;
-    await restoreGraftIfHidden("credentialgroup", id);
-    for (const itemId of group.item_ids) {
-      await restoreGraftIfHidden("credential", itemId);
-    }
-  } else if (kind === "group") {
-    const group = groupById(id);
-    if (!group) return;
-    await restoreGraftIfHidden("group", id);
-    for (const agentId of group.agent_ids || []) {
-      await restoreGraftIfHidden("agent", agentId);
-    }
-    for (const assetId of group.asset_ids || []) {
-      await restoreGraftIfHidden("asset", assetId);
-    }
-    for (const assetGroupId of group.asset_group_ids || []) {
-      await restoreGraftMembers("assetgroup", assetGroupId);
-    }
-    for (const itemId of group.item_ids || []) {
-      await restoreGraftIfHidden("credential", itemId);
-    }
-    for (const credentialGroupId of group.credential_group_ids || []) {
-      await restoreGraftMembers("credentialgroup", credentialGroupId);
-    }
-  }
+    : "Those credentials are already linked.");
 }
 
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
   try {
-    await restoreGraftMembers(kind, id);
-    await restoreGraftIfHidden(kind, id);
     if (["agents", "assets", "credentials"].includes(parentKind)) {
       const prefix = `${parentKind}:`;
       const branchGroupId = parentId.startsWith("group:")
@@ -3853,17 +3818,9 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
       return;
     }
     if (parentKind === "group" && kind === "group") {
-      const source = groupById(id);
-      const target = groupById(parentId);
-      if (!source || !target || source.id === target.id) return;
-      await saveGroupPayload(target, {
-        agent_ids: [...new Set([...(target.agent_ids || []), ...(source.agent_ids || [])])],
-        item_ids: [...new Set([...(target.item_ids || []), ...(source.item_ids || [])])],
-        asset_ids: [...new Set([...(target.asset_ids || []), ...(source.asset_ids || [])])],
-        asset_group_ids: [...new Set([...(target.asset_group_ids || []), ...(source.asset_group_ids || [])])],
-        credential_group_ids: [...new Set([...(target.credential_group_ids || []), ...(source.credential_group_ids || [])])],
-      });
-      message(`Added ${source.name} to ${target.name}.`);
+      // A nested group is a layout placement, not a copy. Group membership is
+      // owned by the Agents page; Graft must never union members into a group.
+      message("Placed in the Graft layout. Group membership stays on the Agents page.");
       return;
     }
     if (parentKind === "group" && ["agent", "asset", "credential", "assetgroup", "credentialgroup"].includes(kind)) {
@@ -4129,7 +4086,7 @@ async function handleEnvironmentDrop(targetKind, targetId, raw) {
       return;
     }
     state.selectedEnvironment = { kind: "group", id: targetId };
-    await saveGroupMembership(group, [...group.item_ids, id], group.agent_ids);
+    await saveGroupMembership(group, [...groupDirectItemIds(group), id], group.agent_ids);
     message(`${item.name || "Credential"} added to ${group.name}.`);
     return;
   }
@@ -4146,7 +4103,7 @@ async function handleEnvironmentDrop(targetKind, targetId, raw) {
       return;
     }
     state.selectedEnvironment = { kind: "group", id: targetId };
-    await saveGroupMembership(group, group.item_ids, [...group.agent_ids, id]);
+    await saveGroupMembership(group, groupDirectItemIds(group), [...group.agent_ids, id]);
     message(`${agent.name} added to ${group.name}.`);
     return;
   }
@@ -4461,6 +4418,78 @@ function focusToolButton(className, title, ariaLabel, svg) {
   return button;
 }
 
+function graftParentPolicy(li) {
+  const parentLi = li.parentElement?.closest('li.env-focus-item[data-kind="group"]');
+  return parentLi ? groupById(parentLi.dataset.nodeId) : null;
+}
+
+function graftDirectMembership(group, kind, id) {
+  if (!group) return false;
+  if (kind === "agent") return (group.agent_ids || []).includes(id);
+  if (kind === "asset") return (group.asset_ids || []).includes(id);
+  if (kind === "credential") return groupDirectItemIds(group).includes(id);
+  if (kind === "assetgroup") return (group.asset_group_ids || []).includes(id);
+  if (kind === "credentialgroup") return (group.credential_group_ids || []).includes(id);
+  return false;
+}
+
+async function removeFromGraftPolicy(li, kind, id, title) {
+  const group = graftParentPolicy(li);
+  if (!group) {
+    message(`${title} is inventory, not a member of a Graft policy.`, "error");
+    return;
+  }
+  if (kind === "group") {
+    li.remove();
+    delete envFocusParents[focusNodeKey(kind, id)];
+    saveEnvFocusParents();
+    message(`${title} removed from this Graft layout. The group itself is unchanged.`);
+    return;
+  }
+  if (!graftDirectMembership(group, kind, id)) {
+    message(`${title} comes from a group reference. Remove that group from this policy instead.`, "error");
+    return;
+  }
+  const result = await api(`/api/groups/${group.id}/unlink`, {
+    method: "POST",
+    body: JSON.stringify({ kind, id }),
+  });
+  await loadManagement();
+  message(result.removed
+    ? `${title} removed from ${group.name}. It stays in inventory.`
+    : `${title} was not a direct member of ${group.name}.`);
+}
+
+function deleteInventoryNode(kind, id, title) {
+  if (kind === "credential") return deleteCredentialById(id);
+  if (kind === "asset") return deleteAssetFromTree(id);
+  if (kind === "assetgroup") return deleteAssetGroupFromTree(id);
+  if (kind === "credentialgroup") return deleteCredentialGroupFromTree(id);
+  if (kind === "agent") return deleteAgent(id, title);
+  if (kind === "group") return deleteAgentGroupFromTree(id);
+  return null;
+}
+
+async function deleteCredentialById(id) {
+  const item = itemById(id);
+  if (!item) return;
+  if (!window.confirm(`Delete ${item.name || "this credential"}? This removes the credential from the vault, not just from one group.`)) return;
+  try {
+    await api(`/api/items/${id}/delete`, { method: "POST" });
+    if (state.selected?.id === id) {
+      state.selected = null;
+      resetCredentialForm();
+      show("detail", false);
+      show("detail-empty", true);
+    }
+    await loadItems();
+    await loadManagement();
+    message("Credential deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+}
+
 function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   const li = document.createElement("li");
   li.className = `env-focus-item env-focus-${kind}`;
@@ -4477,9 +4506,6 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   const selected = options.selection === "agent" ? state.selectedAgentTree : state.selectedEnvironment;
   if (selected?.kind === kind && selected?.id === id) {
     node.classList.add("selected");
-  }
-  if (renderingGraft && typeof graftHidden === "function" && graftHidden(kind, id)) {
-    node.classList.add("env-focus-removed");
   }
 
   const caret = document.createElement("button");
@@ -4515,7 +4541,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   const tools = document.createElement("div");
   tools.className = "env-focus-tools";
   const toolSvg = (paths) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
-  if (kind !== "root") {
+  if (renderingGraft && kind !== "root") {
     const tabLeft = focusToolButton(
       "tab-left",
       "Move left in the hierarchy",
@@ -4538,7 +4564,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     });
     tools.append(tabLeft, tabRight);
   }
-  if (options.movable !== false && kind !== "root") {
+  if (renderingGraft && options.movable !== false && kind !== "root") {
     const up = document.createElement("button");
     up.type = "button";
     up.textContent = "↑";
@@ -4553,23 +4579,41 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     down.addEventListener("click", (event) => moveFocusNode(event, li, 1));
     tools.append(up, down);
   }
-  if (["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(kind)) {
+  const inventoryKinds = ["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"];
+  if (!renderingGraft && inventoryKinds.includes(kind)) {
     const remove = focusToolButton(
-      "remove-from-graft",
-      `Remove ${title} from Graft`,
-      `Remove ${title} from Graft without deleting it`,
+      "delete-inventory-item",
+      `Delete ${title}`,
+      `Delete ${title} from inventory`,
       toolSvg('<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 15H6L5 6"/><path d="M10 11v6M14 11v6"/>'),
     );
     remove.addEventListener("click", (event) => {
       event.stopPropagation();
-      setGraftHidden(kind, id, true).catch((error) => message(error.message, "error"));
+      Promise.resolve(deleteInventoryNode(kind, id, title))
+        .catch((error) => message(error.message, "error"));
+    });
+    tools.append(remove);
+  }
+  if (renderingGraft && inventoryKinds.includes(kind)) {
+    const remove = focusToolButton(
+      "remove-from-policy",
+      `Remove ${title} from this policy`,
+      `Remove ${title} from this policy only; the inventory object stays`,
+      toolSvg('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
+    );
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      removeFromGraftPolicy(li, kind, id, title)
+        .catch((error) => message(error.message, "error"));
     });
     tools.append(remove);
   }
 
   node.append(caret, mark, main, tools);
-  makeLikeItemDropTarget(node, kind, id);
-  makeNestDropTarget(li, kind, id);
+  if (renderingGraft) {
+    makeLikeItemDropTarget(node, kind, id);
+    makeNestDropTarget(li, kind, id);
+  }
   const select = options.selection === "agent"
     ? (nextKind, nextId) => setAgentFocusSelection(nextKind, nextId)
     : (nextKind, nextId) => setFocusSelection(nextKind, nextId);
@@ -4601,7 +4645,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
       select(options.selectKind || kind, options.selectId || id);
     }
   });
-  if (kind !== "root" && options.draggable !== false && options.selection !== "agent") {
+  if (renderingGraft && kind !== "root" && options.draggable !== false && options.selection !== "agent") {
     node.draggable = true;
     node.addEventListener("dragstart", (event) => {
       envFocusDragging = li;
@@ -5093,21 +5137,10 @@ function focusDirectScope(scope) {
   return { li, node };
 }
 
-function graftHidden(kind, id) {
-  return state.hiddenGraft.has(`${kind}:${id}`);
-}
-
-function graftVisible(kind, id) {
-  return !graftHidden(kind, id);
-}
-
-async function setGraftHidden(kind, id, hidden) {
-  await api("/api/graft/hidden", {
-    method: "POST",
-    body: JSON.stringify({ kind, id, hidden }),
-  });
-  await loadManagement();
-  message(hidden ? "Removed from Graft. The object is unchanged in its own section." : "Restored to Graft.");
+function graftVisible() {
+  // Nothing in inventory is ever hidden from Graft. Removing a node drops the
+  // policy reference only; the object stays visible in inventory.
+  return true;
 }
 
 function credentialsForAgent(agentId) {
@@ -5571,6 +5604,17 @@ function renderEnvironmentFocus() {
   container.textContent = "";
   if (top.children.length) container.append(top);
   applyFocusHierarchy(container);
+  for (const button of container.querySelectorAll(".remove-from-policy")) {
+    const li = button.closest("li.env-focus-item");
+    const group = li ? graftParentPolicy(li) : null;
+    if (!group) {
+      button.remove();
+      continue;
+    }
+    if (li.dataset.kind !== "group" && !graftDirectMembership(group, li.dataset.kind, li.dataset.nodeId)) {
+      button.remove();
+    }
+  }
   expandFocusTree(container);
   } finally {
     renderingGraft = false;
@@ -8176,10 +8220,7 @@ el("env-tree-edit").addEventListener("click", () => {
 });
 
 el("env-tree-delete").addEventListener("click", () => {
-  const selected = state.selectedEnvironment;
-  if (selected?.kind === "group") {
-    setGraftHidden("group", selected.id, true).catch((error) => message(error.message));
-  }
+  message("Delete groups from the Agents page. Graft only builds policy.", "error");
 });
 
 el("group-sheet-close").addEventListener("click", () => {

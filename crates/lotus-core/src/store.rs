@@ -27,7 +27,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "17";
+const SCHEMA_VERSION: &str = "18";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -1042,15 +1042,17 @@ impl Store {
         ensure_v14_columns(&conn)?;
         ensure_v15_columns(&conn)?;
         ensure_v16_columns(&conn)?;
-        ensure_v17_table(&conn)?;
         refresh_group_effective_items_view(&conn)?;
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "17" => {}
+                "18" => {}
+                "17" => {
+                    conn.execute("DROP TABLE IF EXISTS graft_hidden", [])?;
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "16" => {
-                    ensure_v17_table(&conn)?;
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
                 "15" => {
@@ -3554,38 +3556,44 @@ impl Store {
         self.get_group(id)
     }
 
-    /// Hide an entity from the Graft tree without deleting it. The object stays
-    /// in its own section and its memberships are untouched.
-    pub fn set_graft_hidden(
+    /// Remove one direct reference from an access group without touching the
+    /// inventory object. This is the only removal Graft performs: the object
+    /// stays in inventory and can be added to another policy at any time.
+    pub fn unlink_group_member(
         &self,
+        group_id: &str,
         kind: &str,
         entity_id: &str,
-        hidden: bool,
-    ) -> Result<(), StoreError> {
-        if hidden {
-            let now = now_rfc3339()?;
-            self.conn.execute(
-                "INSERT INTO graft_hidden (kind, entity_id, hidden_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(kind, entity_id) DO UPDATE SET hidden_at = excluded.hidden_at",
-                params![kind, entity_id, now],
-            )?;
-        } else {
-            self.conn.execute(
-                "DELETE FROM graft_hidden WHERE kind = ?1 AND entity_id = ?2",
-                params![kind, entity_id],
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn list_graft_hidden(&self) -> Result<Vec<(String, String)>, StoreError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT kind, entity_id FROM graft_hidden ORDER BY kind, entity_id")?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StoreError::from)
+    ) -> Result<bool, StoreError> {
+        self.get_group(group_id)?;
+        let changed = match kind {
+            "agent" => self.conn.execute(
+                "DELETE FROM group_agents WHERE group_id = ?1 AND agent_id = ?2",
+                params![group_id, entity_id],
+            )?,
+            "asset" => self.conn.execute(
+                "DELETE FROM group_assets WHERE group_id = ?1 AND asset_id = ?2",
+                params![group_id, entity_id],
+            )?,
+            "assetgroup" => self.conn.execute(
+                "DELETE FROM group_asset_groups WHERE group_id = ?1 AND asset_group_id = ?2",
+                params![group_id, entity_id],
+            )?,
+            "credentialgroup" => self.conn.execute(
+                "DELETE FROM group_credential_groups
+                 WHERE group_id = ?1 AND credential_group_id = ?2",
+                params![group_id, entity_id],
+            )?,
+            "credential" => {
+                let item = ItemId::from_hex(entity_id).map_err(|_| StoreError::NotFound)?;
+                self.conn.execute(
+                    "DELETE FROM group_items WHERE group_id = ?1 AND item_id = ?2",
+                    params![group_id, &item.0[..]],
+                )?
+            }
+            _ => return Err(StoreError::NotFound),
+        };
+        Ok(changed > 0)
     }
 
     pub fn list_groups(&self) -> Result<Vec<Group>, StoreError> {
@@ -4670,18 +4678,6 @@ fn ensure_v16_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn ensure_v17_table(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS graft_hidden (
-            kind       TEXT NOT NULL,
-            entity_id  TEXT NOT NULL,
-            hidden_at  TEXT NOT NULL,
-            PRIMARY KEY (kind, entity_id)
-        ) STRICT;",
-    )?;
-    Ok(())
-}
-
 fn ensure_v15_columns(conn: &Connection) -> Result<(), StoreError> {
     if !column_exists(conn, "assets", "allow_private")? {
         conn.execute(
@@ -4765,20 +4761,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graft_hidden_is_persistent_and_reversible() {
-        let store = Store::open_in_memory().expect("store");
-        assert!(store.list_graft_hidden().expect("empty").is_empty());
-        store
-            .set_graft_hidden("agent", "agent-1", true)
-            .expect("hide");
-        assert_eq!(
-            store.list_graft_hidden().expect("hidden"),
-            vec![("agent".to_string(), "agent-1".to_string())]
+    fn unlinking_a_group_member_leaves_the_inventory_object() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("unlink-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Unlink",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[item],
+                &[],
+                std::slice::from_ref(&agent.id),
+                &[],
+                &[],
+            )
+            .expect("group");
+
+        assert!(
+            store
+                .unlink_group_member(&group.id, "agent", &agent.id)
+                .expect("unlink agent")
         );
-        store
-            .set_graft_hidden("agent", "agent-1", false)
-            .expect("restore");
-        assert!(store.list_graft_hidden().expect("empty").is_empty());
+        assert!(
+            store
+                .unlink_group_member(&group.id, "credential", &item.to_hex())
+                .expect("unlink credential")
+        );
+
+        let after = store.get_group(&group.id).expect("group");
+        assert!(after.agent_ids.is_empty());
+        assert!(after.item_ids.is_empty());
+        // The policy reference is gone; the inventory records are untouched.
+        assert!(store.get_agent(&agent.id).is_ok());
+        assert!(store.get_item(&vault, &item).is_ok());
+        assert!(
+            !store
+                .unlink_group_member(&group.id, "agent", &agent.id)
+                .expect("second unlink")
+        );
     }
 
     fn payload() -> ItemPayload {
