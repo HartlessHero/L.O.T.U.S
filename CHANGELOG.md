@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.34 — 2026-12-16
+
+- Added access groups to the Agents inventory in Graft; dropping an access group into another merges its members.
+- Removed Graft-hidden styling from the standalone Agents, Assets, and Credentials pages, so hiding from the graft tree only affects the graft tree.
+
 ## 0.31.33 — 2026-12-16
 
 - Clarified the inventory chip hint: drag onto an access group or click to select, then click a group.

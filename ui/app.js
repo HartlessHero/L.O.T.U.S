@@ -59,6 +59,7 @@ let envFocusParents = loadEnvFocusParents();
 let graftUndoStack = [];
 let graftRedoStack = [];
 let envFocusDragging = null;
+let renderingGraft = false;
 const ENV_LENS_KEY = "lotus.environment.lens.v1";
 let environmentLens = loadEnvironmentLens();
 
@@ -3591,8 +3592,11 @@ function renderGraftInventory() {
     .map((group) => graftInventoryChip("credentialgroup", group.id, group.name, plural(group.item_ids.length, "credential", "credentials")));
   const credentials = state.items
     .map((item) => graftInventoryChip("credential", item.id, item.name || item.id, itemTypeLabel(item.type)));
+  const agentGroups = state.groups
+    .map((group) => graftInventoryChip("group", group.id, group.name, plural(group.agent_ids.length, "agent", "agents")));
   host.append(
     graftInventoryBox("Agents", "agent", [
+      { title: "Agent groups", entries: agentGroups, kind: "group" },
       { title: "", entries: agents, kind: "agent" },
     ]),
     graftInventoryBox("Assets", "asset", [
@@ -3817,6 +3821,20 @@ async function applyNestedMembership(kind, id, parentKind, parentId) {
       });
       await loadManagement();
       message("Credential nested and added to its credential group.");
+      return;
+    }
+    if (parentKind === "group" && kind === "group") {
+      const source = groupById(id);
+      const target = groupById(parentId);
+      if (!source || !target || source.id === target.id) return;
+      await saveGroupPayload(target, {
+        agent_ids: [...new Set([...(target.agent_ids || []), ...(source.agent_ids || [])])],
+        item_ids: [...new Set([...(target.item_ids || []), ...(source.item_ids || [])])],
+        asset_ids: [...new Set([...(target.asset_ids || []), ...(source.asset_ids || [])])],
+        asset_group_ids: [...new Set([...(target.asset_group_ids || []), ...(source.asset_group_ids || [])])],
+        credential_group_ids: [...new Set([...(target.credential_group_ids || []), ...(source.credential_group_ids || [])])],
+      });
+      message(`Added ${source.name} to ${target.name}.`);
       return;
     }
     if (parentKind === "group" && ["agent", "asset", "credential", "assetgroup", "credentialgroup"].includes(kind)) {
@@ -4421,7 +4439,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   if (selected?.kind === kind && selected?.id === id) {
     node.classList.add("selected");
   }
-  if (typeof graftHidden === "function" && graftHidden(kind, id)) {
+  if (renderingGraft && typeof graftHidden === "function" && graftHidden(kind, id)) {
     node.classList.add("env-focus-removed");
   }
 
@@ -5449,7 +5467,9 @@ function environmentSelectionForLens(lens) {
 function renderEnvironmentFocus() {
   const container = el("env-focus-tree");
   if (!container) return;
-  el("env-focus-agent-count").textContent = `${state.agents.length}`;
+  renderingGraft = true;
+  try {
+    el("env-focus-agent-count").textContent = `${state.agents.length}`;
   el("env-focus-group-count").textContent = `${state.groups.length}`;
   el("env-focus-credential-count").textContent = `${state.items.length}`;
   el("env-focus-host-count").textContent = `${state.assets.length}`;
@@ -5484,6 +5504,9 @@ function renderEnvironmentFocus() {
   if (top.children.length) container.append(top);
   applyFocusHierarchy(container);
   expandFocusTree(container);
+  } finally {
+    renderingGraft = false;
+  }
 }
 
 function openAgentSheet(agentId, opener = null) {
