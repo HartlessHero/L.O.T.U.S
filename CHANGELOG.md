@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.12 — 2026-12-16
+
+- Redesigned the credential key glyph (sidebar menu, inventory, tree) rather than only recoloring it.
+- Colored the Graft tree connector lines by branch type: agents cyan, assets gold, credentials violet, structural groups neutral.
+
 ## 0.31.11 — 2026-12-16
 
 - The Graft right rail is now inventory only. Selected/summary, Settings, Access path, Order and Actions are gone; editing records stays in the Credentials, Assets and Agents tabs.
