@@ -3733,8 +3733,25 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
     : "Those credentials are already linked.");
 }
 
+async function restoreGraftIfHidden(kind, id) {
+  if (!graftHidden(kind, id)) return;
+  await api("/api/graft/hidden", {
+    method: "POST",
+    body: JSON.stringify({ kind, id, hidden: false }),
+  });
+  state.hiddenGraft.delete(`${kind}:${id}`);
+}
+
 async function applyNestedMembership(kind, id, parentKind, parentId) {
   try {
+    await restoreGraftIfHidden(kind, id);
+    if (["agents", "assets", "credentials"].includes(parentKind) && parentId.startsWith("group:")) {
+      const branchGroupId = parentId.split(":")[1];
+      if (branchGroupId) {
+        parentKind = "group";
+        parentId = branchGroupId;
+      }
+    }
     if (["asset", "assetgroup"].includes(parentKind) && ["credential", "credentialgroup"].includes(kind)) {
       await linkCredentialToAsset({ kind, id }, parentKind, parentId);
       return;
@@ -3804,6 +3821,11 @@ function makeNestDropTarget(node, targetKind, targetId) {
     node.classList.remove("drop-over");
     const targetLi = node.closest("li.env-focus-item");
     if (!targetLi) return;
+    if (["agents", "assets", "credentials"].includes(targetKind)) {
+      applyNestedMembership(payload.kind, payload.id, targetKind, targetId);
+      message(`Added ${payload.label || payload.kind} to the access group.`);
+      return;
+    }
     const before = snapshotFocusParents();
     const targetKey = focusNodeKey(targetLi.dataset.kind, targetLi.dataset.nodeId);
     const source = document.querySelector(

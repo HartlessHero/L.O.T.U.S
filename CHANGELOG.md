@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.25 — 2026-12-16
+
+- Dropping a removed object into a graft restores it automatically, so a hidden asset group can be added back.
+- Dropping onto the Agents, Assets, or Credentials branch inside an access group now writes membership to that access group instead of only moving the row.
+
 ## 0.31.24 — 2026-12-16
 
 - Applied the boxed top-level section treatment from Graft to credential, asset, and access groups in the Credentials, Assets, and Agents trees.
