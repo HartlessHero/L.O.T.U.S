@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.10 — 2026-12-16
+
+- Removed the Graft inspector's **Related** section; the right panel now carries inventory, settings, order and actions only.
+- Widened the inspector column for the inventory palette and embedded editors.
+
 ## 0.31.9 — 2026-12-16
 
 - Graft is now one canvas. The Agents, Assets and Credentials lenses are gone; each access group expands to its agents, asset groups/assets and credential groups/credentials in one tree.

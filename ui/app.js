@@ -4293,19 +4293,6 @@ function addFocusAction(label, className, handler) {
   el("env-focus-actions").append(button);
 }
 
-function renderFocusRelated(entries) {
-  const section = el("env-focus-related-section");
-  const list = el("env-focus-related");
-  list.textContent = "";
-  section.hidden = !entries.length;
-  for (const entry of entries) {
-    const chip = document.createElement("span");
-    chip.className = "chip";
-    chip.textContent = entry;
-    list.append(chip);
-  }
-}
-
 let lastInspectorSelection = null;
 
 function clearGraftSettings() {
@@ -4361,7 +4348,6 @@ function renderEnvironmentFocusInspector() {
   el("env-focus-meta").textContent = "";
   el("env-focus-note").textContent = "";
   el("env-focus-actions").textContent = "";
-  renderFocusRelated([]);
   el("env-focus-up").disabled = true;
   el("env-focus-down").disabled = true;
 
@@ -4377,20 +4363,12 @@ function renderEnvironmentFocusInspector() {
     el("env-focus-note").textContent = environmentLens === "agents"
       ? "An agent group. Each agent below shows the assets and credentials it can reach."
       : "A named bundle of credentials and agents. Membership is the access boundary.";
-    renderFocusRelated([
-      ...group.agent_ids.map((id) => agentById(id)).filter(Boolean).map((entry) => `Agent ${entry.name}`),
-      ...group.item_ids.map((id) => itemById(id)).filter(Boolean).map((entry) => entry.name || entry.id),
-    ]);
     addFocusAction("Edit group", "", () => beginGroupEdit(group.id, el("env-focus-actions")));
   } else if (agent) {
     const groups = groupsForAgent(agent.id);
     const direct = directItemsForAgent(agent.id);
     el("env-focus-meta").textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
     el("env-focus-note").textContent = "A machine identity. Its branch shows every path it can take to a credential.";
-    renderFocusRelated([
-      ...groups.map((group) => `Group ${group.name}`),
-      ...direct.map((id) => itemById(id)).filter(Boolean).map((entry) => `Direct ${entry.name || entry.id}`),
-    ]);
     addFocusAction("Edit access", "", () => openAgentSheet(agent.id, el("env-focus-actions")));
     if (groups.length) addFocusAction("Open Agents", "quiet", () => activateTab("agents"));
   } else if (item) {
@@ -4399,11 +4377,6 @@ function renderEnvironmentFocusInspector() {
     el("env-focus-note").textContent = "A stored secret. Align it to targets from an asset branch here in Graft; Graft membership decides where it is authorized.";
     const groupPaths = state.groups.filter((group) => group.item_ids.includes(item.id));
     const directAgents = state.agents.filter((agent) => directItemsForAgent(agent.id).includes(item.id));
-    renderFocusRelated([
-      ...targets.map((entry) => `Asset ${entry.name}`),
-      ...groupPaths.map((entry) => `Group ${entry.name}`),
-      ...directAgents.map((entry) => `Direct ${entry.name}`),
-    ]);
     addFocusAction("Open credential", "", () => {
       activateTab("credentials");
       selectItem(item.id).catch((error) => message(error.message));
@@ -4419,7 +4392,6 @@ function renderEnvironmentFocusInspector() {
     el("env-focus-note").textContent = asset.kind === "network"
       ? "A network is a grouping scope. It does not authorize every address in the CIDR for SSH."
       : "A target asset. Credential alignment decides which stored secrets can reach it; Graft membership authorizes their use.";
-    renderFocusRelated(users.map((entry) => entry.name || entry.id));
     addFocusAction("Edit asset", "", () => beginAssetEdit(asset.id));
     addFocusAction("Align credential", "quiet", () => openAlignmentSheet(el("env-focus-actions")));
     addFocusAction("Align credential group", "quiet", () => openCredentialGroupAlignSheet(asset.id, "asset", el("env-focus-actions")));
@@ -4429,10 +4401,6 @@ function renderEnvironmentFocusInspector() {
     const groups = accessGroupsForAssetGroup(assetGroup);
     el("env-focus-meta").textContent = `${plural(members.length, "asset", "assets")} · ${accessRelationLabel(groups)}`;
     el("env-focus-note").textContent = "A reusable bundle of targets. Membership is a view over the assets, not a copy.";
-    renderFocusRelated([
-      ...members.map((entry) => `Asset ${entry.name}`),
-      ...groups.map((entry) => `Group ${entry.name}`),
-    ]);
     addFocusAction("Open Assets", "", () => activateTab("assets"));
     addFocusAction("Align credential group", "quiet", () => openCredentialGroupAlignSheet(assetGroup.id, "assetgroup", el("env-focus-actions")));
     addFocusAction("Edit asset group", "quiet", () => beginAssetGroupEdit(assetGroup.id));
@@ -4441,10 +4409,6 @@ function renderEnvironmentFocusInspector() {
     const groups = accessGroupsForCredentialGroup(credentialGroup);
     el("env-focus-meta").textContent = `${plural(members.length, "credential", "credentials")} · ${accessRelationLabel(groups)}`;
     el("env-focus-note").textContent = "A credential group organizes stored secrets. Membership is a label; it does not grant access.";
-    renderFocusRelated([
-      ...members.map((entry) => `Credential ${entry.name || entry.id}`),
-      ...groups.map((entry) => `Group ${entry.name}`),
-    ]);
     addFocusAction("Open Credentials", "", () => activateTab("credentials"));
     addFocusAction("Edit credential group", "quiet", () => beginCredentialGroupEdit(credentialGroup.id));
   } else {
