@@ -3742,6 +3742,8 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
     ? (credentialGroupById(payload.id)?.item_ids || [])
     : [payload.id];
   if (!itemIds.length) return;
+  const wasHidden = graftHidden(payload.kind, payload.id);
+  await restoreGraftIfHidden(payload.kind, payload.id);
   let linked = 0;
   for (const itemId of itemIds) {
     const current = await api(`/api/items/${itemId}/assets`);
@@ -3762,7 +3764,9 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
   await loadManagement();
   message(linked
     ? `Linked ${linked} credential${linked === 1 ? "" : "s"} to ${targetKind === "asset" ? "that asset" : "that asset group"}.`
-    : "Those credentials are already linked.");
+    : wasHidden
+      ? "Restored to the graft tree."
+      : "Those credentials are already linked.");
 }
 
 async function restoreGraftIfHidden(kind, id) {
@@ -3900,6 +3904,7 @@ function makeNestDropTarget(node, targetKind, targetId) {
     if (event.target.closest("li.env-focus-item") !== node) return;
     const payload = graftDragPayload(event);
     if (!payload) return;
+    if (payload.kind === targetKind && payload.id === targetId) return;
     if (payload.kind === targetKind && ["agent", "asset", "credential"].includes(targetKind)) return;
     event.preventDefault();
     event.stopImmediatePropagation();

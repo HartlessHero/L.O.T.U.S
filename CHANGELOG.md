@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.35 — 2026-12-16
+
+- Restore a previously hidden inventory item before linking it, and report a restore instead of an already-linked warning.
+
 ## 0.31.34 — 2026-12-16
 
 - Added access groups to the Agents inventory in Graft; dropping an access group into another merges its members.
