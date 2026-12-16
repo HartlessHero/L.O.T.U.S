@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.1 — 2026-12-16
+
+- `propose_change` can carry type-specific credential fields. `credential.create` and `credential.update` accept a `fields` map for SNMP and Cisco items, so an agent can stage a complete SNMPv3 credential (version, username, auth and privacy protocols and passwords) for Bearer approval instead of only an empty shell.
+- Proposal diffs mask SNMP community strings and SNMPv3 auth/privacy passwords as `set`/`replace`; approved and rejected proposals drop those field values from the retained payload. Field values are validated with the same rules as the GUI and API paths.
+
 ## 0.31.0 — 2026-12-16
 
 - Lotus now acts as the agent CA. Enrollment requests may carry a PKCS#10 CSR; approval signs it with the vault CA, binds the subject and SAN to the agent ID, marks it for client authentication, and stores it for 90 days.

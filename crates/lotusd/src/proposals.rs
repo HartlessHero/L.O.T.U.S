@@ -91,6 +91,11 @@ pub struct CredentialDraft {
     pub header: Option<String>,
     #[serde(default)]
     pub prefix: Option<String>,
+    /// Type-specific fields for Cisco and SNMP credentials (for example
+    /// `snmp_version`, `snmp_username`, `snmp_auth_protocol`). Secret-valued
+    /// keys are encrypted with the proposal and masked in every diff.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
     #[serde(
         default,
         alias = "password",
@@ -117,6 +122,9 @@ pub struct CredentialPatch {
     pub header: Option<String>,
     #[serde(default)]
     pub prefix: Option<String>,
+    /// Keys to add or replace in the item's type-specific field map.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
     #[serde(
         default,
         alias = "password",
@@ -187,11 +195,44 @@ pub fn encode_document(document: &ProposalDocument) -> Result<Vec<u8>, String> {
 pub fn redact_secret(document: &ProposalDocument) -> ProposalDocument {
     let mut document = document.clone();
     match &mut document.change {
-        ProposalChange::CredentialCreate { credential } => credential.secret = None,
-        ProposalChange::CredentialUpdate { changes, .. } => changes.secret = None,
+        ProposalChange::CredentialCreate { credential } => {
+            credential.secret = None;
+            credential.fields.retain(|key, _| !is_sensitive_field(key));
+        }
+        ProposalChange::CredentialUpdate { changes, .. } => {
+            changes.secret = None;
+            changes.fields.retain(|key, _| !is_sensitive_field(key));
+        }
         _ => {}
     }
     document
+}
+
+/// Fields whose values must never appear in a proposal diff or retained
+/// proposal payload. SNMP community strings and SNMPv3 auth/privacy keys are
+/// secrets in the same sense as a password.
+fn is_sensitive_field(key: &str) -> bool {
+    matches!(
+        key,
+        "snmp_community" | "snmp_auth_password" | "snmp_priv_password" | "enable_password"
+    )
+}
+
+fn masked_fields(fields: &BTreeMap<String, String>) -> Value {
+    let mut masked = Map::new();
+    for (key, value) in fields {
+        let shown = if is_sensitive_field(key) {
+            if value.is_empty() {
+                json!("not set")
+            } else {
+                json!("set")
+            }
+        } else {
+            json!(value)
+        };
+        masked.insert(key.clone(), shown);
+    }
+    Value::Object(masked)
 }
 
 pub fn change_kind(change: &ProposalChange) -> &'static str {
@@ -407,7 +448,11 @@ fn parse_item_ids(values: &[String]) -> Result<Vec<ItemId>, String> {
         .collect()
 }
 
-fn credential_payload(current: &ItemPayload, changes: &CredentialPatch) -> ItemPayload {
+fn credential_payload(
+    item_type: ItemType,
+    current: &ItemPayload,
+    changes: &CredentialPatch,
+) -> Result<ItemPayload, String> {
     let mut payload = current.clone();
     if let Some(value) = &changes.name {
         payload.name = value.trim().to_owned();
@@ -427,10 +472,18 @@ fn credential_payload(current: &ItemPayload, changes: &CredentialPatch) -> ItemP
     if let Some(value) = &changes.prefix {
         payload.prefix = Some(value.trim().to_owned());
     }
+    if !changes.fields.is_empty() {
+        let mut merged = payload.fields.clone();
+        for (key, value) in &changes.fields {
+            merged.insert(key.clone(), value.clone());
+        }
+        payload.fields = crate::credential_fields(item_type, Some(&merged))
+            .map_err(|_| "invalid credential fields".to_owned())?;
+    }
     if let Some(value) = &changes.secret {
         payload.secret = value.as_bytes().to_vec();
     }
-    payload
+    Ok(payload)
 }
 
 fn credential_snapshot(item: &ItemPayload) -> Value {
@@ -442,6 +495,7 @@ fn credential_snapshot(item: &ItemPayload) -> Value {
         "header": item.header,
         "prefix": item.prefix,
         "public_key": item.public_key,
+        "fields": masked_fields(&item.fields),
         "secret": if item.secret.is_empty() { "not set" } else { "set" },
     })
 }
@@ -490,6 +544,7 @@ pub fn current_and_proposed(
                 "notes": credential.notes,
                 "header": credential.header,
                 "prefix": credential.prefix,
+                "fields": masked_fields(&credential.fields),
                 "secret": if credential.secret.is_some() { "set" } else { "not set" },
             }),
         )),
@@ -499,11 +554,19 @@ pub fn current_and_proposed(
                 .get_item(vault, &id)
                 .map_err(|error| format!("proposal target: {error}"))?;
             let current = credential_snapshot(&item.payload);
-            let mut proposed = credential_snapshot(&credential_payload(&item.payload, changes));
-            if changes.secret.is_some()
-                && let Some(object) = proposed.as_object_mut()
-            {
-                object.insert("secret".into(), json!("replace"));
+            let mut proposed =
+                credential_snapshot(&credential_payload(item.item_type, &item.payload, changes)?);
+            if let Some(object) = proposed.as_object_mut() {
+                if changes.secret.is_some() {
+                    object.insert("secret".into(), json!("replace"));
+                }
+                if let Some(fields) = object.get_mut("fields").and_then(Value::as_object_mut) {
+                    for key in changes.fields.keys() {
+                        if is_sensitive_field(key) {
+                            fields.insert(key.clone(), json!("replace"));
+                        }
+                    }
+                }
             }
             Ok((current, proposed))
         }
@@ -714,7 +777,8 @@ pub fn apply(
                     .as_ref()
                     .map(|value| value.trim().to_owned()),
                 canary: false,
-                fields: BTreeMap::new(),
+                fields: crate::credential_fields(item_type, Some(&credential.fields))
+                    .map_err(|_| "invalid credential fields".to_owned())?,
             };
             let id = store
                 .insert_item(vault, item_type, &payload)
@@ -730,7 +794,7 @@ pub fn apply(
             let item = store
                 .get_item(vault, &id)
                 .map_err(|error| format!("apply credential: {error}"))?;
-            let payload = credential_payload(&item.payload, changes);
+            let payload = credential_payload(item.item_type, &item.payload, changes)?;
             let version = store
                 .update_item(vault, &id, &payload)
                 .map_err(|error| format!("apply credential: {error}"))?;
@@ -880,5 +944,61 @@ pub fn apply(
                 detail: json!({ "group_id": group.id }),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> CredentialDraft {
+        CredentialDraft {
+            name: "vyos-snmp".into(),
+            item_type: "snmp".into(),
+            username: Some("lotusmon".into()),
+            fields: BTreeMap::from([
+                ("snmp_version".into(), "v3".into()),
+                ("snmp_username".into(), "lotusmon".into()),
+                ("snmp_auth_protocol".into(), "md5".into()),
+                ("snmp_auth_password".into(), "auth-secret".into()),
+                ("snmp_priv_protocol".into(), "aes128".into()),
+                ("snmp_priv_password".into(), "priv-secret".into()),
+            ]),
+            ..CredentialDraft::default()
+        }
+    }
+
+    #[test]
+    fn redaction_removes_sensitive_snmp_fields() {
+        let document = ProposalDocument {
+            title: "SNMP test credential".into(),
+            change: ProposalChange::CredentialCreate {
+                credential: draft(),
+            },
+        };
+        let redacted = redact_secret(&document);
+        let rendered = format!("{redacted:?}");
+        assert!(!rendered.contains("auth-secret"));
+        assert!(!rendered.contains("priv-secret"));
+        let ProposalChange::CredentialCreate { credential } = &redacted.change else {
+            panic!("expected credential create");
+        };
+        assert_eq!(
+            credential
+                .fields
+                .get("snmp_auth_protocol")
+                .map(String::as_str),
+            Some("md5")
+        );
+        assert!(!credential.fields.contains_key("snmp_auth_password"));
+    }
+
+    #[test]
+    fn masking_marks_secret_fields_and_keeps_protocols() {
+        let masked = masked_fields(&draft().fields);
+        assert_eq!(masked["snmp_auth_password"], "set");
+        assert_eq!(masked["snmp_priv_password"], "set");
+        assert_eq!(masked["snmp_auth_protocol"], "md5");
+        assert!(!masked.to_string().contains("auth-secret"));
     }
 }

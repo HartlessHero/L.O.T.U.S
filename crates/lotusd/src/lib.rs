@@ -2093,7 +2093,7 @@ impl ItemRequest {
     }
 }
 
-fn credential_fields(
+pub(crate) fn credential_fields(
     item_type: ItemType,
     fields: Option<&BTreeMap<String, String>>,
 ) -> Result<BTreeMap<String, String>, ApiError> {
@@ -5733,7 +5733,7 @@ fn mcp_tools() -> Value {
         mcp_tool("my_events", "List this agent's own audit events.", false),
         json!({
             "name": "propose_change",
-            "description": "Stage a metadata-only change for the Bearer to review and approve. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Never include a secret; a new credential is created as an empty shell and an update preserves the existing secret.",
+            "description": "Stage a change for the Bearer to review and approve. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Credential proposals may include a write-only secret and a `fields` map for SNMP or Cisco settings; secrets are encrypted at rest and never returned in a diff or list.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
