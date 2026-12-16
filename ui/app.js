@@ -3971,14 +3971,13 @@ function groupDirectItemIds(group) {
 async function saveGroupPayload(group, overrides = {}) {
   const credentialGroupIds = (group.credential_group_ids || []).filter((id) => credentialGroupById(id));
   const assetGroupIds = (group.asset_group_ids || []).filter((id) => assetGroupById(id));
-  const groupedItems = new Set(credentialGroupIds.flatMap((id) => credentialGroupById(id)?.item_ids || []));
   const groupedAssets = new Set(assetGroupIds.flatMap((id) => assetGroupById(id)?.asset_ids || []));
   const payload = {
     name: group.name,
     high_risk: Boolean(group.high_risk),
     can_unlock: Boolean(group.can_unlock),
     access_mode: group.access_mode,
-    item_ids: [...new Set(group.item_ids.filter((id) => !groupedItems.has(id)))],
+    item_ids: [...new Set(groupDirectItemIds(group))],
     credential_group_ids: [...new Set(credentialGroupIds)],
     agent_ids: [...new Set(group.direct_agent_ids || [])],
     agent_group_ids: [...new Set(group.agent_group_ids || [])],
@@ -6178,7 +6177,7 @@ function beginGroupEdit(id, opener = null) {
   if (!group) return;
   groupSheetMode = "graft";
   editingGroup = id;
-  groupDraftItems = new Set(group.item_ids);
+  groupDraftItems = new Set(groupDirectItemIds(group));
   groupDraftAgents = new Set(group.direct_agent_ids || []);
   groupDraftAgentGroups = new Set(group.agent_group_ids || []);
   groupDraftAssets = new Set(group.asset_ids || []);
@@ -8156,7 +8155,32 @@ el("group-form").addEventListener("submit", async (event) => {
     asset_group_ids: assetGroupIds,
   };
   const editing = editingGroup;
+  const current = editing ? groupById(editing) : null;
+  const removals = [];
+  if (current) {
+    for (const id of groupDirectItemIds(current)) {
+      if (!payload.item_ids.includes(id)) removals.push(["credential", id]);
+    }
+    for (const id of current.direct_agent_ids || []) {
+      if (!payload.agent_ids.includes(id)) removals.push(["agent", id]);
+    }
+    for (const id of current.asset_ids || []) {
+      if (!payload.asset_ids.includes(id)) removals.push(["asset", id]);
+    }
+    for (const id of current.asset_group_ids || []) {
+      if (!payload.asset_group_ids.includes(id)) removals.push(["assetgroup", id]);
+    }
+    for (const id of current.credential_group_ids || []) {
+      if (!payload.credential_group_ids.includes(id)) removals.push(["credentialgroup", id]);
+    }
+  }
   try {
+    for (const [kind, id] of removals) {
+      await api(`/api/groups/${editing}/unlink`, {
+        method: "POST",
+        body: JSON.stringify({ kind, id }),
+      });
+    }
     const saved = await api(editing ? `/api/groups/${editing}` : "/api/groups", {
       method: "POST",
       body: JSON.stringify(payload),

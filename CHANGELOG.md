@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.46 — 2026-12-16
+
+- Graft sheet edits now unlink removed direct members before saving, so removing a credential, agent, asset, asset group, or credential group also revokes its policy rows.
+- The Graft sheet lists direct members only. Members that arrive through a credential, asset, or agent group stay represented by that group and are no longer flattened into direct items on edit.
+
 ## 0.31.45 — 2026-12-16
 
 - Split agent groups from Grafts. The Agents page owns `agent_groups`; a Graft references them and expands membership live (schema 19).
