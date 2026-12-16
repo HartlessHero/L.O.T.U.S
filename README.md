@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.31.2, pre-release.** The suite contains 197 tests; formatting and
+**Status: v0.31.3, pre-release.** The suite contains 198 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -139,6 +139,31 @@ phrase. The recovery phrase is shown once and is never stored by the daemon.
 To reach the GUI from another device, open **Settings → Network access** and
 enable the TLS listener on one interface address with a source-IP allowlist. It
 is off by default and never binds `0.0.0.0`.
+
+### Reaching the GUI before the network listener exists
+
+The first setup and unlock always happen on the loopback listener. When
+`lotusd` runs on another machine, forward that port over SSH from the machine
+that has the browser:
+
+```sh
+ssh -N -L 8710:127.0.0.1:8710 admin@vault.example
+```
+
+Then open <http://127.0.0.1:8710>. Keep the local port at `8710`: the daemon's
+Host allowlist matches `127.0.0.1:8710` exactly. If the port is already in use,
+stop the process holding it rather than moving the forward to another port.
+
+When the vault is behind a jump host:
+
+```sh
+ssh -J root@jump.example -L 8710:127.0.0.1:8710 admin@vault.example
+```
+
+Run the forward on the laptop, not inside a container or on the vault host:
+a forward opened in a service container binds a port the browser cannot see.
+This SSH path is for administration. It is separate from the optional network
+GUI listener and from the agent TLS listener.
 
 For a systemd deployment, copy `deploy/config.toml` and
 `deploy/lotusd.service` into place, create the `lotus` and `lotus-agents`

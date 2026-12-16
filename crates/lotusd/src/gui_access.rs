@@ -187,14 +187,14 @@ mod tests {
     #[test]
     fn acl_accepts_ips_and_cidrs_and_always_adds_loopback() {
         let allowed = parse_allowed(&[
-            "192.168.3.10".to_owned(),
-            "10.0.0.0/8\n192.168.2.0/24".to_owned(),
+            "198.51.100.10".to_owned(),
+            "10.0.0.0/8\n198.51.100.0/24".to_owned(),
         ])
         .expect("acl");
         assert!(
             allowed
                 .iter()
-                .any(|net| net.to_string() == "192.168.3.10/32")
+                .any(|net| net.to_string() == "198.51.100.10/32")
         );
         assert!(allowed.iter().any(|net| net.to_string() == "10.0.0.0/8"));
         assert!(allowed.iter().any(|net| net.to_string() == "127.0.0.1/32"));
@@ -213,11 +213,11 @@ mod tests {
     fn network_bind_requires_a_concrete_address_and_a_real_acl() {
         let port = 8710;
         let local = SocketAddr::from(([127, 0, 0, 1], port));
-        let lan: SocketAddr = "192.168.3.129:8710".parse().expect("lan");
+        let lan: SocketAddr = "198.51.100.20:8710".parse().expect("lan");
         let loopback_only = parse_allowed(&[]).expect("loopback");
         assert!(validate(true, local, &loopback_only).is_err());
         assert!(validate(true, lan, &loopback_only).is_err());
-        let acl = parse_allowed(&["192.168.2.0/24".to_owned()]).expect("acl");
+        let acl = parse_allowed(&["198.51.100.0/24".to_owned()]).expect("acl");
         assert!(validate(true, lan, &acl).is_ok());
         assert!(validate(false, local, &loopback_only).is_ok());
     }
@@ -226,11 +226,11 @@ mod tests {
     fn permits_loopback_outside_the_allowlist() {
         let access = GuiAccess {
             enabled: true,
-            bind: "192.168.3.129:8710".parse().expect("bind"),
-            allowed: parse_allowed(&["192.168.2.0/24".to_owned()]).expect("acl"),
+            bind: "198.51.100.20:8710".parse().expect("bind"),
+            allowed: parse_allowed(&["198.51.100.0/24".to_owned()]).expect("acl"),
         };
         assert!(access.permits("127.0.0.1".parse().expect("loopback")));
-        assert!(access.permits("192.168.2.50".parse().expect("lan")));
-        assert!(!access.permits("192.168.5.50".parse().expect("other")));
+        assert!(access.permits("198.51.100.50".parse().expect("lan")));
+        assert!(!access.permits("198.51.101.50".parse().expect("other")));
     }
 }

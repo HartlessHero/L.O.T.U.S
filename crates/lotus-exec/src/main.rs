@@ -471,6 +471,12 @@ fn exec_snmp(request: &Request) -> Response {
         Ok(session) => session,
         Err(error) => return Response::error(format!("could not open SNMP session: {error}")),
     };
+    // SNMPv3 discovery: learn the authoritative engine id (and derive the
+    // localized auth/privacy keys) before the first get/walk. Without this,
+    // snmp2 rejects the signed request with "Security parameters not ready".
+    if let Err(error) = session.init() {
+        return Response::error(format!("could not initialize SNMPv3 session: {error}"));
+    }
     let deadline = Instant::now() + Duration::from_secs(request.timeout_s);
     let mut varbinds = Vec::new();
     let mut truncated = false;

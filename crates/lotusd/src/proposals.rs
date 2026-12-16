@@ -961,12 +961,12 @@ mod tests {
 
     fn draft() -> CredentialDraft {
         CredentialDraft {
-            name: "vyos-snmp".into(),
+            name: "edge-router".into(),
             item_type: "snmp".into(),
-            username: Some("lotusmon".into()),
+            username: Some("snmpuser".into()),
             fields: BTreeMap::from([
                 ("snmp_version".into(), "v3".into()),
-                ("snmp_username".into(), "lotusmon".into()),
+                ("snmp_username".into(), "snmpuser".into()),
                 ("snmp_auth_protocol".into(), "md5".into()),
                 ("snmp_auth_password".into(), "auth-secret".into()),
                 ("snmp_priv_protocol".into(), "aes128".into()),

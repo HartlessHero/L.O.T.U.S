@@ -1529,8 +1529,8 @@ function syncAssetFields() {
   if (!host) el("asset-port").value = "0";
   else if (el("asset-port").value === "0") el("asset-port").value = "22";
   el("asset-address").placeholder = kind === "network"
-    ? "192.168.2.0/24 or 192.168.2.10"
-    : "radarr.home or *.home";
+    ? "192.0.2.0/24 or 192.0.2.10"
+    : "app.example or *.example";
   el("asset-private-field").hidden = kind !== "domain";
   el("asset-hint").textContent = kind === "network"
     ? "An IP or subnet authorizes any IP and any port inside it for aligned credentials."

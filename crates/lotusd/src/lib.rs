@@ -5032,6 +5032,12 @@ async fn agent_items(
             .map_err(|error| internal(&error))?;
         let items = inner.store.list_items().map_err(|error| internal(&error))?;
         let mut rows = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let denied: std::collections::HashSet<String> = policies
+            .iter()
+            .filter(|policy| policy.agent_id == agent_id && policy.mode == GrantMode::Deny)
+            .map(|policy| policy.item_id.clone())
+            .collect();
         for policy in policies
             .iter()
             .filter(|policy| policy.agent_id == agent_id && policy.mode != GrantMode::Deny)
@@ -5039,6 +5045,9 @@ async fn agent_items(
             let Ok(id) = ItemId::from_hex(&policy.item_id) else {
                 continue;
             };
+            if !seen.insert(id.to_hex()) {
+                continue;
+            }
             let Some(item) = items.iter().find(|item| item.id == id) else {
                 continue;
             };
@@ -5065,6 +5074,45 @@ async fn agent_items(
                 "policy_version": policy.version,
                 "assets": assets,
             }));
+        }
+        // Group membership is live: include effective group credentials that
+        // have no materialized policy row yet, unless an explicit deny exists.
+        for id in inner
+            .store
+            .agent_group_item_ids(&agent_id)
+            .map_err(|error| internal(&error))?
+        {
+            let hex = id.to_hex();
+            if seen.contains(&hex) || denied.contains(&hex) {
+                continue;
+            }
+            let Some(item) = items.iter().find(|item| item.id == id) else {
+                continue;
+            };
+            if !inner
+                .store
+                .group_schedule_allows(&agent_id, &id)
+                .map_err(|error| internal(&error))?
+            {
+                continue;
+            }
+            let assets = inner
+                .store
+                .assets_for_agent_item(&agent_id, &id)
+                .map_err(|error| internal(&error))?;
+            rows.push(json!({
+                "id": hex,
+                "type": item.item_type.as_str(),
+                "use_modes": item.item_type.use_modes(),
+                "version": item.version,
+                "created_at": item.created_at,
+                "updated_at": item.updated_at,
+                "mode": "grant",
+                "high_risk": false,
+                "policy_version": 0,
+                "assets": assets,
+            }));
+            seen.insert(id.to_hex());
         }
         rows
     };
@@ -6152,16 +6200,33 @@ async fn agent_request(
         .store
         .policy_for(vault, &agent_id, &item_id)
         .map_err(|error| internal(&error))?;
-    let Some(policy) = policy else {
-        audit_agent(
-            &mut inner,
-            &agent_id,
-            "grant.request",
-            Decision::Deny,
-            Some("default_deny"),
-            Some(format!("item:{}", item_id.to_hex())),
-        )?;
-        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    let policy = match policy {
+        Some(policy) => policy,
+        None => {
+            // Group membership is the access boundary: a credential that is
+            // effective through an access group (including a credential-group
+            // bucket) is usable without a prior apply pass. Materialize the
+            // grant row now so the rest of the request path is unchanged.
+            let allowed = inner
+                .store
+                .agent_group_item_allowed(&agent_id, &item_id)
+                .map_err(|error| internal(&error))?;
+            if !allowed {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "grant.request",
+                    Decision::Deny,
+                    Some("default_deny"),
+                    Some(format!("item:{}", item_id.to_hex())),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            inner
+                .store
+                .set_policy(vault, &agent_id, &item_id, GrantMode::Grant, false, None)
+                .map_err(|error| internal(&error))?
+        }
     };
     if policy.mode == GrantMode::Deny || policy.mode != request.mode {
         let dynamic_proxy = request.mode == GrantMode::Proxy

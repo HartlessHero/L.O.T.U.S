@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.3 — 2026-12-16
+
+- Credential groups are live upstream buckets. When one credential from a folder is in an environment, every credential in that folder is effective for the environment; adding or removing a member updates the environment without a separate apply pass. The first brokered request materializes the grant row.
+- Asset alignment follows the credential, not the environment's whole target list. A credential that already reaches an asset keeps that asset and the asset groups containing it; a new folder member inherits its siblings' assets. Existing cross-aligned credential × asset-group rows are repaired once at startup.
+- The Environment tree now shows the same folder membership as the Credentials tree, so a credential added to a folder appears in every connected environment.
+
 ## 0.31.2 — 2026-12-16
 
 - Allow `credential.create` proposals for Cisco and SNMP items. The staging validator previously accepted only password, token, and SSH items, so an SNMP proposal was rejected before its fields could be validated.

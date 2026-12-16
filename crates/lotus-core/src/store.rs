@@ -655,6 +655,30 @@ CREATE INDEX IF NOT EXISTS proposals_agent ON proposals(agent_id, created_at);
 CREATE INDEX IF NOT EXISTS grants_agent ON grants(agent_id);
 "#;
 
+/// The effective-credential view is derived from the access graph, not stored.
+/// A credential group is an upstream bucket: when any of its credentials is a
+/// direct member of an access group, every credential in that folder is
+/// effective for the access group. The explicit `group_credential_groups`
+/// link remains supported and is redundant with the shared-member rule.
+const GROUP_EFFECTIVE_ITEMS_VIEW: &str = r#"
+DROP VIEW IF EXISTS group_effective_items;
+CREATE VIEW group_effective_items AS
+SELECT group_id, item_id FROM group_items
+UNION
+SELECT gcg.group_id, cgi.item_id
+FROM group_credential_groups gcg
+JOIN credential_group_items cgi ON cgi.credential_group_id = gcg.credential_group_id
+UNION
+SELECT gi.group_id, sibling.item_id
+FROM group_items gi
+JOIN credential_group_items own ON own.item_id = gi.item_id
+JOIN credential_group_items sibling ON sibling.credential_group_id = own.credential_group_id;
+"#;
+
+fn refresh_group_effective_items_view(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(GROUP_EFFECTIVE_ITEMS_VIEW)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -1018,6 +1042,7 @@ impl Store {
         ensure_v14_columns(&conn)?;
         ensure_v15_columns(&conn)?;
         ensure_v16_columns(&conn)?;
+        refresh_group_effective_items_view(&conn)?;
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
@@ -1073,7 +1098,28 @@ impl Store {
             }
         }
 
-        Ok(Self { conn })
+        let store = Self { conn };
+        store.reconcile_alignments_once()?;
+        Ok(store)
+    }
+
+    /// One-time repair for environments whose credentials were cross-aligned
+    /// to every asset group. Runs before the daemon serves requests; the meta
+    /// flag keeps later opens from rewriting operator-made alignments.
+    fn reconcile_alignments_once(&self) -> Result<(), StoreError> {
+        if meta_get(&self.conn, "alignment_bucket_v2")?.is_some() {
+            return Ok(());
+        }
+        let group_ids: Vec<String> = {
+            let mut statement = self.conn.prepare("SELECT id FROM groups ORDER BY id")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for group_id in group_ids {
+            self.align_group_credentials_to_targets(&group_id)?;
+        }
+        meta_insert(&self.conn, "alignment_bucket_v2", b"1")?;
+        Ok(())
     }
 
     /// Create the vault envelope and store it. Returns the unlocked vault key.
@@ -2299,6 +2345,46 @@ impl Store {
         Ok(!any_group)
     }
 
+    /// Every credential an agent reaches through an access group, including
+    /// credentials pulled in by a shared credential-group bucket. This is the
+    /// live membership set; it does not require an `apply` pass.
+    pub fn agent_group_item_ids(&self, agent_id: &str) -> Result<Vec<ItemId>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT gi.item_id
+             FROM group_agents ga
+             JOIN group_effective_items gi ON gi.group_id = ga.group_id
+             WHERE ga.agent_id = ?1
+             ORDER BY gi.item_id",
+        )?;
+        let rows = statement.query_map(params![agent_id], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let raw = row?;
+            let bytes: [u8; 16] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("item id"))?;
+            ids.push(ItemId::from_bytes(bytes));
+        }
+        Ok(ids)
+    }
+
+    pub fn agent_group_item_allowed(
+        &self,
+        agent_id: &str,
+        item_id: &ItemId,
+    ) -> Result<bool, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM group_agents ga
+             JOIN group_effective_items gi ON gi.group_id = ga.group_id
+             WHERE ga.agent_id = ?1 AND gi.item_id = ?2",
+            params![agent_id, &item_id.0[..]],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn group_allows_now(&self, group_id: &str) -> Result<bool, StoreError> {
         Ok(self
             .get_group_season(group_id)?
@@ -2713,6 +2799,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.align_groups_for_credential_group(&id)?;
         self.get_credential_group(&id)
     }
 
@@ -2753,7 +2840,28 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.align_groups_for_credential_group(id)?;
         self.get_credential_group(id)
+    }
+
+    /// A credential group is an upstream bucket for every access group that
+    /// shares one of its credentials, plus any explicit group link. New
+    /// members must be aligned to those environments' targets immediately.
+    fn align_groups_for_credential_group(&self, id: &str) -> Result<(), StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT group_id FROM group_items gi
+             JOIN credential_group_items cgi ON cgi.item_id = gi.item_id
+             WHERE cgi.credential_group_id = ?1
+             UNION
+             SELECT group_id FROM group_credential_groups WHERE credential_group_id = ?1",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let group_ids = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        for group_id in group_ids {
+            self.align_group_credentials_to_targets(&group_id)?;
+        }
+        Ok(())
     }
 
     pub fn list_credential_groups(&self) -> Result<Vec<CredentialGroup>, StoreError> {
@@ -3052,31 +3160,160 @@ impl Store {
         Ok(())
     }
 
-    /// Make every authorized target effective for every credential in an
-    /// environment. Saving an environment group calls this so adding an IP/subnet,
-    /// domain or asset group does not leave the group's credentials
-    /// stranded without a target alignment. Existing alignments are preserved.
+    /// Make targets effective for the credentials in an environment without
+    /// cross-joining every credential to every target. A credential keeps its
+    /// existing direct asset alignment; a credential without one inherits the
+    /// alignment of its credential-group siblings. Asset groups are derived
+    /// from the assets a credential is actually aligned to, so a GitHub
+    /// credential is not also placed in the Home asset group.
     pub fn align_group_credentials_to_targets(&self, group_id: &str) -> Result<usize, StoreError> {
         self.get_group(group_id)?;
+        let items = self.group_item_ids(group_id)?;
         let tx = self.conn.unchecked_transaction()?;
-        let direct = tx.execute(
-            "INSERT OR IGNORE INTO credential_assets (item_id, asset_id)
-             SELECT gi.item_id, ga.asset_id
-             FROM group_effective_items gi
-             JOIN group_assets ga ON ga.group_id = gi.group_id
-             WHERE gi.group_id = ?1",
-            params![group_id],
-        )?;
-        let grouped = tx.execute(
-            "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
-             SELECT gi.item_id, gag.asset_group_id
-             FROM group_effective_items gi
-             JOIN group_asset_groups gag ON gag.group_id = gi.group_id
-             WHERE gi.group_id = ?1",
-            params![group_id],
-        )?;
+        let mut changed = 0usize;
+        for item_hex in &items {
+            let item = ItemId::from_hex(item_hex).map_err(|_| StoreError::NotFound)?;
+            let mut direct_assets: Vec<String> = {
+                let mut statement = tx.prepare(
+                    "SELECT asset_id FROM credential_assets WHERE item_id = ?1 ORDER BY asset_id",
+                )?;
+                let rows = statement.query_map(params![&item.0[..]], |row| row.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut direct_groups: Vec<String> = {
+                let mut statement = tx.prepare(
+                    "SELECT asset_group_id FROM credential_asset_groups
+                     WHERE item_id = ?1 ORDER BY asset_group_id",
+                )?;
+                let rows = statement.query_map(params![&item.0[..]], |row| row.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+
+            if direct_assets.is_empty() && direct_groups.is_empty() {
+                // Inherit from credential-group siblings, restricted to targets
+                // that are in this environment's scope.
+                let inherited_assets: Vec<String> = {
+                    let mut statement = tx.prepare(
+                        "SELECT DISTINCT ca.asset_id
+                         FROM credential_group_items me
+                         JOIN credential_group_items sibling
+                           ON sibling.credential_group_id = me.credential_group_id
+                          AND sibling.item_id <> me.item_id
+                         JOIN credential_assets ca ON ca.item_id = sibling.item_id
+                         WHERE me.item_id = ?1
+                           AND (ca.asset_id IN (SELECT asset_id FROM group_assets WHERE group_id = ?2)
+                             OR ca.asset_id IN (
+                                SELECT aga.asset_id FROM group_asset_groups gag
+                                JOIN asset_group_assets aga ON aga.asset_group_id = gag.asset_group_id
+                                WHERE gag.group_id = ?2))
+                         ORDER BY ca.asset_id",
+                    )?;
+                    let rows =
+                        statement.query_map(params![&item.0[..], group_id], |row| row.get(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let inherited_groups: Vec<String> = {
+                    let mut statement = tx.prepare(
+                        "SELECT DISTINCT cag.asset_group_id
+                         FROM credential_group_items me
+                         JOIN credential_group_items sibling
+                           ON sibling.credential_group_id = me.credential_group_id
+                          AND sibling.item_id <> me.item_id
+                         JOIN credential_asset_groups cag ON cag.item_id = sibling.item_id
+                         WHERE me.item_id = ?1
+                           AND cag.asset_group_id IN (
+                                SELECT asset_group_id FROM group_asset_groups WHERE group_id = ?2)
+                         ORDER BY cag.asset_group_id",
+                    )?;
+                    let rows =
+                        statement.query_map(params![&item.0[..], group_id], |row| row.get(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for asset_id in &inherited_assets {
+                    changed += tx.execute(
+                        "INSERT OR IGNORE INTO credential_assets (item_id, asset_id) VALUES (?1, ?2)",
+                        params![&item.0[..], asset_id],
+                    )?;
+                }
+                for asset_group_id in &inherited_groups {
+                    changed += tx.execute(
+                        "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
+                         VALUES (?1, ?2)",
+                        params![&item.0[..], asset_group_id],
+                    )?;
+                }
+                if inherited_assets.is_empty() && inherited_groups.is_empty() {
+                    // No folder siblings to inherit from: fall back to the
+                    // environment's own targets.
+                    let group_assets = self.group_asset_ids(group_id)?;
+                    let group_groups = self.group_asset_group_ids(group_id)?;
+                    for asset_id in &group_assets {
+                        changed += tx.execute(
+                            "INSERT OR IGNORE INTO credential_assets (item_id, asset_id)
+                             VALUES (?1, ?2)",
+                            params![&item.0[..], asset_id],
+                        )?;
+                    }
+                    for asset_group_id in &group_groups {
+                        changed += tx.execute(
+                            "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
+                             VALUES (?1, ?2)",
+                            params![&item.0[..], asset_group_id],
+                        )?;
+                    }
+                    direct_assets = group_assets;
+                    direct_groups = group_groups;
+                } else {
+                    direct_assets = inherited_assets;
+                    direct_groups = inherited_groups;
+                }
+            }
+
+            if !direct_assets.is_empty() {
+                // Asset groups follow the credential's real assets, not every
+                // asset group that happens to sit in the environment.
+                let intended: Vec<String> = {
+                    let mut statement = tx.prepare(
+                        "SELECT DISTINCT gag.asset_group_id
+                         FROM group_asset_groups gag
+                         JOIN asset_group_assets aga ON aga.asset_group_id = gag.asset_group_id
+                         WHERE gag.group_id = ?1 AND aga.asset_id IN (
+                            SELECT asset_id FROM credential_assets WHERE item_id = ?2)
+                         ORDER BY gag.asset_group_id",
+                    )?;
+                    let rows =
+                        statement.query_map(params![group_id, &item.0[..]], |row| row.get(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                // Rebuild this credential's asset-group rows inside the
+                // environment from the assets it actually reaches.
+                let scope_groups = self.group_asset_group_ids(group_id)?;
+                if !intended.is_empty() {
+                    for asset_group_id in &direct_groups {
+                        if scope_groups.contains(asset_group_id)
+                            && !intended.contains(asset_group_id)
+                        {
+                            changed += tx.execute(
+                                "DELETE FROM credential_asset_groups
+                                 WHERE item_id = ?1 AND asset_group_id = ?2",
+                                params![&item.0[..], asset_group_id],
+                            )?;
+                        }
+                    }
+                }
+                for asset_group_id in &intended {
+                    if !direct_groups.contains(asset_group_id) {
+                        changed += tx.execute(
+                            "INSERT OR IGNORE INTO credential_asset_groups (item_id, asset_group_id)
+                             VALUES (?1, ?2)",
+                            params![&item.0[..], asset_group_id],
+                        )?;
+                    }
+                }
+            }
+        }
         tx.commit()?;
-        Ok(direct + grouped)
+        Ok(changed)
     }
 
     pub fn group_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
@@ -4668,6 +4905,56 @@ mod tests {
             "items survive group deletion"
         );
         assert!(store.get_item(&vault, &second).is_ok());
+    }
+
+    #[test]
+    fn credential_group_is_an_upstream_bucket() {
+        let (store, vault) = initialized();
+        let first = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("first item");
+        let second = store
+            .insert_item(&vault, ItemType::Token, &payload())
+            .expect("second item");
+        let credential_group = store
+            .create_credential_group("Lab", None, &[first.to_hex(), second.to_hex()])
+            .expect("credential group");
+        let key = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("bucket-agent", &key.verifying_key_hex())
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Lab environment",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[first],
+                &[],
+                std::slice::from_ref(&agent.id),
+                &[],
+                &[],
+            )
+            .expect("group");
+        let group = store.get_group(&group.id).expect("refetched group");
+        assert!(
+            group.item_ids.contains(&second.to_hex()),
+            "a shared credential pulls the whole folder into the environment: {:?}",
+            group.item_ids
+        );
+        assert!(
+            store
+                .agent_group_item_allowed(&agent.id, &second)
+                .expect("group access"),
+            "the folder member is live for the environment agent"
+        );
+        assert!(
+            store
+                .agent_group_item_ids(&agent.id)
+                .expect("group items")
+                .contains(&second)
+        );
+        assert_eq!(credential_group.item_ids.len(), 2);
     }
 
     #[test]

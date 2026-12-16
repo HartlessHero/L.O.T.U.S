@@ -1,13 +1,13 @@
 # Backup and restore drill — 2026-12-16
 
 Scope: end-to-end exercise of `lotus backup`, `lotus-verify` and `lotus restore` on a disposable
-instance. Production CT 133 was not used: its vault was locked, and a backup needs the passphrase.
+instance. The production vault was not used: its vault was locked, and a backup needs the passphrase.
 
-- Host: CT 140 `lotus-drill` (unprivileged clone of the 26.04 template, 2 vCPU, 1 GB, 8 GB disk),
+- Host: a disposable unprivileged LXC (2 vCPU, 1 GB, 8 GB disk),
   `lxc.prlimit.memlock: unlimited`.
-- Build: 0.29.0 musl binaries copied from CT 133 (`lotusd`, `lotus`, `lotus-verify`, `lotus-exec`,
+- Build: 0.29.0 musl binaries copied from the production vault (`lotusd`, `lotus`, `lotus-verify`, `lotus-exec`,
   `lotus-mcp`, `lotus-release`).
-- Data root: `/home/admin/drill`, directories `0700`.
+- Data root: `./drill`, directories `0700`.
 
 ## Steps and results
 
@@ -47,7 +47,7 @@ fails closed. Regression test:
 
 ## Release-build re-run (0.29.1, 2026-12-16)
 
-Repeated on the installed 0.29.1 musl binaries from CT 133, with a fresh `vault-a` on port 8720:
+Repeated on the installed 0.29.1 musl binaries from the production vault, with a fresh `vault-a` on port 8720:
 
 - Setup: 2 items, 1 asset, 1 agent with a stored seed, 1 group, 9 events, head `seq 8`, new
   24-word phrase.
