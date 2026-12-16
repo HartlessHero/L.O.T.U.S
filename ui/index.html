@@ -158,10 +158,14 @@
                     <span><b id="env-focus-credential-count">0</b> <span id="env-focus-credential-label">credentials</span></span>
                     <span><b id="env-focus-host-count">0</b> <span id="env-focus-host-label">assets</span></span>
                   </div>
+                  <div class="button-row">
+                    <button id="graft-undo" class="quiet" type="button" disabled>Undo</button>
+                    <button id="graft-redo" class="quiet" type="button" disabled>Redo</button>
+                  </div>
                 </div>
               </div>
               <div id="env-focus-tree" class="env-focus-tree"></div>
-              <p id="env-focus-empty" class="empty-state" hidden>No groups, agents, credentials, or assets yet. Create a group or add a credential to begin.</p>
+              <p id="env-focus-empty" class="empty-state" hidden>No grafts, agents, credentials, or assets yet. Add a graft or a credential to begin.</p>
               <div class="env-focus-foot">
                 <span class="env-focus-legend group"><i></i>Group</span>
                 <span class="env-focus-legend agent"><i></i>Agent</span>
@@ -173,10 +177,11 @@
             </section>
 
             <aside class="card env-focus-inspector env-focus-inventory-rail" id="env-focus-inventory-rail" aria-live="polite">
-              <div class="env-focus-inspector-head">
-                <p class="eyebrow">Inventory</p>
-                <h2>Drag onto a group</h2>
-                <p class="muted">Drag an agent, asset, asset group, credential group, or credential onto an access group in the canvas. Policies are generated when you drop.</p>
+              <div class="env-focus-inspector-head env-focus-inventory-head">
+                <div class="env-focus-inventory-heading">
+                  <h3>INVENTORY</h3>
+                  <button id="graft-new" class="quiet" type="button">+ New Graft</button>
+                </div>
                 <label class="env-focus-show-removed"><input id="env-focus-show-removed" type="checkbox"> Show removed</label>
               </div>
               <div class="env-focus-inspector-body">

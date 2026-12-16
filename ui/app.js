@@ -56,6 +56,8 @@ const ENV_FOCUS_INDENT_KEY = "lotus.environment.indent.v1";
 let envFocusIndent = loadEnvFocusIndent();
 const ENV_FOCUS_PARENT_KEY = "lotus.environment.parent.v1";
 let envFocusParents = loadEnvFocusParents();
+let graftUndoStack = [];
+let graftRedoStack = [];
 let envFocusDragging = null;
 const ENV_LENS_KEY = "lotus.environment.lens.v1";
 let environmentLens = loadEnvironmentLens();
@@ -127,6 +129,44 @@ function saveEnvFocusParents() {
   }
 }
 
+function snapshotFocusParents() {
+  return JSON.parse(JSON.stringify(envFocusParents));
+}
+
+function updateGraftHistoryButtons() {
+  const undo = el("graft-undo");
+  const redo = el("graft-redo");
+  if (undo) undo.disabled = graftUndoStack.length === 0;
+  if (redo) redo.disabled = graftRedoStack.length === 0;
+}
+
+function recordFocusHistory(before) {
+  graftUndoStack.push(before);
+  if (graftUndoStack.length > 50) graftUndoStack.shift();
+  graftRedoStack = [];
+  updateGraftHistoryButtons();
+}
+
+function undoGraftHierarchy() {
+  if (!graftUndoStack.length) return;
+  graftRedoStack.push(snapshotFocusParents());
+  envFocusParents = graftUndoStack.pop();
+  saveEnvFocusParents();
+  renderEnvironmentFocus();
+  updateGraftHistoryButtons();
+  message("Undid the last hierarchy change.");
+}
+
+function redoGraftHierarchy() {
+  if (!graftRedoStack.length) return;
+  graftUndoStack.push(snapshotFocusParents());
+  envFocusParents = graftRedoStack.pop();
+  saveEnvFocusParents();
+  renderEnvironmentFocus();
+  updateGraftHistoryButtons();
+  message("Redid the hierarchy change.");
+}
+
 function focusNodeKey(kind, id) {
   return `${kind}:${id}`;
 }
@@ -162,6 +202,7 @@ function ensureFocusChildList(li) {
 
 function setFocusIndent(li, kind, id, delta) {
   const key = focusNodeKey(kind, id);
+  const before = snapshotFocusParents();
   if (delta > 0) {
     let parentLi = li.previousElementSibling;
     while (parentLi && !parentLi.classList.contains("env-focus-item")) parentLi = parentLi.previousElementSibling;
@@ -182,6 +223,7 @@ function setFocusIndent(li, kind, id, delta) {
     childList.append(li);
     envFocusParents[key] = parentKey;
     saveEnvFocusParents();
+    recordFocusHistory(before);
     applyNestedMembership(kind, id, parentLi.dataset.kind, parentLi.dataset.nodeId);
     message(`Nested ${li.dataset.label || "item"} under ${parentLi.dataset.label || "the row above"}.`);
     return;
@@ -195,6 +237,7 @@ function setFocusIndent(li, kind, id, delta) {
   parentList.insertBefore(li, parentLi.nextSibling);
   delete envFocusParents[key];
   saveEnvFocusParents();
+  recordFocusHistory(before);
   if (!parentLi.querySelector(":scope > ul.env-focus-children li")) {
     parentLi.querySelector(":scope > ul.env-focus-children")?.remove();
     const caret = parentLi.querySelector(":scope > .env-focus-node > .env-focus-caret");
@@ -3760,12 +3803,14 @@ function makeNestDropTarget(node, targetKind, targetId) {
   node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
   node.addEventListener("drop", (event) => {
     const payload = graftDragPayload(event);
-    if (!payload || payload.kind === targetKind) return;
+    if (!payload) return;
+    if (payload.kind === targetKind && ["agent", "asset", "credential"].includes(targetKind)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     node.classList.remove("drop-over");
     const targetLi = node.closest("li.env-focus-item");
     if (!targetLi) return;
+    const before = snapshotFocusParents();
     const targetKey = focusNodeKey(targetLi.dataset.kind, targetLi.dataset.nodeId);
     const source = document.querySelector(
       `#env-focus-tree li.env-focus-item[data-kind="${CSS.escape(payload.kind)}"][data-node-id="${CSS.escape(payload.id)}"]`,
@@ -3783,6 +3828,7 @@ function makeNestDropTarget(node, targetKind, targetId) {
     }
     envFocusParents[focusNodeKey(payload.kind, payload.id)] = targetKey;
     saveEnvFocusParents();
+    recordFocusHistory(before);
     applyNestedMembership(payload.kind, payload.id, targetKind, targetId);
     message(`Nested ${payload.label || payload.kind} one level deeper.`);
   });
@@ -5115,7 +5161,6 @@ function focusEnvironmentGroupAll(group) {
     children.prepend(caption);
     attachFocusChildren(li, node, children);
   }
-  makeGraftDropTarget(node, group.id);
   return { li, node };
 }
 
@@ -5247,6 +5292,16 @@ function environmentLensRoot() {
     const entries = state.groups
       .map((group) => ({ id: group.id, node: focusEnvironmentGroupAll(group)?.li }))
       .filter((entry) => entry.node);
+    const assignedAssetGroups = new Set(state.groups.flatMap((group) => group.asset_group_ids || []));
+    for (const assetGroup of state.assetGroups.filter((group) => !assignedAssetGroups.has(group.id))) {
+      const node = focusEnvironmentAssetGroup(assetGroup)?.li;
+      if (node) entries.push({ id: `assetgroup:${assetGroup.id}`, node });
+    }
+    const assignedCredentialGroups = new Set(state.groups.flatMap((group) => group.credential_group_ids || []));
+    for (const credentialGroup of state.credentialGroups.filter((group) => !assignedCredentialGroups.has(group.id))) {
+      const node = focusEnvironmentCredentialGroup(credentialGroup)?.li;
+      if (node) entries.push({ id: `credentialgroup:${credentialGroup.id}`, node });
+    }
     return { entries, scope: "focus:environment:all" };
   }
   if (environmentLens === "agents") {
@@ -7782,6 +7837,35 @@ el("group-form").addEventListener("submit", async (event) => {
   }
 });
 
+el("graft-new").addEventListener("click", async () => {
+  const name = window.prompt("Name this graft");
+  if (name === null) return;
+  const trimmed = name.trim();
+  if (!trimmed) {
+    message("A graft needs a name.", "error");
+    return;
+  }
+  try {
+    await api("/api/groups", {
+      method: "POST",
+      body: JSON.stringify({
+        name: trimmed,
+        high_risk: false,
+        can_unlock: false,
+        access_mode: "inherit",
+        item_ids: [],
+        credential_group_ids: [],
+        agent_ids: [],
+        asset_ids: [],
+        asset_group_ids: [],
+      }),
+    });
+    await loadManagement();
+    message("Graft added. Drag inventory into it.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
 el("group-new").addEventListener("click", () => {
   resetGroupForm();
   message("");
@@ -7808,6 +7892,9 @@ if (showRemoved) {
     renderEnvironment();
   });
 }
+el("graft-undo").addEventListener("click", undoGraftHierarchy);
+el("graft-redo").addEventListener("click", redoGraftHierarchy);
+updateGraftHistoryButtons();
 el("env-tree-edit").addEventListener("click", () => {
   const selected = state.selectedEnvironment;
   if (selected?.kind === "group") beginGroupEdit(selected.id, el("env-tree-edit"));

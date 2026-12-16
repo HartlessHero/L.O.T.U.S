@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.31.22 — 2026-12-16
+
+- Ungrouped asset groups and credential groups now appear at the top level of the canvas, so any group can be dragged into an access group.
+- Dropping a group on another group nests it one level deeper regardless of the target’s current tab position.
+- Added Undo and Redo controls for Graft hierarchy changes.
+
+## 0.31.21 — 2026-12-16
+
+- Added **+ New Graft** to the inventory rail; it asks for a name and creates an empty graft ready for drops.
+- Removed the “Drag onto a group” heading and made **INVENTORY** match the Inheritance tree heading.
+- Each top-level graft is now a separated, boxed section like the settings groups, so Admin Group and Unlock read as distinct containers.
+
 ## 0.31.20 — 2026-12-16
 
 - Nesting a credential or credential group under an asset now writes the asset link; nesting an asset under an asset group or a credential under a credential group writes that membership; nesting under an access group adds the item to the group. The tab hierarchy is no longer purely visual for those cases.
