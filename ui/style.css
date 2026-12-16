@@ -910,15 +910,15 @@ body.sheet-open { overflow: hidden; }
   background: rgba(147, 169, 183, 0.035);
   border-radius: 0 8px 8px 0;
 }
-#env-focus-tree > ul > li.env-focus-item.env-focus-group {
+.env-focus-tree > ul > li.env-focus-item:is(.env-focus-group, .env-focus-assetgroup, .env-focus-credentialgroup) {
   margin: 0 0 0.85rem;
   padding: 0.6rem 0.65rem 0.7rem;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: #0f1c25;
 }
-#env-focus-tree > ul > li.env-focus-item.env-focus-group:last-child { margin-bottom: 0; }
-#env-focus-tree > ul > li.env-focus-item.env-focus-group::before { display: none; }
+.env-focus-tree > ul > li.env-focus-item:is(.env-focus-group, .env-focus-assetgroup, .env-focus-credentialgroup):last-child { margin-bottom: 0; }
+.env-focus-tree > ul > li.env-focus-item:is(.env-focus-group, .env-focus-assetgroup, .env-focus-credentialgroup)::before { display: none; }
 .env-focus-group-caption {
   list-style: none;
   margin: 0.1rem 0 0.25rem;

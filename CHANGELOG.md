@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.24 — 2026-12-16
+
+- Applied the boxed top-level section treatment from Graft to credential, asset, and access groups in the Credentials, Assets, and Agents trees.
+
 ## 0.31.23 — 2026-12-16
 
 - Removed **Show removed** and the removed-item filter from the inventory rail. The rail always lists the full inventory; removal still hides the item from the canvas.
