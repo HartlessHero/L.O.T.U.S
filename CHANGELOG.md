@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.17 — 2026-12-16
+
+- Restored the layers glyph for group rows; the paired-robot, server-stack and key-ring experiments are gone.
+- The 30-second status poll no longer reloads the management data, so Graft no longer collapses while it is being used. Expanded groups stay expanded across action-driven reloads.
+- Dragging a credential or credential group onto an asset or asset group now creates the credential-to-target link and reloads it in place, rather than doing nothing.
+
 ## 0.31.16 — 2026-12-16
 
 - Removed the top-level group creation actions. Groups are created from the items they contain.

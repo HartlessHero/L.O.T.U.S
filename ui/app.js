@@ -28,6 +28,7 @@ const state = {
   selectedAsset: null,
   hiddenGraft: new Set(),
   showRemovedGraft: false,
+  expandedGraftGroups: new Set(),
   status: null,
 };
 
@@ -382,8 +383,9 @@ function renderAccessLabel() {
       : `Network · ${window.location.host}`;
 }
 
-async function refreshStatus() {
+async function refreshStatus({ full = true } = {}) {
   const status = await api("/api/status");
+  const previous = state.status;
   state.status = status;
   if (status.locked) {
     state.csrf = status.login_csrf;
@@ -422,7 +424,8 @@ async function refreshStatus() {
     el("unlock-hint").textContent =
       "The vault is locked. Nothing is served until it is unlocked.";
   }
-  if (status.initialized && !status.locked && !needsSession) {
+  if (status.initialized && !status.locked && !needsSession
+    && (full || !previous || previous.locked || !previous.initialized)) {
     await loadItems();
     await loadManagement();
     await loadTlsStatus();
@@ -3315,7 +3318,6 @@ function renderAgentSheet(agentId) {
 }
 
 function graftTypeCategory(kind) {
-  if (kind === "group") return "agent";
   if (kind === "agent" || kind === "agents") return "agent";
   if (kind === "asset" || kind === "assetgroup" || kind === "assets" || kind === "host") return "asset";
   if (kind === "credential" || kind === "credentialgroup" || kind === "credentials" || kind === "direct") return "credential";
@@ -3324,14 +3326,8 @@ function graftTypeCategory(kind) {
 
 function graftTypeIconSvg(kind) {
   const category = graftTypeCategory(kind);
-  if (kind === "credentialgroup") {
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><path d="M10.6 6.8 6 11.4V16h2.3l4.3-4.3"/><path d="M13.4 6.8 18 11.4V16h-2.3l-4.3-4.3"/></svg>';
-  }
-  if (kind === "assetgroup") {
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="5" rx="1.5"/><rect x="4" y="10" width="16" height="5" rx="1.5"/><rect x="4" y="16" width="16" height="4" rx="1.5"/><path d="M7 6.5h.01M7 12.5h.01"/></svg>';
-  }
-  if (kind === "group" || kind === "agents") {
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="7" height="8" rx="2"/><rect x="14" y="8" width="7" height="8" rx="2"/><path d="M6.5 5v3M17.5 5v3"/><circle cx="5.8" cy="11.5" r=".7"/><circle cx="7.8" cy="11.5" r=".7"/><circle cx="16.8" cy="11.5" r=".7"/><circle cx="18.8" cy="11.5" r=".7"/><path d="M5.5 14h2M15.5 14h2"/></svg>';
+  if (kind === "credentialgroup" || kind === "assetgroup" || kind === "group" || kind === "agents") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg>';
   }
   if (category === "agent") {
     return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 17h6"/></svg>';
@@ -3550,6 +3546,55 @@ function makeLikeItemDropTarget(node, kind, id) {
     createLikeItemGroup(kind, id, payload.id)
       .catch((error) => message(error.message, "error"));
   });
+}
+
+function makeCredentialAssetDropTarget(node, kind, id) {
+  if (!["asset", "assetgroup"].includes(kind)) return;
+  const accepts = (event) => (event.dataTransfer?.types || []).includes("application/x-lotus-graft-member")
+    || (event.dataTransfer?.types || []).includes("text/plain");
+  node.addEventListener("dragover", (event) => {
+    if (!accepts(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "link";
+    node.classList.add("drop-over");
+  });
+  node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
+  node.addEventListener("drop", (event) => {
+    const payload = graftDragPayload(event);
+    if (!payload || !["credential", "credentialgroup"].includes(payload.kind)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    node.classList.remove("drop-over");
+    linkCredentialToAsset(payload, kind, id).catch((error) => message(error.message, "error"));
+  });
+}
+
+async function linkCredentialToAsset(payload, targetKind, targetId) {
+  const itemIds = payload.kind === "credentialgroup"
+    ? (credentialGroupById(payload.id)?.item_ids || [])
+    : [payload.id];
+  if (!itemIds.length) return;
+  let linked = 0;
+  for (const itemId of itemIds) {
+    const current = await api(`/api/items/${itemId}/assets`);
+    const assetIds = new Set(current.asset_ids || []);
+    const assetGroupIds = new Set(current.asset_group_ids || []);
+    const target = targetKind === "asset" ? assetIds : assetGroupIds;
+    if (target.has(targetId)) continue;
+    target.add(targetId);
+    await api(`/api/items/${itemId}/assets`, {
+      method: "POST",
+      body: JSON.stringify({
+        asset_ids: [...assetIds],
+        asset_group_ids: [...assetGroupIds],
+      }),
+    });
+    linked += 1;
+  }
+  await loadManagement();
+  message(linked
+    ? `Linked ${linked} credential${linked === 1 ? "" : "s"} to ${targetKind === "asset" ? "that asset" : "that asset group"}.`
+    : "Those credentials are already linked.");
 }
 
 function makeGraftDropTarget(node, groupId) {
@@ -3993,12 +4038,14 @@ function focusBranchStartsClosed(li) {
 function expandFocusTree(container) {
   for (const list of container.querySelectorAll("ul")) {
     const branch = list.parentElement && list.parentElement.closest("li.env-focus-item");
-    list.hidden = Boolean(branch && focusBranchStartsClosed(branch));
+    const expanded = branch && state.expandedGraftGroups.has(focusNodeKey(branch.dataset.kind, branch.dataset.nodeId));
+    list.hidden = Boolean(branch && focusBranchStartsClosed(branch) && !expanded);
   }
   for (const caret of container.querySelectorAll(".env-focus-caret")) {
     if (caret.classList.contains("empty")) continue;
     const branch = caret.closest("li.env-focus-item");
-    const closed = Boolean(branch && focusBranchStartsClosed(branch));
+    const expanded = branch && state.expandedGraftGroups.has(focusNodeKey(branch.dataset.kind, branch.dataset.nodeId));
+    const closed = Boolean(branch && focusBranchStartsClosed(branch) && !expanded);
     caret.textContent = closed ? "▸" : "▾";
     caret.setAttribute("aria-label", closed ? "Expand branch" : "Collapse branch");
   }
@@ -4009,7 +4056,8 @@ function attachFocusChildren(li, node, children) {
   const caret = node.querySelector(".env-focus-caret");
   if (!caret) return;
   caret.classList.remove("empty");
-  const startsClosed = focusBranchStartsClosed(li);
+  const key = focusNodeKey(li.dataset.kind, li.dataset.nodeId);
+  const startsClosed = focusBranchStartsClosed(li) && !state.expandedGraftGroups.has(key);
   children.hidden = startsClosed;
   caret.textContent = startsClosed ? "▸" : "▾";
   caret.setAttribute("aria-label", startsClosed ? "Expand branch" : "Collapse branch");
@@ -4017,6 +4065,10 @@ function attachFocusChildren(li, node, children) {
     event.stopPropagation();
     const hidden = children.hidden;
     children.hidden = !hidden;
+    if (focusBranchStartsClosed(li)) {
+      if (hidden) state.expandedGraftGroups.add(key);
+      else state.expandedGraftGroups.delete(key);
+    }
     caret.textContent = hidden ? "▾" : "▸";
     caret.setAttribute("aria-label", hidden ? "Collapse branch" : "Expand branch");
   });
@@ -4140,6 +4192,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
 
   node.append(caret, mark, main, tools);
   makeLikeItemDropTarget(node, kind, id);
+  makeCredentialAssetDropTarget(node, kind, id);
   const select = options.selection === "agent"
     ? (nextKind, nextId) => setAgentFocusSelection(nextKind, nextId)
     : (nextKind, nextId) => setFocusSelection(nextKind, nextId);
@@ -7818,5 +7871,5 @@ activateTab("environment");
 refreshStatus().catch((error) => message(error.message));
 
 window.setInterval(() => {
-  refreshStatus().catch(() => {});
+  refreshStatus({ full: false }).catch(() => {});
 }, 30_000);
