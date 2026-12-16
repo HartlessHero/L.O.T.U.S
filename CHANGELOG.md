@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.37 — 2026-12-16
+
+- Render assigned asset and credential groups in the graft tree even when the group is empty, so a successful nested drop is visible immediately.
+
 ## 0.31.36 — 2026-12-16
 
 - Added the missing **Agents** subsection heading in the graft inventory, matching the Assets and Credentials inventory formatting.

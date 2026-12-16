@@ -5123,10 +5123,20 @@ function credentialGroupsForItems(items) {
     .filter((entry) => entry.members.length > 0);
 }
 
-function appendEnvironmentAssetGroups(parent, assets, key) {
+function appendEnvironmentAssetGroups(parent, assets, key, assignedAssetGroupIds = []) {
   const visibleAssets = assets.filter((asset) => graftVisible("asset", asset.id));
   const groups = assetGroupsForAssets(visibleAssets)
     .filter((entry) => graftVisible("assetgroup", entry.assetGroup.id));
+  const seen = new Set(groups.map((entry) => entry.assetGroup.id));
+  for (const assetGroupId of assignedAssetGroupIds) {
+    const assetGroup = assetGroupById(assetGroupId);
+    if (!assetGroup || seen.has(assetGroupId) || !graftVisible("assetgroup", assetGroup.id)) continue;
+    const members = assetGroup.asset_ids
+      .map((id) => assetById(id))
+      .filter((asset) => asset && graftVisible("asset", asset.id));
+    groups.push({ assetGroup, members });
+    seen.add(assetGroup.id);
+  }
   const grouped = new Set(groups.flatMap((entry) => entry.members.map((asset) => asset.id)));
   for (const { assetGroup, members } of groups) {
     const branch = focusNode(
@@ -5164,10 +5174,20 @@ function appendEnvironmentAssetGroups(parent, assets, key) {
   }
 }
 
-function appendEnvironmentCredentials(parent, items, key) {
+function appendEnvironmentCredentials(parent, items, key, assignedCredentialGroupIds = []) {
   const visibleItems = items.filter((item) => graftVisible("credential", item.id));
   const groups = credentialGroupsForItems(visibleItems)
     .filter((entry) => graftVisible("credentialgroup", entry.credentialGroup.id));
+  const seen = new Set(groups.map((entry) => entry.credentialGroup.id));
+  for (const credentialGroupId of assignedCredentialGroupIds) {
+    const credentialGroup = credentialGroupById(credentialGroupId);
+    if (!credentialGroup || seen.has(credentialGroupId) || !graftVisible("credentialgroup", credentialGroup.id)) continue;
+    const members = credentialGroup.item_ids
+      .map((id) => itemById(id))
+      .filter((item) => item && graftVisible("credential", item.id));
+    groups.push({ credentialGroup, members });
+    seen.add(credentialGroup.id);
+  }
   const grouped = new Set(groups.flatMap((entry) => entry.members.map((item) => item.id)));
   for (const { credentialGroup, members } of groups) {
     const branch = focusNode(
@@ -5266,8 +5286,8 @@ function focusEnvironmentGroupAll(group) {
     attachFocusChildren(branch.li, branch.node, list);
     children.append(branch.li);
   }
-  appendEnvironmentAssetGroups(children, assets, `group:${group.id}`);
-  appendEnvironmentCredentials(children, items, `group:${group.id}`);
+  appendEnvironmentAssetGroups(children, assets, `group:${group.id}`, group.asset_group_ids || []);
+  appendEnvironmentCredentials(children, items, `group:${group.id}`, group.credential_group_ids || []);
   if (children.children.length) {
     const caption = document.createElement("li");
     caption.className = "env-focus-group-caption";
