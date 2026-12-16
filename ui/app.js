@@ -1531,6 +1531,7 @@ function syncAssetFields() {
   el("asset-address").placeholder = kind === "network"
     ? "192.168.2.0/24 or 192.168.2.10"
     : "radarr.home or *.home";
+  el("asset-private-field").hidden = kind !== "domain";
   el("asset-hint").textContent = kind === "network"
     ? "An IP or subnet authorizes any IP and any port inside it for aligned credentials."
     : "A domain authorizes that name on any port. Use *.example.com to include subdomains.";
@@ -1744,6 +1745,7 @@ function resetAssetForm() {
   el("asset-form").reset();
   el("asset-kind").value = "network";
   el("asset-port").value = "0";
+  el("asset-allow-private").checked = false;
   el("asset-form-title").textContent = "Add asset";
   el("asset-submit").textContent = "Add asset";
   if (el("asset-delete")) el("asset-delete").hidden = true;
@@ -1775,6 +1777,7 @@ function beginAssetEdit(id) {
   el("asset-kind").value = kind;
   el("asset-address").value = address;
   el("asset-port").value = String(asset.port || 0);
+  el("asset-allow-private").checked = Boolean(asset.allow_private);
   el("asset-notes").value = asset.notes || "";
   el("asset-form-title").textContent = "Edit asset";
   el("asset-submit").textContent = "Save asset";
@@ -6804,6 +6807,7 @@ el("asset-form").addEventListener("submit", async (event) => {
     kind: el("asset-kind").value,
     address: el("asset-address").value,
     port: el("asset-kind").value === "host" ? port : 0,
+    allow_private: el("asset-kind").value === "domain" && el("asset-allow-private").checked,
     notes: el("asset-notes").value || null,
   };
   try {

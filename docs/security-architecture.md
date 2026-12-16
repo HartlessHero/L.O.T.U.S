@@ -311,8 +311,9 @@ A domain asset pins the name (or wildcard subtree); a network asset lets the age
 and port inside it. Both proxy and Brokered SSH resolve a domain once, immediately before the
 connection. Every answer must be a unicast address: loopback, unspecified, link-local (including
 `169.254.169.254`), multicast and broadcast answers are refused, and one bad answer rejects the
-whole set. Private and ULA space stays reachable for homelab domains; it is not blocked by this
-rule. The proxy pins the validated addresses in its HTTP client, and the executor connects to the
+whole set. Private, CGNAT and ULA space is refused unless the asset's `allow_private` flag is set;
+new domain assets default to false, while assets created before schema 15 migrate with the flag set
+so existing homelab targets keep working. The proxy pins the validated addresses in its HTTP client, and the executor connects to the
 pinned literal IP with `HostKeyAlias` preserving the authorized name for `known_hosts`. The credential supplies
 the username and authentication kind. Command arguments are data after the destination: the daemon
 does not match them against an allowlist and does not reject shell metacharacters, because the

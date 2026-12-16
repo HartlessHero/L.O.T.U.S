@@ -2266,6 +2266,8 @@ struct AssetRequest {
     #[serde(default)]
     port: u16,
     #[serde(default)]
+    allow_private: bool,
+    #[serde(default)]
     notes: Option<String>,
 }
 
@@ -3136,12 +3138,13 @@ async fn create_asset(
     inner.last_activity = Instant::now();
     let asset = inner
         .store
-        .create_asset(
+        .create_asset_with_private(
             &request.name,
             kind,
             &request.address,
             request.port,
             request.notes.as_deref(),
+            request.allow_private,
         )
         .map_err(asset_store_error)?;
     audit_optional(
@@ -3168,13 +3171,14 @@ async fn update_asset(
     inner.last_activity = Instant::now();
     let asset = inner
         .store
-        .update_asset(
+        .update_asset_with_private(
             &id,
             &request.name,
             kind,
             &request.address,
             request.port,
             request.notes.as_deref(),
+            request.allow_private,
         )
         .map_err(asset_store_error)?;
     audit_optional(
@@ -5971,6 +5975,7 @@ struct PreparedExec {
     asset_id: String,
     host: String,
     host_key_alias: Option<String>,
+    allow_private: bool,
     port: u16,
     user: String,
     command: Vec<String>,
@@ -5990,7 +5995,7 @@ async fn agent_exec(
     let (host, host_key_alias) = if prepared.host.parse::<IpAddr>().is_ok() {
         (prepared.host.clone(), prepared.host_key_alias.clone())
     } else {
-        match resolve_pinned_host(&prepared.host, prepared.port).await {
+        match resolve_pinned_host(&prepared.host, prepared.port, prepared.allow_private).await {
             Ok(addresses) => {
                 let address = addresses
                     .first()
@@ -6078,8 +6083,23 @@ fn domain_scope_matches(scope: &str, host: &str) -> bool {
 /// Private and ULA space stays reachable for homelab domains; loopback,
 /// unspecified, link-local (including the cloud metadata address), multicast
 /// and broadcast answers are never valid broker destinations.
-fn resolved_address_allowed(address: IpAddr) -> bool {
+fn address_is_private(address: IpAddr) -> bool {
     match address {
+        IpAddr::V4(address) => {
+            address.is_private()
+                || (address.octets()[0] == 100 && (64..128).contains(&address.octets()[1]))
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4() {
+                return address_is_private(IpAddr::V4(mapped));
+            }
+            address.is_unique_local()
+        }
+    }
+}
+
+fn resolved_address_allowed(address: IpAddr, allow_private: bool) -> bool {
+    let allowed = match address {
         IpAddr::V4(address) => {
             !address.is_unspecified()
                 && !address.is_loopback()
@@ -6090,14 +6110,15 @@ fn resolved_address_allowed(address: IpAddr) -> bool {
         }
         IpAddr::V6(address) => {
             if let Some(mapped) = address.to_ipv4() {
-                return resolved_address_allowed(IpAddr::V4(mapped));
+                return resolved_address_allowed(IpAddr::V4(mapped), allow_private);
             }
             !address.is_unspecified()
                 && !address.is_loopback()
                 && !address.is_multicast()
                 && !address.is_unicast_link_local()
         }
-    }
+    };
+    allowed && (allow_private || !address_is_private(address))
 }
 
 #[derive(Debug)]
@@ -6109,14 +6130,18 @@ enum ResolveError {
 /// Resolve once, validate every answer, and return the pinned socket
 /// addresses. Rejecting the whole answer set avoids a round-robin bypass where
 /// one private answer survives alongside a public one.
-async fn resolve_pinned_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, ResolveError> {
+async fn resolve_pinned_host(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, ResolveError> {
     let addresses = tokio::time::timeout(Duration::from_secs(5), lookup_host((host, port)))
         .await
         .map_err(|_| ResolveError::Lookup)?
         .map_err(|_| ResolveError::Lookup)?;
     let mut pinned = Vec::new();
     for address in addresses {
-        if !resolved_address_allowed(address.ip()) {
+        if !resolved_address_allowed(address.ip(), allow_private) {
             return Err(ResolveError::Blocked);
         }
         pinned.push(address);
@@ -6276,7 +6301,7 @@ fn prepare_agent_exec(
         .store
         .get_asset(&asset_id)
         .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
-    let (target, port, host_key_alias) = match asset.kind {
+    let (target, port, host_key_alias, allow_private) = match asset.kind {
         AssetKind::Host => {
             let target = request.target.trim();
             if !target.is_empty() && target != asset.address {
@@ -6301,7 +6326,7 @@ fn prepare_agent_exec(
                 )?;
                 return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
             }
-            (asset.address.clone(), asset.port, None)
+            (asset.address.clone(), asset.port, None, asset.allow_private)
         }
         AssetKind::Network => {
             let target = request.target.trim();
@@ -6317,7 +6342,7 @@ fn prepare_agent_exec(
                 return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
             }
             let port = if request.port == 0 { 22 } else { request.port };
-            (target.to_owned(), port, None)
+            (target.to_owned(), port, None, false)
         }
         AssetKind::Domain => {
             let target = if request.target.trim().is_empty() {
@@ -6337,7 +6362,12 @@ fn prepare_agent_exec(
                 return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
             }
             let port = if request.port == 0 { 22 } else { request.port };
-            (target.to_owned(), port, Some(target.to_owned()))
+            (
+                target.to_owned(),
+                port,
+                Some(target.to_owned()),
+                asset.allow_private,
+            )
         }
         _ => {
             audit_agent(
@@ -6439,6 +6469,7 @@ fn prepare_agent_exec(
         asset_id,
         host: target,
         host_key_alias,
+        allow_private,
         port,
         user,
         command: request.command,
@@ -6609,7 +6640,7 @@ async fn agent_proxy(
 ) -> Result<Response, ApiError> {
     let signed: SignedProxyRequest = serde_json::from_value(value)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad request"))?;
-    let (agent_id, grant_id, item_id, authority, method, mut url, auth_plan, body) = {
+    let (agent_id, grant_id, item_id, authority, allow_private, method, mut url, auth_plan, body) = {
         let mut inner = state.lock_inner();
         maybe_autolock(&mut inner);
         if inner.vault.is_none() {
@@ -6775,6 +6806,7 @@ async fn agent_proxy(
             return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
         }
         let host = url.host_str().unwrap_or_default();
+        let mut allow_private = false;
         let authority = match url.port() {
             Some(port) => format!("{host}:{port}"),
             None => host.to_owned(),
@@ -6799,6 +6831,7 @@ async fn agent_proxy(
                 .store
                 .get_asset(asset_id)
                 .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+            allow_private = asset.allow_private;
             match asset.kind {
                 AssetKind::Network => {
                     if !network_allows_host(&asset.address, host) {
@@ -7034,6 +7067,7 @@ async fn agent_proxy(
             grant.id.clone(),
             item_id.to_hex(),
             authority,
+            allow_private,
             method,
             url,
             auth_plan,
@@ -7054,7 +7088,7 @@ async fn agent_proxy(
         let port = url
             .port_or_known_default()
             .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "bad url"))?;
-        match resolve_pinned_host(&host, port).await {
+        match resolve_pinned_host(&host, port, allow_private).await {
             Ok(addresses) => Some((host, addresses)),
             Err(ResolveError::Blocked) => {
                 let mut inner = state.lock_inner();
@@ -7755,6 +7789,7 @@ mod tests {
             kind,
             address: address.into(),
             port,
+            allow_private: false,
             notes: None,
             created_at: String::new(),
             updated_at: String::new(),
@@ -7815,7 +7850,7 @@ mod tests {
     fn resolved_destinations_reject_local_metadata_and_multicast() {
         for allowed in ["192.168.2.10", "10.0.0.5", "100.64.0.1", "2606:4700::1111"] {
             assert!(
-                resolved_address_allowed(allowed.parse().expect("ip")),
+                resolved_address_allowed(allowed.parse().expect("ip"), true),
                 "{allowed} should remain reachable"
             );
         }
@@ -7832,15 +7867,27 @@ mod tests {
             "::ffff:127.0.0.1",
         ] {
             assert!(
-                !resolved_address_allowed(blocked.parse().expect("ip")),
+                !resolved_address_allowed(blocked.parse().expect("ip"), true),
                 "{blocked} must not be a broker destination"
             );
         }
+        for private in ["192.168.2.10", "10.0.0.5", "100.64.0.1", "fd00::1"] {
+            assert!(
+                !resolved_address_allowed(private.parse().expect("ip"), false),
+                "{private} must require allow_private"
+            );
+        }
+        assert!(resolved_address_allowed(
+            "8.8.8.8".parse().expect("ip"),
+            false
+        ));
     }
 
     #[tokio::test]
     async fn loopback_domain_resolution_is_refused() {
-        let result = resolve_pinned_host("localhost", 80).await;
+        let result = resolve_pinned_host("localhost", 80, false).await;
+        assert!(matches!(result, Err(ResolveError::Blocked)));
+        let result = resolve_pinned_host("localhost", 80, true).await;
         assert!(matches!(result, Err(ResolveError::Blocked)));
     }
 

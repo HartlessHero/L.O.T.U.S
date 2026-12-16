@@ -27,7 +27,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "14";
+const SCHEMA_VERSION: &str = "15";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -134,6 +134,7 @@ pub struct Asset {
     pub kind: AssetKind,
     pub address: String,
     pub port: u16,
+    pub allow_private: bool,
     pub notes: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -438,9 +439,10 @@ CREATE TABLE IF NOT EXISTS assets (
     id         TEXT PRIMARY KEY,
     name       TEXT NOT NULL,
     kind       TEXT NOT NULL,
-    address    TEXT NOT NULL,
-    port       INTEGER NOT NULL DEFAULT 0,
-    notes      TEXT,
+    address       TEXT NOT NULL,
+    port          INTEGER NOT NULL DEFAULT 0,
+    allow_private INTEGER NOT NULL DEFAULT 0,
+    notes         TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(kind, address, port)
@@ -991,11 +993,15 @@ impl Store {
         )?;
         conn.execute_batch(SCHEMA)?;
         ensure_v14_columns(&conn)?;
+        ensure_v15_columns(&conn)?;
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "14" => {}
+                "15" => {}
+                "14" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "13" => {
                     ensure_v14_columns(&conn)?;
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
@@ -2338,6 +2344,18 @@ impl Store {
         port: u16,
         notes: Option<&str>,
     ) -> Result<Asset, StoreError> {
+        self.create_asset_with_private(name, kind, address, port, notes, false)
+    }
+
+    pub fn create_asset_with_private(
+        &self,
+        name: &str,
+        kind: AssetKind,
+        address: &str,
+        port: u16,
+        notes: Option<&str>,
+        allow_private: bool,
+    ) -> Result<Asset, StoreError> {
         let (address, port) = normalize_asset(&kind, address, port)?;
         let name = valid_asset_name(name)?;
         let notes = notes.map(str::trim).filter(|notes| !notes.is_empty());
@@ -2345,14 +2363,15 @@ impl Store {
         let now = now_rfc3339()?;
         self.conn
             .execute(
-                "INSERT INTO assets (id, name, kind, address, port, notes, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                "INSERT INTO assets (id, name, kind, address, port, allow_private, notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
                 params![
                     id,
                     name,
                     kind.as_str(),
                     address,
                     i64::from(port),
+                    i64::from(allow_private),
                     notes,
                     now
                 ],
@@ -2370,6 +2389,21 @@ impl Store {
         port: u16,
         notes: Option<&str>,
     ) -> Result<Asset, StoreError> {
+        let current = self.get_asset(id)?;
+        self.update_asset_with_private(id, name, kind, address, port, notes, current.allow_private)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_asset_with_private(
+        &self,
+        id: &str,
+        name: &str,
+        kind: AssetKind,
+        address: &str,
+        port: u16,
+        notes: Option<&str>,
+        allow_private: bool,
+    ) -> Result<Asset, StoreError> {
         let (address, port) = normalize_asset(&kind, address, port)?;
         let name = valid_asset_name(name)?;
         let notes = notes.map(str::trim).filter(|notes| !notes.is_empty());
@@ -2378,13 +2412,14 @@ impl Store {
             .conn
             .execute(
                 "UPDATE assets SET name = ?1, kind = ?2, address = ?3, port = ?4,
-                 notes = ?5, updated_at = ?6 WHERE id = ?7",
+                 notes = ?5, allow_private = ?6, updated_at = ?7 WHERE id = ?8",
                 params![
                     name,
                     kind.as_str(),
                     address,
                     i64::from(port),
                     notes,
+                    i64::from(allow_private),
                     now,
                     id
                 ],
@@ -2398,7 +2433,7 @@ impl Store {
 
     pub fn list_assets(&self) -> Result<Vec<Asset>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, name, kind, address, port, notes, created_at, updated_at
+            "SELECT id, name, kind, address, port, allow_private, notes, created_at, updated_at
              FROM assets ORDER BY kind, name COLLATE NOCASE, id",
         )?;
         let rows = statement.query_map([], asset_from_row)?;
@@ -2409,7 +2444,7 @@ impl Store {
     pub fn get_asset(&self, id: &str) -> Result<Asset, StoreError> {
         self.conn
             .query_row(
-                "SELECT id, name, kind, address, port, notes, created_at, updated_at
+                "SELECT id, name, kind, address, port, allow_private, notes, created_at, updated_at
                  FROM assets WHERE id = ?1",
                 params![id],
                 asset_from_row,
@@ -4243,9 +4278,10 @@ fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         kind,
         address: row.get(3)?,
         port,
-        notes: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
+        allow_private: row.get::<_, i64>(5)? != 0,
+        notes: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
     })
 }
 
@@ -4256,6 +4292,19 @@ fn asset_error(error: rusqlite::Error) -> StoreError {
         return StoreError::AssetExists;
     }
     StoreError::Sqlite(error)
+}
+
+fn ensure_v15_columns(conn: &Connection) -> Result<(), StoreError> {
+    if !column_exists(conn, "assets", "allow_private")? {
+        conn.execute(
+            "ALTER TABLE assets ADD COLUMN allow_private INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        // Preserve existing domain/host behavior: assets created before the
+        // flag existed may intentionally point at RFC1918 or ULA space.
+        conn.execute("UPDATE assets SET allow_private = 1", [])?;
+    }
+    Ok(())
 }
 
 fn ensure_v14_columns(conn: &Connection) -> Result<(), StoreError> {
@@ -4709,6 +4758,78 @@ mod tests {
     }
 
     #[test]
+    fn existing_assets_migrate_with_private_targets_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;
+                 INSERT INTO meta (key, value) VALUES ('schema_version', X'3134');
+                 CREATE TABLE assets (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     address TEXT NOT NULL,
+                     port INTEGER NOT NULL DEFAULT 0,
+                     notes TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     UNIQUE(kind, address, port)
+                 ) STRICT;
+                 INSERT INTO assets
+                     (id, name, kind, address, port, notes, created_at, updated_at)
+                 VALUES
+                     ('legacy-asset', 'Homelab', 'domain', '*.home', 0, NULL,
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed");
+        }
+        let store = Store::open(&path).expect("migrate");
+        assert_eq!(
+            meta_get(&store.conn, "schema_version")
+                .expect("version")
+                .expect("present"),
+            b"15"
+        );
+        assert!(
+            store
+                .get_asset("legacy-asset")
+                .expect("legacy asset")
+                .allow_private
+        );
+    }
+
+    #[test]
+    fn asset_private_targets_are_opt_in() {
+        let (store, _vault) = initialized();
+        let public = store
+            .create_asset("public domain", AssetKind::Domain, "example.com", 0, None)
+            .expect("public asset");
+        assert!(!public.allow_private);
+        let private = store
+            .create_asset_with_private("homelab", AssetKind::Domain, "*.home", 0, None, true)
+            .expect("private asset");
+        assert!(private.allow_private);
+        let updated = store
+            .update_asset(&private.id, "homelab", AssetKind::Domain, "*.home", 0, None)
+            .expect("preserve private flag");
+        assert!(updated.allow_private);
+        let cleared = store
+            .update_asset_with_private(
+                &private.id,
+                "homelab",
+                AssetKind::Domain,
+                "*.home",
+                0,
+                None,
+                false,
+            )
+            .expect("clear private flag");
+        assert!(!cleared.allow_private);
+    }
+
+    #[test]
     fn network_and_domain_asset_addresses_are_normalized() {
         let (store, _vault) = initialized();
         let single = store
@@ -4949,7 +5070,16 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"14");
+        assert_eq!(version, b"15");
+        let asset_private_column: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('assets') WHERE name = 'allow_private'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("allow_private column");
+        assert_eq!(asset_private_column, 1);
         assert!(store.list_agents().expect("agents").is_empty());
         let proposal_table: i64 = store
             .conn

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.29.0 — 2026-12-15
+
+- Add a per-asset `allow_private` flag (schema 15). New domain assets default to false; assets that existed before the migration keep the flag set so homelab RFC1918/ULA targets keep working.
+- Refuse RFC1918, CGNAT and ULA DNS answers unless the asset opts in. Loopback, link-local, multicast and broadcast answers are still refused even with the flag set.
+- Add **Allow private network addresses** to the asset form and preserve the flag when editing an asset.
+- Test the opt-in round trip and private-address policy.
+
 ## 0.28.0 — 2026-12-15
 
 - Resolve domain destinations once and pin the validated addresses for both proxy and Brokered SSH. One non-unicast answer rejects the whole resolution set.

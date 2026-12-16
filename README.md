@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.28.0, pre-release.** The suite contains 169 tests; formatting and
+**Status: v0.29.0, pre-release.** The suite contains 171 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -224,8 +224,9 @@ request only.
   authorized for the agent and credential. Automatic proxy routes are derived
   per request and never stored; `known_hosts` is pinned.
 - Domain destinations are resolved once at use and pinned. Loopback, link-local,
-  multicast and broadcast answers are refused, so a rebinding DNS answer cannot
-  turn an authorized domain into a local broker target.
+  multicast and broadcast answers are refused, and private/ULA answers require the
+  asset's **Allow private network addresses** flag, so a rebinding DNS answer cannot
+  turn an authorized public domain into a local broker target.
 - A disabled or revoked agent is refused by every agent route. Removing an
   agent from a group prevents future unlocks, but does not retroactively revoke
   an already-issued grant.
