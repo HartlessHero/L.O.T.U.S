@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.19 — 2026-12-16
+
+- Tab left and tab right now reparent rows in the canvas instead of only adding a visual margin, so the tree connector lines redraw with the nesting automatically.
+- Nested rows keep their hierarchy in this browser across refreshes and action-driven reloads; leaf rows grow a caret when they become parents.
+
 ## 0.31.18 — 2026-12-16
 
 - Removed the Graft canvas subtitle copy and moved **Show removed** into the inventory rail, so the canvas carries only the tree and totals.

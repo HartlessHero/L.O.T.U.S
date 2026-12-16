@@ -54,6 +54,8 @@ const ENV_FOCUS_ORDER_KEY = "lotus.environment.order.v1";
 let envFocusOrder = loadEnvFocusOrder();
 const ENV_FOCUS_INDENT_KEY = "lotus.environment.indent.v1";
 let envFocusIndent = loadEnvFocusIndent();
+const ENV_FOCUS_PARENT_KEY = "lotus.environment.parent.v1";
+let envFocusParents = loadEnvFocusParents();
 let envFocusDragging = null;
 const ENV_LENS_KEY = "lotus.environment.lens.v1";
 let environmentLens = loadEnvironmentLens();
@@ -108,19 +110,107 @@ function saveEnvFocusIndent() {
   }
 }
 
+function loadEnvFocusParents() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ENV_FOCUS_PARENT_KEY) || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveEnvFocusParents() {
+  try {
+    localStorage.setItem(ENV_FOCUS_PARENT_KEY, JSON.stringify(envFocusParents));
+  } catch {
+    // Storage can be disabled; hierarchy still works for this session.
+  }
+}
+
 function focusNodeKey(kind, id) {
   return `${kind}:${id}`;
 }
 
+function ensureFocusChildList(li) {
+  let list = li.querySelector(":scope > ul");
+  if (!list) {
+    list = document.createElement("ul");
+    list.className = "env-focus-children";
+    li.append(list);
+  } else {
+    list.classList.add("env-focus-children");
+  }
+  const caret = li.querySelector(":scope > .env-focus-node > .env-focus-caret");
+  if (caret) {
+    caret.classList.remove("empty");
+    caret.textContent = "▾";
+    caret.setAttribute("aria-label", "Collapse branch");
+    if (caret.dataset.branchWired !== "1") {
+      caret.dataset.branchWired = "1";
+      caret.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const open = list.hidden;
+        list.hidden = !open;
+        caret.textContent = open ? "▾" : "▸";
+        caret.setAttribute("aria-label", open ? "Collapse branch" : "Expand branch");
+      });
+    }
+  }
+  li.classList.add("env-focus-has-children");
+  return list;
+}
+
 function setFocusIndent(li, kind, id, delta) {
   const key = focusNodeKey(kind, id);
-  const current = Number(envFocusIndent[key] || 0);
-  const next = Math.max(0, Math.min(6, current + delta));
-  if (next) envFocusIndent[key] = next;
-  else delete envFocusIndent[key];
-  saveEnvFocusIndent();
-  li.style.setProperty("--env-indent", String(next));
-  message(next ? `Indent level ${next}.` : "Back to the root level.");
+  if (delta > 0) {
+    let parentLi = li.previousElementSibling;
+    while (parentLi && !parentLi.classList.contains("env-focus-item")) parentLi = parentLi.previousElementSibling;
+    if (!parentLi) {
+      message("There is no row above this one to nest it under.", "error");
+      return;
+    }
+    const parentKey = focusNodeKey(parentLi.dataset.kind, parentLi.dataset.nodeId);
+    if (parentKey === key || parentLi.contains(li) || li.contains(parentLi)) return;
+    ensureFocusChildList(parentLi).append(li);
+    envFocusParents[key] = parentKey;
+    saveEnvFocusParents();
+    message(`Nested ${li.dataset.label || "item"} under ${parentLi.dataset.label || "the row above"}.`);
+    return;
+  }
+  const parentLi = li.parentElement.closest("li.env-focus-item");
+  if (!parentLi) {
+    message("Already at the top level.");
+    return;
+  }
+  const parentList = parentLi.parentElement;
+  parentList.insertBefore(li, parentLi.nextSibling);
+  delete envFocusParents[key];
+  saveEnvFocusParents();
+  if (!parentLi.querySelector(":scope > ul.env-focus-children li")) {
+    parentLi.querySelector(":scope > ul.env-focus-children")?.remove();
+    const caret = parentLi.querySelector(":scope > .env-focus-node > .env-focus-caret");
+    if (caret) {
+      caret.textContent = "";
+      caret.classList.add("empty");
+      caret.dataset.branchWired = "";
+    }
+    parentLi.classList.remove("env-focus-has-children");
+  }
+  message(`Moved ${li.dataset.label || "item"} out one level.`);
+}
+
+function applyFocusHierarchy(container) {
+  const nodes = new Map();
+  for (const li of container.querySelectorAll("li.env-focus-item")) {
+    nodes.set(focusNodeKey(li.dataset.kind, li.dataset.nodeId), li);
+  }
+  for (const [key, parentKey] of Object.entries(envFocusParents)) {
+    const li = nodes.get(key);
+    const parentLi = nodes.get(parentKey);
+    if (!li || !parentLi || li === parentLi) continue;
+    if (parentLi.contains(li) || li.contains(parentLi)) continue;
+    ensureFocusChildList(parentLi).append(li);
+  }
 }
 
 const el = (id) => document.getElementById(id);
@@ -4072,6 +4162,7 @@ function attachFocusChildren(li, node, children) {
     caret.textContent = hidden ? "▾" : "▸";
     caret.setAttribute("aria-label", hidden ? "Collapse branch" : "Expand branch");
   });
+  caret.dataset.branchWired = "1";
 }
 
 function focusToolButton(className, title, ariaLabel, svg) {
@@ -4090,7 +4181,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   li.dataset.kind = kind;
   li.dataset.nodeId = id;
   li.dataset.label = title;
-  li.style.setProperty("--env-indent", String(Number(envFocusIndent[focusNodeKey(kind, id)] || 0)));
+  li.style.setProperty("--env-indent", "0");
 
   const node = document.createElement("div");
   node.className = "env-focus-node";
@@ -5144,6 +5235,7 @@ function renderEnvironmentFocus() {
     .forEach((entry) => top.append(entry.node));
   container.textContent = "";
   if (top.children.length) container.append(top);
+  applyFocusHierarchy(container);
   expandFocusTree(container);
 }
 
