@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.31.16 — 2026-12-16
+
+- Removed the top-level group creation actions. Groups are created from the items they contain.
+- Dropping a credential, asset or agent onto another item of the same kind opens a name prompt and creates a credential group, asset group or access group containing both.
+- Group icons now match their contents: a key ring for credential groups, stacked servers for asset groups, and paired robots for agent groups.
+
+## 0.31.15 — 2026-12-16
+
+- Access, asset and credential groups start collapsed, so the Graft tree opens as a readable list of groups rather than a fully expanded graph.
+- Added per-node hierarchy controls: tab left, tab right, move up, move down and a trash can. The trash can removes from Graft only; the object stays in its own section and can be restored with Show removed.
+- Hierarchy indentation persists in this browser.
+
+## 0.31.14 — 2026-12-16
+
+- Split the Graft inventory into three bordered boxes: Agents, Assets and Credentials. Each box has its own header, count and type color, so section boundaries survive spacing changes.
+- Made the credential list taller (26rem in the inventory, 24rem in settings) to cut internal scrolling.
+- Asset and credential boxes keep their group and item subsections separate, with group chips still using the layers glyph.
+
 ## 0.31.13 — 2026-12-16
 
 - Access groups now read as containers, not items: a layers glyph, a **Group** badge, a tinted group node and a **Group inventory** caption above their contents.

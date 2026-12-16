@@ -51,6 +51,8 @@ let agentSheetReturnFocus = null;
 
 const ENV_FOCUS_ORDER_KEY = "lotus.environment.order.v1";
 let envFocusOrder = loadEnvFocusOrder();
+const ENV_FOCUS_INDENT_KEY = "lotus.environment.indent.v1";
+let envFocusIndent = loadEnvFocusIndent();
 let envFocusDragging = null;
 const ENV_LENS_KEY = "lotus.environment.lens.v1";
 let environmentLens = loadEnvironmentLens();
@@ -86,6 +88,38 @@ function saveEnvFocusOrder() {
   } catch {
     // Storage can be disabled; ordering still works for this session.
   }
+}
+
+function loadEnvFocusIndent() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ENV_FOCUS_INDENT_KEY) || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveEnvFocusIndent() {
+  try {
+    localStorage.setItem(ENV_FOCUS_INDENT_KEY, JSON.stringify(envFocusIndent));
+  } catch {
+    // Storage can be disabled; indentation still works for this session.
+  }
+}
+
+function focusNodeKey(kind, id) {
+  return `${kind}:${id}`;
+}
+
+function setFocusIndent(li, kind, id, delta) {
+  const key = focusNodeKey(kind, id);
+  const current = Number(envFocusIndent[key] || 0);
+  const next = Math.max(0, Math.min(6, current + delta));
+  if (next) envFocusIndent[key] = next;
+  else delete envFocusIndent[key];
+  saveEnvFocusIndent();
+  li.style.setProperty("--env-indent", String(next));
+  message(next ? `Indent level ${next}.` : "Back to the root level.");
 }
 
 const el = (id) => document.getElementById(id);
@@ -215,14 +249,13 @@ function activateTab(name) {
   if (subtitle) subtitle.textContent = TAB_SUBTITLES[title] || "";
   const pageActions = {
     environment: [
-      "env-focus-new-group",
       "env-focus-add-credential",
       "env-focus-new-agent",
       "env-focus-new-asset",
     ],
-    credentials: ["credential-add", "credential-focus-new-group"],
+    credentials: ["credential-add"],
     agents: ["agent-add"],
-    assets: ["asset-focus-new-asset", "asset-focus-new-group"],
+    assets: ["asset-focus-new-asset"],
   };
   const visibleActions = new Set(pageActions[title] || []);
   for (const button of document.querySelectorAll("#page-actions button")) {
@@ -3282,6 +3315,7 @@ function renderAgentSheet(agentId) {
 }
 
 function graftTypeCategory(kind) {
+  if (kind === "group") return "agent";
   if (kind === "agent" || kind === "agents") return "agent";
   if (kind === "asset" || kind === "assetgroup" || kind === "assets" || kind === "host") return "asset";
   if (kind === "credential" || kind === "credentialgroup" || kind === "credentials" || kind === "direct") return "credential";
@@ -3290,8 +3324,14 @@ function graftTypeCategory(kind) {
 
 function graftTypeIconSvg(kind) {
   const category = graftTypeCategory(kind);
-  if (kind === "assetgroup" || kind === "credentialgroup") {
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg>';
+  if (kind === "credentialgroup") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><path d="M10.6 6.8 6 11.4V16h2.3l4.3-4.3"/><path d="M13.4 6.8 18 11.4V16h-2.3l-4.3-4.3"/></svg>';
+  }
+  if (kind === "assetgroup") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="5" rx="1.5"/><rect x="4" y="10" width="16" height="5" rx="1.5"/><rect x="4" y="16" width="16" height="4" rx="1.5"/><path d="M7 6.5h.01M7 12.5h.01"/></svg>';
+  }
+  if (kind === "group" || kind === "agents") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="7" height="8" rx="2"/><rect x="14" y="8" width="7" height="8" rx="2"/><path d="M6.5 5v3M17.5 5v3"/><circle cx="5.8" cy="11.5" r=".7"/><circle cx="7.8" cy="11.5" r=".7"/><circle cx="16.8" cy="11.5" r=".7"/><circle cx="18.8" cy="11.5" r=".7"/><path d="M5.5 14h2M15.5 14h2"/></svg>';
   }
   if (category === "agent") {
     return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 17h6"/></svg>';
@@ -3342,18 +3382,47 @@ function graftInventoryChip(kind, id, label, meta) {
   return chip;
 }
 
-function graftInventorySection(title, entries, kind) {
-  if (!entries.length) return null;
-  const section = document.createElement("section");
-  section.className = "graft-inventory-group";
-  const head = document.createElement("h4");
-  head.append(graftTypeIcon(kind), document.createTextNode(title));
-  section.append(head);
+function graftInventorySubsection(title, entries, kind) {
+  const section = document.createElement("div");
+  section.className = "graft-inventory-subsection";
+  if (title) {
+    const head = document.createElement("h4");
+    head.append(graftTypeIcon(kind), document.createTextNode(title));
+    section.append(head);
+  }
+  if (!entries.length) {
+    const empty = document.createElement("p");
+    empty.className = "graft-inventory-empty";
+    empty.textContent = "None";
+    section.append(empty);
+    return section;
+  }
   const list = document.createElement("div");
   list.className = "graft-inventory-list";
   entries.forEach((entry) => list.append(entry));
   section.append(list);
   return section;
+}
+
+function graftInventoryBox(title, kind, subsections) {
+  const box = document.createElement("section");
+  box.className = `graft-inventory-box ${graftTypeCategory(kind)}`;
+  const head = document.createElement("div");
+  head.className = "graft-inventory-box-head";
+  const heading = document.createElement("h3");
+  heading.append(graftTypeIcon(kind), document.createTextNode(title));
+  const total = subsections.reduce((count, subsection) => count + subsection.entries.length, 0);
+  const count = document.createElement("span");
+  count.className = "graft-inventory-box-count";
+  count.textContent = String(total);
+  head.append(heading, count);
+  const body = document.createElement("div");
+  body.className = "graft-inventory-box-body";
+  subsections.forEach((subsection) => body.append(
+    graftInventorySubsection(subsection.title, subsection.entries, subsection.kind),
+  ));
+  box.append(head, body);
+  return box;
 }
 
 function renderGraftInventory() {
@@ -3375,21 +3444,112 @@ function renderGraftInventory() {
   const credentials = state.items
     .filter((item) => graftVisible("credential", item.id))
     .map((item) => graftInventoryChip("credential", item.id, item.name || item.id, itemTypeLabel(item.type)));
-  for (const section of [
-    graftInventorySection("Agents", agents, "agent"),
-    graftInventorySection("Asset groups", assetGroups, "assetgroup"),
-    graftInventorySection("Assets", assets, "asset"),
-    graftInventorySection("Credential groups", credentialGroups, "credentialgroup"),
-    graftInventorySection("Credentials", credentials, "credential"),
-  ]) {
-    if (section) host.append(section);
+  host.append(
+    graftInventoryBox("Agents", "agent", [
+      { title: "", entries: agents, kind: "agent" },
+    ]),
+    graftInventoryBox("Assets", "asset", [
+      { title: "Asset groups", entries: assetGroups, kind: "assetgroup" },
+      { title: "Assets", entries: assets, kind: "asset" },
+    ]),
+    graftInventoryBox("Credentials", "credential", [
+      { title: "Credential groups", entries: credentialGroups, kind: "credentialgroup" },
+      { title: "Credentials", entries: credentials, kind: "credential" },
+    ]),
+  );
+}
+
+function graftDragPayload(event) {
+  const custom = event.dataTransfer?.getData("application/x-lotus-graft-member");
+  if (custom) {
+    try {
+      const parsed = JSON.parse(custom);
+      if (parsed?.kind && parsed?.id) return parsed;
+    } catch {
+      // Fall through to the plain text payload.
+    }
   }
-  if (!host.children.length) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "No inventory yet.";
-    host.append(empty);
+  const raw = event.dataTransfer?.getData("text/plain") || "";
+  if (raw.startsWith("focus:")) {
+    const [, kind, ...rest] = raw.split(":");
+    const id = rest.join(":");
+    if (kind && id) return { kind, id };
   }
+  const [kind, ...rest] = raw.split(":");
+  const id = rest.join(":");
+  return kind && id ? { kind, id } : null;
+}
+
+function likeItemLabel(kind) {
+  return kind === "agent" ? "Agent" : kind === "asset" ? "Asset" : "Credential";
+}
+
+function likeItemName(kind, id) {
+  if (kind === "agent") return agentById(id)?.name;
+  if (kind === "asset") return assetById(id)?.name;
+  return itemById(id)?.name || id;
+}
+
+async function createLikeItemGroup(kind, firstId, secondId) {
+  const first = likeItemName(kind, firstId) || "Item";
+  const second = likeItemName(kind, secondId) || "Item";
+  const label = likeItemLabel(kind);
+  const name = window.prompt(`Name for the new ${label.toLowerCase()} group`, `${first} + ${second}`);
+  if (!name || !name.trim()) return;
+  const groupName = name.trim().slice(0, 128);
+  if (kind === "agent") {
+    const saved = await api("/api/groups", {
+      method: "POST",
+      body: JSON.stringify({
+        name: groupName,
+        can_unlock: false,
+        item_ids: [],
+        credential_group_ids: [],
+        agent_ids: [firstId, secondId],
+        asset_ids: [],
+        asset_group_ids: [],
+      }),
+    });
+    const groupId = saved?.group?.id;
+    if (groupId) {
+      state.selectedEnvironment = { kind: "group", id: groupId };
+      await api(`/api/groups/${groupId}/apply`, { method: "POST" });
+    }
+  } else if (kind === "asset") {
+    await api("/api/asset-groups", {
+      method: "POST",
+      body: JSON.stringify({ name: groupName, description: null, asset_ids: [firstId, secondId] }),
+    });
+  } else {
+    await api("/api/credential-groups", {
+      method: "POST",
+      body: JSON.stringify({ name: groupName, description: null, item_ids: [firstId, secondId] }),
+    });
+  }
+  await loadManagement();
+  message(`${label} group “${groupName}” created with ${first} and ${second}.`);
+}
+
+function makeLikeItemDropTarget(node, kind, id) {
+  if (!["agent", "asset", "credential"].includes(kind)) return;
+  node.classList.add("graft-drop-target");
+  node.addEventListener("dragover", (event) => {
+    if (!(event.dataTransfer?.types || []).includes("application/x-lotus-graft-member")
+      && !(event.dataTransfer?.types || []).includes("text/plain")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    node.classList.add("drop-over");
+  });
+  node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
+  node.addEventListener("drop", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    node.classList.remove("drop-over");
+    const payload = graftDragPayload(event);
+    if (!payload || payload.kind !== kind || payload.id === id) return;
+    createLikeItemGroup(kind, id, payload.id)
+      .catch((error) => message(error.message, "error"));
+  });
 }
 
 function makeGraftDropTarget(node, groupId) {
@@ -3824,12 +3984,23 @@ function focusList(scope) {
   return list;
 }
 
+function focusBranchStartsClosed(li) {
+  return li.classList.contains("env-focus-group")
+    || li.classList.contains("env-focus-assetgroup")
+    || li.classList.contains("env-focus-credentialgroup");
+}
+
 function expandFocusTree(container) {
-  for (const list of container.querySelectorAll("ul")) list.hidden = false;
+  for (const list of container.querySelectorAll("ul")) {
+    const branch = list.parentElement && list.parentElement.closest("li.env-focus-item");
+    list.hidden = Boolean(branch && focusBranchStartsClosed(branch));
+  }
   for (const caret of container.querySelectorAll(".env-focus-caret")) {
     if (caret.classList.contains("empty")) continue;
-    caret.textContent = "▾";
-    caret.setAttribute("aria-label", "Collapse branch");
+    const branch = caret.closest("li.env-focus-item");
+    const closed = Boolean(branch && focusBranchStartsClosed(branch));
+    caret.textContent = closed ? "▸" : "▾";
+    caret.setAttribute("aria-label", closed ? "Expand branch" : "Collapse branch");
   }
 }
 
@@ -3838,8 +4009,10 @@ function attachFocusChildren(li, node, children) {
   const caret = node.querySelector(".env-focus-caret");
   if (!caret) return;
   caret.classList.remove("empty");
-  caret.textContent = "▾";
-  caret.setAttribute("aria-label", "Collapse branch");
+  const startsClosed = focusBranchStartsClosed(li);
+  children.hidden = startsClosed;
+  caret.textContent = startsClosed ? "▸" : "▾";
+  caret.setAttribute("aria-label", startsClosed ? "Expand branch" : "Collapse branch");
   caret.addEventListener("click", (event) => {
     event.stopPropagation();
     const hidden = children.hidden;
@@ -3849,12 +4022,23 @@ function attachFocusChildren(li, node, children) {
   });
 }
 
+function focusToolButton(className, title, ariaLabel, svg) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `env-focus-tool ${className}`;
+  button.title = title;
+  button.setAttribute("aria-label", ariaLabel);
+  button.innerHTML = svg;
+  return button;
+}
+
 function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   const li = document.createElement("li");
   li.className = `env-focus-item env-focus-${kind}`;
   li.dataset.kind = kind;
   li.dataset.nodeId = id;
   li.dataset.label = title;
+  li.style.setProperty("--env-indent", String(Number(envFocusIndent[focusNodeKey(kind, id)] || 0)));
 
   const node = document.createElement("div");
   node.className = "env-focus-node";
@@ -3901,6 +4085,30 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
 
   const tools = document.createElement("div");
   tools.className = "env-focus-tools";
+  const toolSvg = (paths) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+  if (kind !== "root") {
+    const tabLeft = focusToolButton(
+      "tab-left",
+      "Move left in the hierarchy",
+      `Move ${title} left in the hierarchy`,
+      toolSvg('<path d="M3 6h18M3 18h18"/><path d="M13 12H5"/><path d="m8 8-4 4 4 4"/>'),
+    );
+    tabLeft.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setFocusIndent(li, kind, id, -1);
+    });
+    const tabRight = focusToolButton(
+      "tab-right",
+      "Move right in the hierarchy",
+      `Move ${title} right in the hierarchy`,
+      toolSvg('<path d="M3 6h18M3 18h18"/><path d="M7 12h8"/><path d="m12 8 4 4-4 4"/>'),
+    );
+    tabRight.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setFocusIndent(li, kind, id, 1);
+    });
+    tools.append(tabLeft, tabRight);
+  }
   if (options.movable !== false && kind !== "root") {
     const up = document.createElement("button");
     up.type = "button";
@@ -3916,8 +4124,22 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     down.addEventListener("click", (event) => moveFocusNode(event, li, 1));
     tools.append(up, down);
   }
+  if (["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(kind)) {
+    const remove = focusToolButton(
+      "remove-from-graft",
+      `Remove ${title} from Graft`,
+      `Remove ${title} from Graft without deleting it`,
+      toolSvg('<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 15H6L5 6"/><path d="M10 11v6M14 11v6"/>'),
+    );
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setGraftHidden(kind, id, true).catch((error) => message(error.message, "error"));
+    });
+    tools.append(remove);
+  }
 
   node.append(caret, mark, main, tools);
+  makeLikeItemDropTarget(node, kind, id);
   const select = options.selection === "agent"
     ? (nextKind, nextId) => setAgentFocusSelection(nextKind, nextId)
     : (nextKind, nextId) => setFocusSelection(nextKind, nextId);
@@ -4846,22 +5068,6 @@ function renderEnvironmentFocus() {
   el("env-focus-host-label").textContent = state.assets.length === 1 ? "asset" : "assets";
   el("env-focus-empty").hidden = state.agents.length + state.groups.length + state.items.length + state.assets.length > 0;
   renderGraftInventory();
-
-  for (const button of document.querySelectorAll("#env-focus-lens [data-env-lens]")) {
-    const active = button.dataset.envLens === environmentLens;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", active ? "true" : "false");
-  }
-  const lensActions = environmentLens === "all"
-    ? ["env-focus-new-group", "env-focus-add-credential", "env-focus-new-agent", "env-focus-new-asset", "credential-focus-new-group", "asset-focus-new-group"]
-    : {
-      agents: ["env-focus-new-group", "env-focus-new-agent"],
-      credentials: ["env-focus-add-credential", "credential-focus-new-group"],
-      assets: ["env-focus-new-asset", "asset-focus-new-group"],
-    }[environmentLens] || [];
-  for (const id of ["env-focus-new-group", "env-focus-add-credential", "env-focus-new-agent", "env-focus-new-asset", "credential-focus-new-group", "asset-focus-new-group"]) {
-    show(id, lensActions.includes(id));
-  }
 
   const current = state.selectedEnvironment;
   const validForLens = environmentLens === "all"
@@ -6997,10 +7203,6 @@ el("backup-run").addEventListener("click", async () => {
 });
 
 el("asset-kind").addEventListener("change", syncAssetFields);
-el("asset-focus-new-group").addEventListener("click", () => {
-  resetAssetGroupForm();
-  openAssetGroupSheet(el("asset-focus-new-group"));
-});
 el("asset-focus-new-asset").addEventListener("click", () => {
   resetAssetForm();
   openAssetSheet(el("asset-focus-new-asset"));
@@ -7165,10 +7367,6 @@ el("credential-group-delete").addEventListener("click", async () => {
 el("credential-group-sheet-close").addEventListener("click", () => {
   resetCredentialGroupForm();
   closeCredentialGroupSheet();
-});
-el("credential-focus-new-group").addEventListener("click", () => {
-  resetCredentialGroupForm();
-  openCredentialGroupSheet(el("credential-focus-new-group"));
 });
 
 el("group-new-credential-group").addEventListener("click", () => {
@@ -7343,11 +7541,6 @@ el("group-new").addEventListener("click", () => {
   message("");
   openGroupSheet(el("group-new"));
 });
-el("env-focus-new-group").addEventListener("click", () => {
-  resetGroupForm();
-  message("");
-  openGroupSheet(el("env-focus-new-group"));
-});
 el("env-focus-add-credential").addEventListener("click", () => {
   resetCredentialForm();
   activateTab("credentials");
@@ -7361,12 +7554,6 @@ el("env-focus-new-asset").addEventListener("click", () => {
   resetAssetForm();
   openAssetSheet(el("env-focus-new-asset"));
 });
-for (const button of document.querySelectorAll("#env-focus-lens [data-env-lens]")) {
-  button.addEventListener("click", () => {
-    const next = button.dataset.envLens;
-    setEnvironmentLens(next);
-  });
-}
 const showRemoved = el("env-focus-show-removed");
 if (showRemoved) {
   showRemoved.checked = state.showRemovedGraft;
