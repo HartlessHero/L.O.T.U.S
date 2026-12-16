@@ -79,9 +79,9 @@
           </button>
         </div>
         <nav class="sidebar-nav" role="tablist" aria-label="Vault sections">
-          <button type="button" class="tab" role="tab" data-tab="environment" aria-selected="true" title="Environment">
-            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"></path><path d="M5 9.5V21h14V9.5"></path><path d="M9 21v-6h6v6"></path></svg>
-            <span class="nav-label">Environment</span>
+          <button type="button" class="tab" role="tab" data-tab="environment" aria-selected="true" title="Graft">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 21V10c0-3 2-5 5-5"></path><path d="M16 3c0 3-1 5-3 6"></path><path d="M6 12h11"></path><path d="M8 17h8"></path></svg>
+            <span class="nav-label">Graft</span>
           </button>
           <button type="button" class="tab" role="tab" data-tab="credentials" aria-selected="false" title="Credentials">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="4"></circle><path d="M12 12h9"></path><path d="M18 12v3"></path><path d="M21 12v2"></path></svg>
@@ -131,7 +131,7 @@
       <div class="workspace">
         <header class="workspace-head">
           <div>
-            <h2 id="tab-title">Environment</h2>
+            <h2 id="tab-title">Graft</h2>
             <p id="tab-subtitle" class="muted">Manage access groups and see exactly what each agent can reach.</p>
           </div>
           <div id="page-actions" class="workspace-actions" aria-label="Page actions">
@@ -147,7 +147,7 @@
           </div>
         </header>
 
-        <section id="tab-environment" class="tab-panel" role="tabpanel" aria-label="Environment">
+        <section id="tab-environment" class="tab-panel" role="tabpanel" aria-label="Graft">
           <div class="env-focus">
             <section class="card env-focus-canvas">
               <div class="env-focus-head">
@@ -156,12 +156,12 @@
                   <p class="muted">Agents shows each agent’s asset groups, assets and credentials. Assets shows the credential groups aligned to each target. Credentials shows credential groups and their secrets.</p>
                 </div>
                 <div class="env-focus-head-actions">
-                  <div id="env-focus-lens" class="env-lens" role="group" aria-label="Environment layer">
+                  <div id="env-focus-lens" class="env-lens" role="group" aria-label="Graft layer">
                     <button type="button" data-env-lens="agents">Agents</button>
                     <button type="button" data-env-lens="assets">Assets</button>
                     <button type="button" data-env-lens="credentials">Credentials</button>
                   </div>
-                  <div class="env-focus-stats" aria-label="Environment totals">
+                  <div class="env-focus-stats" aria-label="Graft totals">
                     <span><b id="env-focus-agent-count">0</b> <span id="env-focus-agent-label">agents</span></span>
                     <span><b id="env-focus-group-count">0</b> <span id="env-focus-group-label">groups</span></span>
                     <span><b id="env-focus-credential-count">0</b> <span id="env-focus-credential-label">credentials</span></span>
@@ -185,7 +185,7 @@
               <div class="env-focus-inspector-head">
                 <p class="eyebrow">Selected</p>
                 <div class="env-focus-inspector-title">
-                  <h2 id="env-focus-title">Environment</h2>
+                  <h2 id="env-focus-title">Graft</h2>
                   <span id="env-focus-kind" class="env-focus-kind">Root</span>
                 </div>
                 <p id="env-focus-meta" class="muted">Select a branch in the tree.</p>
@@ -289,7 +289,7 @@
               <div class="env-focus-head">
                 <div>
                   <h3>Credential tree</h3>
-                  <p class="muted">Credential groups organize the vault. They do not grant access; align and authorize credentials in Environment.</p>
+                  <p class="muted">Credential groups organize the vault. They do not grant access; align and authorize credentials in Graft.</p>
                 </div>
                 <div class="env-focus-head-actions">
                   <input id="item-search" class="filter" type="search" placeholder="Filter credentials" aria-label="Filter credentials">
@@ -360,7 +360,7 @@
               <div class="env-focus-head">
                 <div>
                   <h3>Asset tree</h3>
-                  <p class="muted">Asset groups are the branches; assets are the leaves. Align credentials in Environment.</p>
+                  <p class="muted">Asset groups are the branches; assets are the leaves. Align credentials in Graft.</p>
                 </div>
                 <div class="env-focus-head-actions">
                   <div class="env-focus-stats" aria-label="Asset totals">
@@ -929,13 +929,13 @@
           <p class="field-hint">Shows every credential group. Click Add or Remove to change membership.</p>
         </section>
         <section class="transfer-column" hidden>
-          <div class="transfer-head"><span>Credential groups in this environment</span><span id="group-credential-group-selected-count" class="count"></span></div>
+          <div class="transfer-head"><span>Credential groups in this Graft</span><span id="group-credential-group-selected-count" class="count"></span></div>
           <div class="filter-spacer" aria-hidden="true"></div>
           <ul id="group-credential-groups-selected" class="transfer-list selected-list" data-drop="credentialgroups-add"></ul>
           <p class="field-hint">Click a credential group here to remove it.</p>
         </section>
       </div>
-      <p class="field-hint">Adding a credential group links it to this environment. Membership changes follow the group immediately; the group itself never grants access until the environment is applied.</p>
+      <p class="field-hint">Adding a credential group links it to this Graft. Membership changes follow the group immediately; the group itself never grants access until access is applied.</p>
 
       <div class="transfer-grid single">
         <section class="transfer-column">
@@ -1179,6 +1179,22 @@
       </div>
       <p id="asset-hint" class="field-hint span-2">An IP or subnet authorizes any IP and any port inside it; a domain authorizes that name (or a *.wildcard) on any port. The MCP client chooses the concrete target.</p>
     </form>
+    <div class="agent-access-editor" id="asset-alignment-section" hidden>
+      <div class="section-head">
+        <div>
+          <h3>Aligned credential groups</h3>
+          <p class="muted">Folders whose credentials can open this asset.</p>
+        </div>
+        <span id="asset-aligned-groups-count" class="count"></span>
+      </div>
+      <ul id="asset-aligned-groups" class="item-list"></ul>
+      <p id="asset-aligned-groups-empty" class="empty-state" hidden>No credential groups aligned.</p>
+      <div class="button-row">
+        <button id="asset-align-group" type="button">Align credential group</button>
+        <button id="asset-align-credential" type="button" class="quiet">Align credential</button>
+      </div>
+      <p class="field-hint">Aligning a folder links every current member to this asset. Graft still authorizes the credential for each agent.</p>
+    </div>
     <div class="sheet-actions">
       <button id="asset-submit" type="submit" form="asset-form">Add asset</button>
       <button id="asset-delete" type="button" class="danger" hidden>Delete asset</button>
@@ -1200,8 +1216,23 @@
       <textarea id="asset-group-description" rows="2" maxlength="512"></textarea>
       <label>Assets in this group</label>
       <div id="asset-group-members" class="check-list"></div>
-      <p class="field-hint">Click an asset to include it. Asset groups are inventory shortcuts; align credentials in Environment.</p>
+      <p class="field-hint">Click an asset to include it. Asset groups are inventory shortcuts; align credentials in Graft.</p>
     </form>
+    <div class="agent-access-editor" id="asset-group-alignment-section" hidden>
+      <div class="section-head">
+        <div>
+          <h3>Aligned credential groups</h3>
+          <p class="muted">Folders whose credentials can open every asset in this group.</p>
+        </div>
+        <span id="asset-group-aligned-groups-count" class="count"></span>
+      </div>
+      <ul id="asset-group-aligned-groups" class="item-list"></ul>
+      <p id="asset-group-aligned-groups-empty" class="empty-state" hidden>No credential groups aligned.</p>
+      <div class="button-row">
+        <button id="asset-group-align-group" type="button">Align credential group</button>
+      </div>
+      <p class="field-hint">Aligning a folder links every current member to this asset group. Graft still authorizes the credential for each agent.</p>
+    </div>
     <div class="sheet-actions">
       <button id="asset-group-submit" type="submit" form="asset-group-form">Add asset group</button>
       <button id="asset-group-delete" type="button" class="danger" hidden>Delete asset group</button>
@@ -1223,7 +1254,7 @@
       <textarea id="credential-group-description" rows="2" maxlength="512"></textarea>
       <label>Credentials in this group</label>
       <div id="credential-group-members" class="check-list"></div>
-      <p class="field-hint">Click a credential to include it. Groups are organizational only; access and alignment are managed in Environment.</p>
+      <p class="field-hint">Click a credential to include it. Groups are organizational only; access and alignment are managed in Graft.</p>
     </form>
     <div class="sheet-actions">
       <button id="credential-group-submit" type="submit" form="credential-group-form">Create group</button>
@@ -1242,7 +1273,7 @@
     <div class="create-form sheet-form">
       <label>Credential groups</label>
       <div id="credential-group-align-list" class="check-list"></div>
-      <p class="field-hint">Aligning a group adds its current members to this asset. It does not change the group or grant agent access; Environment still authorizes the credential.</p>
+      <p class="field-hint">Aligning a group adds its current members to this asset. It does not change the group or grant agent access; Graft still authorizes the credential.</p>
     </div>
     <div class="sheet-actions">
       <button id="credential-group-align-save" type="button">Align group</button>

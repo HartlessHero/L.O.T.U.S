@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.4 — 2026-12-16
+
+- Renamed the Environment section to **Graft** and replaced the house icon with a graft/branch mark; UI copy, aria labels and docs follow the new name. API routes and internal identifiers stay `environment`.
+- Asset and asset-group settings now use the same sectioned right-side sheet as agents. Both show **Aligned credential groups**, and **Align credential group** works against either an asset or an asset group.
+- The Graft agent view reloads the item snapshot with the rest of the management data and expands a reachable credential group to its full membership, so its credentials match the Credentials tab.
+
 ## 0.31.3 — 2026-12-16
 
 - Credential groups are live upstream buckets. When one credential from a folder is in an environment, every credential in that folder is effective for the environment; adding or removing a member updates the environment without a separate apply pass. The first brokered request materializes the grant row.
@@ -459,7 +465,7 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
 - `lotus-exec` now parses the UID field from `/etc/passwd` correctly; the
   previous lookup compared the password placeholder, so the executor refused to
   start with `allowed user lotus does not exist`.
-- `lotus-exec` starts in CT 133 with `PrivateDevices=false` and a closed device
+- `lotus-exec` starts in the unprivileged container with `PrivateDevices=false` and a closed device
   cgroup allowing only `/dev/null`, `/dev/urandom` and `/dev/random`; a private
   `/dev` is mounted `nodev` in this LXC and makes SSH's `/dev/null` open fail.
 - `lotus-exec` only adjusts the socket parent's mode when the executor owns it;

@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.31.3, pre-release.** The suite contains 198 tests; formatting and
+**Status: v0.31.4, pre-release.** The suite contains 198 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -51,7 +51,7 @@ audit, and the off-host audit anchor is still an open design decision.
 - **Group-scoped access, not a policy editor.** An environment bundles
   credentials, agents and target assets. Membership is the access boundary;
   there is no approval queue and no per-agent policy form.
-- **Editable agent access.** Selecting an agent in Environment opens its access
+- **Editable agent access.** Selecting an agent in Graft opens its access
   sheet, where direct credentials can be granted or removed in place.
 - **One-use use grants.** An authorized agent asks for a short-lived grant, then
   exercises it through `ssh_exec`, `snmp_request` or `proxy_request`; the secret

@@ -108,7 +108,7 @@ and is rejected by the existing active-agent check regardless.
 Enrollment creates identity only. Access is still deny-by-default:
 
 1. Create a credential under **Credentials**.
-2. In **Environment**, create or edit an access group; drag the credential and
+2. In **Graft**, create or edit an access group; drag the credential and
    agent into it.
 3. Tick **Allow members to unlock the vault** if the agent should be able to
    wake the vault. Saving wraps the group key separately to every active member

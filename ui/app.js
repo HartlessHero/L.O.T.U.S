@@ -127,7 +127,7 @@ el("sidebar-toggle").addEventListener("click", () => {
 initSidebar();
 
 const TAB_TITLES = {
-  environment: "Environment",
+  environment: "Graft",
   credentials: "Credentials",
   assets: "Assets",
   agents: "Agents",
@@ -141,9 +141,9 @@ const TAB_TITLES = {
 
 const TAB_SUBTITLES = {
   environment: "Manage access groups and see exactly what each agent can reach.",
-  credentials: "Build and organize the credential inventory. Align in Environment.",
-  assets: "Build the asset inventory. Align credentials in Environment.",
-  agents: "Build the agent inventory. Manage access in Environment.",
+  credentials: "Build and organize the credential inventory. Align in Graft.",
+  assets: "Build the asset inventory. Align credentials in Graft.",
+  agents: "Build the agent inventory. Manage access in Graft.",
   proposals: "Review proposed changes and prior decisions.",
   schedules: "Control when agents and groups may act.",
   requests: "One-time grants and narrow proxy routes.",
@@ -548,7 +548,7 @@ function renderCredentialFocusInspector() {
     kind.textContent = "Credential group";
     meta.textContent = `${plural(members.length, "credential", "credentials")} · organization only`;
     el("credential-group-focus-description").textContent = group.description || "No description.";
-    el("credential-group-note").textContent = "Group membership is a label. It does not grant access; Environment and asset alignment still decide use.";
+    el("credential-group-note").textContent = "Group membership is a label. It does not grant access; Graft and asset alignment still decide use.";
     renderCredentialGroupMembersList(group);
     el("credential-group-actions").textContent = "";
     addCredentialGroupAction("Edit group", "", () => beginCredentialGroupEdit(group.id));
@@ -692,7 +692,7 @@ function renderItems() {
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, proposals] =
+  const [agents, policies, grants, groups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals] =
     await Promise.all([
       api("/api/agents"),
       api("/api/policies"),
@@ -705,6 +705,7 @@ async function loadManagement() {
       api("/api/assets"),
       api("/api/asset-groups"),
       api("/api/credential-groups"),
+      api("/api/items"),
       api("/api/proposals"),
     ]);
   state.agents = agents.agents || [];
@@ -718,6 +719,7 @@ async function loadManagement() {
   state.assets = assets.assets || [];
   state.assetGroups = assetGroups.asset_groups || [];
   state.credentialGroups = credentialGroups.credential_groups || [];
+  state.items = items.items || [];
   state.proposals = proposals.proposals || [];
   renderAgents();
   renderProposals();
@@ -728,7 +730,7 @@ async function loadManagement() {
   renderBackups();
   renderEnrollments();
   renderAssetFocus();
-  renderCredentialFocus();
+  renderItems();
   renderAlignments();
   renderEnvironment();
   renderEvents();
@@ -1183,6 +1185,45 @@ function renderAssetGroupMembers() {
   );
 }
 
+function alignedCredentialGroupRows(targetKind, targetId) {
+  return state.credentialGroups
+    .map((group) => {
+      const members = group.item_ids.map((id) => itemById(id)).filter(Boolean);
+      const aligned = members.filter((item) => targetKind === "asset"
+        ? (item.asset_ids || []).includes(targetId)
+        : (item.asset_group_ids || []).includes(targetId));
+      return { group, total: members.length, aligned: aligned.length };
+    })
+    .filter((row) => row.total > 0);
+}
+
+function renderAlignedCredentialGroups(listId, countId, emptyId, targetKind, targetId) {
+  const list = el(listId);
+  const count = el(countId);
+  const empty = el(emptyId);
+  if (!list || !count || !empty) return;
+  list.textContent = "";
+  const rows = alignedCredentialGroupRows(targetKind, targetId);
+  const complete = rows.filter((row) => row.aligned === row.total).length;
+  count.textContent = `${complete} aligned`;
+  empty.hidden = rows.length > 0;
+  empty.textContent = state.credentialGroups.length
+    ? "No credential groups aligned."
+    : "No credential groups yet.";
+  for (const row of rows) {
+    const item = document.createElement("li");
+    const text = document.createElement("div");
+    const name = document.createElement("strong");
+    name.textContent = row.group.name;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    meta.textContent = `${row.aligned} of ${row.total} credentials aligned`;
+    text.append(name, meta);
+    item.append(text);
+    list.append(item);
+  }
+}
+
 function assetFocusNode(kind, id, title, subtitle, badge = "") {
   const li = document.createElement("li");
   li.className = `env-focus-item env-focus-${kind}`;
@@ -1355,7 +1396,7 @@ function renderAssetFocusInspector() {
       (entry) => !state.assetGroups.some((candidate) => candidate.asset_ids.includes(entry.id)),
     );
     el("asset-focus-meta").textContent = plural(ungrouped.length, "asset", "assets");
-    el("asset-focus-note").textContent = "Assets that do not belong to an asset group yet. Environment still authorizes them.";
+    el("asset-focus-note").textContent = "Assets that do not belong to an asset group yet. Graft still authorizes them.";
     renderAssetFocusRelated(ungrouped.map((entry) => entry.name));
     addAssetFocusAction("New asset", "", () => {
       resetAssetForm();
@@ -1365,7 +1406,7 @@ function renderAssetFocusInspector() {
     el("asset-focus-meta").textContent = `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)}`;
     el("asset-focus-note").textContent = asset.kind === "network"
       ? "A network is a grouping scope. It does not authorize every address in the CIDR for SSH."
-      : "A target asset. Credential alignment and environment membership are managed in Environment.";
+      : "A target asset. Credential alignment and Graft membership are managed in Graft.";
     addAssetFocusAction("Edit asset", "", () => beginAssetEdit(asset.id));
     addAssetFocusAction("Delete asset", "danger", () => deleteAssetFromTree(asset.id));
   }
@@ -1466,7 +1507,7 @@ async function deleteAssetFromTree(id) {
 async function deleteAssetGroupFromTree(id) {
   const group = assetGroupById(id);
   if (!group) return;
-  if (!confirm(`Delete ${group.name}? Environment and credential references to it are removed.`)) return;
+  if (!confirm(`Delete ${group.name}? Graft and credential references to it are removed.`)) return;
   try {
     await api(`/api/asset-groups/${id}/delete`, { method: "POST" });
     resetAssetGroupForm();
@@ -1675,8 +1716,6 @@ function closeAssetGroupSheet() {
 
 function openAlignmentSheet(opener = null) {
   alignmentSheetReturnFocus = opener || document.activeElement;
-  closeAssetSheet();
-  closeAssetGroupSheet();
   closeCredentialSheet();
   closeCredentialGroupSheet();
   closeAgentEnrollSheet();
@@ -1695,24 +1734,26 @@ function closeAlignmentSheet() {
   alignmentSheetReturnFocus = null;
 }
 
-let credentialGroupAlignAssetId = null;
+let credentialGroupAlignTarget = null;
 let credentialGroupAlignSelection = new Set();
 let credentialGroupAlignReturnFocus = null;
 
-function openCredentialGroupAlignSheet(assetId, opener = null) {
-  const asset = assetById(assetId);
-  if (!asset) return;
-  credentialGroupAlignAssetId = assetId;
+function openCredentialGroupAlignSheet(targetId, targetKind = "asset", opener = null) {
+  const target = targetKind === "assetgroup" ? assetGroupById(targetId) : assetById(targetId);
+  if (!target) return;
+  credentialGroupAlignTarget = { kind: targetKind, id: targetId };
   credentialGroupAlignSelection = new Set();
   credentialGroupAlignReturnFocus = opener || document.activeElement;
-  closeAssetSheet();
-  closeAssetGroupSheet();
   closeAlignmentSheet();
-  closeCredentialGroupAlignSheet();
   closeCredentialSheet();
   closeCredentialGroupSheet();
   closeAgentEnrollSheet();
-  el("credential-group-align-meta").textContent = `${asset.name} · ${assetAddressLabel(asset)}`;
+  el("credential-group-align-title").textContent = targetKind === "assetgroup"
+    ? "Align credential group to asset group"
+    : "Align credential group";
+  el("credential-group-align-meta").textContent = targetKind === "assetgroup"
+    ? `${target.name} · ${plural(target.asset_ids.length, "asset", "assets")}`
+    : `${target.name} · ${assetAddressLabel(target)}`;
   checkList(
     el("credential-group-align-list"),
     state.credentialGroups.map((group) => ({
@@ -1736,7 +1777,7 @@ function closeCredentialGroupAlignSheet() {
     credentialGroupAlignReturnFocus.focus();
   }
   credentialGroupAlignReturnFocus = null;
-  credentialGroupAlignAssetId = null;
+  credentialGroupAlignTarget = null;
   credentialGroupAlignSelection = new Set();
 }
 
@@ -1747,8 +1788,10 @@ function resetAssetForm() {
   el("asset-port").value = "0";
   el("asset-allow-private").checked = false;
   el("asset-form-title").textContent = "Add asset";
+  el("asset-sheet-meta").textContent = "An IP, subnet, or domain that a credential can open.";
   el("asset-submit").textContent = "Add asset";
   if (el("asset-delete")) el("asset-delete").hidden = true;
+  show("asset-alignment-section", false);
   syncAssetFields();
 }
 
@@ -1780,8 +1823,17 @@ function beginAssetEdit(id) {
   el("asset-allow-private").checked = Boolean(asset.allow_private);
   el("asset-notes").value = asset.notes || "";
   el("asset-form-title").textContent = "Edit asset";
+  el("asset-sheet-meta").textContent = `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)}`;
   el("asset-submit").textContent = "Save asset";
   if (el("asset-delete")) el("asset-delete").hidden = false;
+  show("asset-alignment-section", true);
+  renderAlignedCredentialGroups(
+    "asset-aligned-groups",
+    "asset-aligned-groups-count",
+    "asset-aligned-groups-empty",
+    "asset",
+    id,
+  );
   syncAssetFields();
   openAssetSheet();
 }
@@ -1792,6 +1844,7 @@ function resetAssetGroupForm() {
   el("asset-group-form-title").textContent = "Add asset group";
   el("asset-group-submit").textContent = "Add asset group";
   if (el("asset-group-delete")) el("asset-group-delete").hidden = true;
+  show("asset-group-alignment-section", false);
   renderAssetGroupMembers();
 }
 
@@ -1804,6 +1857,14 @@ function beginAssetGroupEdit(id) {
   el("asset-group-form-title").textContent = "Edit asset group";
   el("asset-group-submit").textContent = "Save asset group";
   if (el("asset-group-delete")) el("asset-group-delete").hidden = false;
+  show("asset-group-alignment-section", true);
+  renderAlignedCredentialGroups(
+    "asset-group-aligned-groups",
+    "asset-group-aligned-groups-count",
+    "asset-group-aligned-groups-empty",
+    "assetgroup",
+    id,
+  );
   renderAssetGroupMembers();
   openAssetGroupSheet();
 }
@@ -1964,7 +2025,7 @@ function renderAgentFocusInspector() {
     }
     el("agent-focus-note").textContent = "An access group branch. Its agents inherit the group's credentials and targets.";
     renderAgentFocusRelated(members.map((entry) => entry.name));
-    addAgentFocusAction("Open in Environment", "", () => {
+    addAgentFocusAction("Open in Graft", "", () => {
       state.selectedEnvironment = { kind: "group", id: group.id };
       activateTab("environment");
       setFocusSelection("group", group.id);
@@ -1977,13 +2038,13 @@ function renderAgentFocusInspector() {
       el("agent-focus-lifecycle").textContent = agentLifecycleText(agent);
     }
     el("agent-focus-note").textContent = agent.status === "revoked"
-      ? "This agent is revoked. Credentials and targets are managed through its access groups and Environment."
-      : "A machine identity. Credentials and targets are managed through its access groups and Environment.";
+      ? "This agent is revoked. Credentials and targets are managed through its access groups and Graft."
+      : "A machine identity. Credentials and targets are managed through its access groups and Graft.";
     renderAgentFocusRelated([
       ...groups.map((entry) => entry.name),
       ...direct.map((entry) => entry.name || entry.id),
     ]);
-    addAgentFocusAction("Open in Environment", "", () => {
+    addAgentFocusAction("Open in Graft", "", () => {
       state.selectedEnvironment = { kind: "agent", id: agent.id };
       activateTab("environment");
       setFocusSelection("agent", agent.id);
@@ -4083,7 +4144,7 @@ function renderEnvironmentFocusInspector() {
   } else if (item) {
     const targets = (item.asset_ids || []).map((id) => assetById(id)).filter(Boolean);
     el("env-focus-meta").textContent = `${itemTypeLabel(item.type)} · ${plural(targets.length + (item.asset_group_ids || []).length, "target", "targets")} · version ${item.version}`;
-    el("env-focus-note").textContent = "A stored secret. Align it to targets from an asset branch here in Environment; environment membership decides where it is authorized.";
+    el("env-focus-note").textContent = "A stored secret. Align it to targets from an asset branch here in Graft; Graft membership decides where it is authorized.";
     const groupPaths = state.groups.filter((group) => group.item_ids.includes(item.id));
     const directAgents = state.agents.filter((agent) => directItemsForAgent(agent.id).includes(item.id));
     renderFocusRelated([
@@ -4106,11 +4167,11 @@ function renderEnvironmentFocusInspector() {
     el("env-focus-meta").textContent = `${assetKindLabel(asset.kind)} · ${asset.address}${asset.port !== 22 && asset.kind === "host" ? `:${asset.port}` : ""}`;
     el("env-focus-note").textContent = asset.kind === "network"
       ? "A network is a grouping scope. It does not authorize every address in the CIDR for SSH."
-      : "A target asset. Credential alignment decides which stored secrets can reach it; environment membership authorizes their use.";
+      : "A target asset. Credential alignment decides which stored secrets can reach it; Graft membership authorizes their use.";
     renderFocusRelated(users.map((entry) => entry.name || entry.id));
     addFocusAction("Edit asset", "", () => beginAssetEdit(asset.id));
     addFocusAction("Align credential", "quiet", () => openAlignmentSheet(el("env-focus-actions")));
-    addFocusAction("Align credential group", "quiet", () => openCredentialGroupAlignSheet(asset.id, el("env-focus-actions")));
+    addFocusAction("Align credential group", "quiet", () => openCredentialGroupAlignSheet(asset.id, "asset", el("env-focus-actions")));
     addFocusAction("Open Assets", "quiet", () => activateTab("assets"));
   } else if (assetGroup) {
     const members = assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean);
@@ -4122,6 +4183,7 @@ function renderEnvironmentFocusInspector() {
       ...groups.map((entry) => `Group ${entry.name}`),
     ]);
     addFocusAction("Open Assets", "", () => activateTab("assets"));
+    addFocusAction("Align credential group", "quiet", () => openCredentialGroupAlignSheet(assetGroup.id, "assetgroup", el("env-focus-actions")));
     addFocusAction("Edit asset group", "quiet", () => beginAssetGroupEdit(assetGroup.id));
   } else if (credentialGroup) {
     const members = credentialGroup.item_ids.map((id) => itemById(id)).filter(Boolean);
@@ -4136,7 +4198,7 @@ function renderEnvironmentFocusInspector() {
     addFocusAction("Edit credential group", "quiet", () => beginCredentialGroupEdit(credentialGroup.id));
   } else {
     el("env-focus-meta").textContent = "Select a group, agent, credential, or asset.";
-    el("env-focus-note").textContent = "The tree is the environment. Use the arrows to arrange branches; access is edited from the actions.";
+    el("env-focus-note").textContent = "The tree is Graft. Use the arrows to arrange branches; access is edited from the actions.";
   }
 }
 
@@ -4345,11 +4407,20 @@ function focusDirectScope(scope) {
 }
 
 function credentialsForAgent(agentId) {
-  const ids = new Set([
-    ...groupsForAgent(agentId).flatMap((group) => group.item_ids),
-    ...directItemsForAgent(agentId),
-  ]);
-  return state.items.filter((item) => ids.has(item.id));
+  const inherited = new Set(
+    groupsForAgent(agentId).flatMap((group) => group.item_ids),
+  );
+  const direct = new Set(directItemsForAgent(agentId));
+  const reachable = new Set([...inherited, ...direct]);
+  // A credential group is an upstream bucket: reaching one member puts the
+  // whole folder in scope, so the agent tree matches the Credentials tab even
+  // when the access group's cached item list is a subset.
+  for (const credentialGroup of state.credentialGroups) {
+    if (credentialGroup.item_ids.some((id) => reachable.has(id))) {
+      credentialGroup.item_ids.forEach((id) => inherited.add(id));
+    }
+  }
+  return state.items.filter((item) => inherited.has(item.id) || direct.has(item.id));
 }
 
 function assetsForAgent(agentId) {
@@ -6860,6 +6931,21 @@ el("asset-delete").addEventListener("click", async () => {
   }
 });
 
+el("asset-align-group").addEventListener("click", () => {
+  if (!editingAsset) return;
+  openCredentialGroupAlignSheet(editingAsset, "asset", el("asset-align-group"));
+});
+
+el("asset-align-credential").addEventListener("click", () => {
+  if (!editingAsset) return;
+  openAlignmentSheet(el("asset-align-credential"));
+});
+
+el("asset-group-align-group").addEventListener("click", () => {
+  if (!editingAssetGroup) return;
+  openCredentialGroupAlignSheet(editingAssetGroup, "assetgroup", el("asset-group-align-group"));
+});
+
 el("asset-group-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
@@ -6890,7 +6976,7 @@ el("asset-group-form").addEventListener("submit", async (event) => {
 el("asset-group-delete").addEventListener("click", async () => {
   if (!editingAssetGroup) return;
   const group = assetGroupById(editingAssetGroup);
-  if (!confirm(`Delete ${group?.name || "this asset group"}? Environment and credential references to it are removed.`)) {
+  if (!confirm(`Delete ${group?.name || "this asset group"}? Graft and credential references to it are removed.`)) {
     return;
   }
   try {
@@ -6982,8 +7068,8 @@ el("credential-group-align-list").addEventListener("change", (event) => {
 el("credential-group-align-close").addEventListener("click", closeCredentialGroupAlignSheet);
 
 el("credential-group-align-save").addEventListener("click", async () => {
-  const assetId = credentialGroupAlignAssetId;
-  if (!assetId) return;
+  const target = credentialGroupAlignTarget;
+  if (!target) return;
   const groups = state.credentialGroups.filter((group) => credentialGroupAlignSelection.has(group.id));
   if (!groups.length) {
     message("Choose at least one credential group.", "error");
@@ -6997,19 +7083,38 @@ el("credential-group-align-save").addEventListener("click", async () => {
       for (const itemId of group.item_ids) {
         const links = await api(`/api/items/${itemId}/assets`);
         const assetIds = new Set(links.asset_ids || []);
-        if (assetIds.has(assetId)) continue;
-        assetIds.add(assetId);
+        const assetGroupIds = new Set(links.asset_group_ids || []);
+        const targetIds = target.kind === "assetgroup" ? assetGroupIds : assetIds;
+        if (targetIds.has(target.id)) continue;
+        targetIds.add(target.id);
         await api(`/api/items/${itemId}/assets`, {
           method: "POST",
           body: JSON.stringify({
             asset_ids: [...assetIds],
-            asset_group_ids: links.asset_group_ids || [],
+            asset_group_ids: [...assetGroupIds],
           }),
         });
         linked += 1;
       }
     }
-    await loadItems();
+    await loadManagement();
+    if (target.kind === "asset") {
+      renderAlignedCredentialGroups(
+        "asset-aligned-groups",
+        "asset-aligned-groups-count",
+        "asset-aligned-groups-empty",
+        "asset",
+        target.id,
+      );
+    } else {
+      renderAlignedCredentialGroups(
+        "asset-group-aligned-groups",
+        "asset-group-aligned-groups-count",
+        "asset-group-aligned-groups-empty",
+        "assetgroup",
+        target.id,
+      );
+    }
     closeCredentialGroupAlignSheet();
     message(`Aligned ${groups.length} credential group${groups.length === 1 ? "" : "s"} · ${linked} new link${linked === 1 ? "" : "s"}.`);
   } catch (error) {
