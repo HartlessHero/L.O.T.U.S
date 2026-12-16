@@ -45,8 +45,24 @@ file's existence, so a clean stop blocked the next restore until the socket was 
 fails closed. Regression test:
 `restore_distinguishes_a_live_daemon_from_a_stale_socket`.
 
+## Release-build re-run (0.29.1, 2026-12-16)
+
+Repeated on the installed 0.29.1 musl binaries from CT 133, with a fresh `vault-a` on port 8720:
+
+- Setup: 2 items, 1 asset, 1 agent with a stored seed, 1 group, 9 events, head `seq 8`, new
+  24-word phrase.
+- `lotus backup` wrote `bundle-a`; `lotus-verify` reported `ok: 9 events in 1 segment(s), head seq 8`.
+- With the daemon stopped and its `agent.sock` still on disk, `lotus restore` into the same data
+  directory **succeeded** (`restored vault … at audit head Some(8)`). This is the fixed path; the
+  0.29.0 drill refused here.
+- A fresh restore to `vault-c` booted on 8722. `POST /api/recover` with the 24 words returned `200`;
+  after a lock the old passphrase returned `401` and the new one `200`, with both items intact.
+- Restoring while that daemon was live still refused: `the daemon appears to be running; stop it
+  before restoring`.
+- Pass the bundle's passphrase, not the post-recovery one: a mismatch reports
+  `authentication failed` before the daemon check.
+
 ## Not covered
 
 - Remote backup targets (NFS/SMB) and scheduled backups.
 - A production bundle, which needs the Bearer's passphrase while the vault is unlocked.
-- Restore in place on CT 133; this drill used fresh data directories only.
