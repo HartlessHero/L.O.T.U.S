@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.11 — 2026-12-16
+
+- The Graft right rail is now inventory only. Selected/summary, Settings, Access path, Order and Actions are gone; editing records stays in the Credentials, Assets and Agents tabs.
+- Inventory and tree rows use type icons with three subtle colors: agents are cyan, assets are gold, credentials are violet. Asset and credential groups inherit their family color.
+- Tree rows keep the expand caret and drag-to-reorder behavior; the right-side Order buttons are removed.
+
 ## 0.31.10 — 2026-12-16
 
 - Removed the Graft inspector's **Related** section; the right panel now carries inventory, settings, order and actions only.

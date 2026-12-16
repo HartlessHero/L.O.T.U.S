@@ -17,6 +17,9 @@
   --green: #77d39a;
   --ssh: #77d39a;
   --proxy: #d6a84f;
+  --graft-agent: #65c7d8;
+  --graft-asset: #d6a84f;
+  --graft-credential: #b6a0e0;
   --radius: 10px;
   --shell-height: calc(100vh - 7rem);
   --shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
@@ -586,13 +589,20 @@ body.sheet-open { overflow: hidden; }
 .env-focus-removed { opacity: 0.55; border-style: dashed; }
 .env-focus-show-removed { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--muted); }
 .graft-inventory-group { margin-top: 0.7rem; }
-.graft-inventory-group h4 { margin: 0 0 0.35rem; font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.graft-inventory-group h4 { display: flex; align-items: center; gap: 0.4rem; margin: 0 0 0.35rem; font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .graft-inventory-list { display: flex; flex-direction: column; gap: 0.35rem; max-height: 11rem; overflow: auto; padding-right: 0.2rem; }
-.graft-inventory-chip { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; width: 100%; padding: 0.45rem 0.55rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); color: var(--ink); text-align: left; cursor: grab; }
+.graft-inventory-chip { display: flex; align-items: center; justify-content: flex-start; gap: 0.5rem; width: 100%; padding: 0.45rem 0.55rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); color: var(--ink); text-align: left; cursor: grab; }
 .graft-inventory-chip:hover { border-color: var(--teal); }
 .graft-inventory-chip.dragging { opacity: 0.45; }
-.graft-inventory-name { font-size: 0.82rem; }
+.graft-inventory-name { flex: 1; font-size: 0.82rem; }
 .graft-inventory-meta { font-size: 0.7rem; color: var(--muted); }
+.graft-type-icon { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; }
+.graft-type-icon svg { width: 1rem; height: 1rem; }
+.graft-type-icon.agent { color: var(--graft-agent); }
+.graft-type-icon.asset { color: var(--graft-asset); }
+.graft-type-icon.credential { color: var(--graft-credential); }
+.graft-type-icon.group { color: var(--muted); }
+.env-focus-mark-icon svg { width: 15px; height: 15px; }
 .graft-drop-target.drop-over { outline: 2px solid var(--teal); outline-offset: 2px; }
 
 /* Enrollment */
@@ -881,17 +891,17 @@ body.sheet-open { overflow: hidden; }
 .env-focus-node:hover { background: var(--panel); }
 .env-focus-node:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
 .env-focus-node.selected { background: var(--teal-soft); border-color: rgba(78, 199, 180, 0.5); border-left-color: var(--teal); }
-.env-focus-group > .env-focus-node { border-left-color: var(--gold); }
-.env-focus-group > .env-focus-node .env-focus-title strong { color: var(--gold); }
-.env-focus-group > .env-focus-node .env-focus-mark { color: var(--gold); background: transparent; border-color: rgba(214, 168, 79, 0.5); }
-.env-focus-credentialgroup > .env-focus-node { border-left-color: #76b9e8; }
+.env-focus-group > .env-focus-node { border-left-color: var(--line); }
+.env-focus-group > .env-focus-node .env-focus-title strong { color: var(--text); }
+.env-focus-group > .env-focus-node .env-focus-mark { color: var(--muted); background: rgba(147, 169, 183, 0.08); border-color: var(--line); }
+.env-focus-credentialgroup > .env-focus-node { border-left-color: var(--graft-credential); }
 .env-focus-credentialgroup > .env-focus-node .env-focus-mark {
-  color: #76b9e8;
-  background: rgba(118, 185, 232, 0.12);
-  border-color: rgba(118, 185, 232, 0.35);
+  color: var(--graft-credential);
+  background: rgba(182, 160, 224, 0.12);
+  border-color: rgba(182, 160, 224, 0.32);
 }
-.env-focus-agent > .env-focus-node { border-left-color: #76b9e8; }
-.env-focus-credential > .env-focus-node { border-left-color: var(--gold); }
+.env-focus-agent > .env-focus-node { border-left-color: var(--graft-agent); }
+.env-focus-credential > .env-focus-node { border-left-color: var(--graft-credential); }
 .env-focus-credentials > .env-focus-node {
   min-height: 30px;
   padding: 0.2rem 0.4rem;
@@ -901,9 +911,9 @@ body.sheet-open { overflow: hidden; }
 .env-focus-credentials .env-focus-mark {
   width: 22px;
   height: 22px;
-  color: var(--gold);
-  background: var(--gold-soft);
-  border-color: rgba(214, 168, 79, 0.28);
+  color: var(--graft-credential);
+  background: rgba(182, 160, 224, 0.12);
+  border-color: rgba(182, 160, 224, 0.28);
   font-size: 0.58rem;
 }
 .env-focus-credentials .env-focus-title strong {
@@ -914,9 +924,9 @@ body.sheet-open { overflow: hidden; }
   text-transform: uppercase;
 }
 .env-focus-credentials .env-focus-sub { font-size: 0.66rem; }
-.env-focus-host > .env-focus-node { border-left-color: #526b7a; background: rgba(15, 27, 36, 0.5); }
-.env-focus-assetgroup > .env-focus-node { border-left-color: #526b7a; background: rgba(15, 27, 36, 0.5); }
-.env-focus-asset > .env-focus-node { border-left-color: #3c5b6b; }
+.env-focus-host > .env-focus-node { border-left-color: var(--graft-asset); background: rgba(15, 27, 36, 0.5); }
+.env-focus-assetgroup > .env-focus-node { border-left-color: var(--graft-asset); background: rgba(15, 27, 36, 0.5); }
+.env-focus-asset > .env-focus-node { border-left-color: var(--graft-asset); }
 .env-focus-direct > .env-focus-node { border-left-color: var(--teal); }
 .env-focus-root > .env-focus-node { border-left-color: var(--teal); background: rgba(78, 199, 180, 0.08); }
 .env-focus-caret {
@@ -955,6 +965,14 @@ body.sheet-open { overflow: hidden; }
 .env-focus-assetgroup .env-focus-mark { color: var(--muted); background: rgba(147, 169, 183, 0.08); }
 .env-focus-asset .env-focus-mark { color: var(--teal); background: var(--teal-soft); }
 .env-focus-direct .env-focus-mark { color: var(--teal); background: var(--teal-soft); }
+.env-focus-agent .env-focus-mark,
+.env-focus-agents .env-focus-mark { color: var(--graft-agent); background: rgba(101, 199, 216, 0.12); border-color: rgba(101, 199, 216, 0.34); }
+.env-focus-asset .env-focus-mark,
+.env-focus-assetgroup .env-focus-mark,
+.env-focus-host .env-focus-mark { color: var(--graft-asset); background: rgba(214, 168, 79, 0.12); border-color: rgba(214, 168, 79, 0.32); }
+.env-focus-credential .env-focus-mark,
+.env-focus-credentialgroup .env-focus-mark,
+.env-focus-direct .env-focus-mark { color: var(--graft-credential); background: rgba(182, 160, 224, 0.12); border-color: rgba(182, 160, 224, 0.32); }
 .env-focus-main { min-width: 0; }
 .env-focus-title { display: flex; align-items: center; gap: 0.4rem; min-width: 0; }
 .env-focus-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 620; letter-spacing: -0.01em; }
@@ -1015,15 +1033,16 @@ body.sheet-open { overflow: hidden; }
 .env-focus-legend { display: inline-flex; align-items: center; gap: 0.3rem; }
 .env-focus-legend i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; }
 .env-focus-legend.group i { background: var(--teal); }
-.env-focus-legend.agent i { background: #76b9e8; }
-.env-focus-legend.credential i { background: var(--gold); }
-.env-focus-legend.credential-group i { background: #76b9e8; }
-.env-focus-legend.asset i { background: #8bc7a4; }
-.env-focus-legend.host i { background: #526b7a; }
+.env-focus-legend.agent i { background: var(--graft-agent); }
+.env-focus-legend.credential i { background: var(--graft-credential); }
+.env-focus-legend.credential-group i { background: var(--graft-credential); }
+.env-focus-legend.asset i { background: var(--graft-asset); }
+.env-focus-legend.host i { background: var(--graft-asset); }
 .env-focus-hint { margin-left: auto; }
 .env-focus-inspector { display: flex; flex-direction: column; overflow: hidden; }
 .env-focus-inspector-head { padding: 1rem 1rem 0.9rem; border-bottom: 1px solid var(--line-soft); }
 .env-focus-inspector-head .eyebrow { margin: 0 0 0.4rem; }
+.env-focus-inspector-head > h2 { margin: 0; font-size: 1.16rem; letter-spacing: -0.025em; }
 .env-focus-inspector-title { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }
 .env-focus-inspector-title h2 { margin: 0; font-size: 1.16rem; letter-spacing: -0.025em; }
 .env-focus-kind {

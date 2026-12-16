@@ -230,8 +230,6 @@ function activateTab(name) {
   }
   if (title === "environment") {
     renderEnvironmentFocus();
-  } else {
-    restoreGraftSheets();
   }
   if (title === "activity") {
     loadEvents().catch((error) => message(error.message, "error"));
@@ -1592,7 +1590,6 @@ function closeSheetScrim() {
   if (anySheetOpen()) return;
   el("sheet-scrim").hidden = true;
   document.body.classList.remove("sheet-open");
-  syncGraftSettingsEmpty();
 }
 
 function openCredentialGroupSheet(opener = null) {
@@ -3284,6 +3281,34 @@ function renderAgentSheet(agentId) {
   renderAgentDirectEditor(agentId);
 }
 
+function graftTypeCategory(kind) {
+  if (kind === "agent" || kind === "agents") return "agent";
+  if (kind === "asset" || kind === "assetgroup" || kind === "assets" || kind === "host") return "asset";
+  if (kind === "credential" || kind === "credentialgroup" || kind === "credentials" || kind === "direct") return "credential";
+  return "group";
+}
+
+function graftTypeIconSvg(kind) {
+  const category = graftTypeCategory(kind);
+  if (category === "agent") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 17h6"/></svg>';
+  }
+  if (category === "asset") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>';
+  }
+  if (category === "credential") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8"/><path d="M16 7l2 2"/><path d="M18 5l2 2"/></svg>';
+  }
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M6 8v3a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V8"/><path d="M12 14v2"/></svg>';
+}
+
+function graftTypeIcon(kind, className = "graft-type-icon") {
+  const icon = document.createElement("span");
+  icon.className = `${className} ${graftTypeCategory(kind)}`;
+  icon.innerHTML = graftTypeIconSvg(kind);
+  return icon;
+}
+
 function graftInventoryChip(kind, id, label, meta) {
   const chip = document.createElement("button");
   chip.type = "button";
@@ -3292,6 +3317,7 @@ function graftInventoryChip(kind, id, label, meta) {
   chip.dataset.kind = kind;
   chip.dataset.id = id;
   chip.title = `Drag ${label} onto an access group`;
+  chip.append(graftTypeIcon(kind));
   const name = document.createElement("span");
   name.className = "graft-inventory-name";
   name.textContent = label;
@@ -3313,12 +3339,12 @@ function graftInventoryChip(kind, id, label, meta) {
   return chip;
 }
 
-function graftInventorySection(title, entries) {
+function graftInventorySection(title, entries, kind) {
   if (!entries.length) return null;
   const section = document.createElement("section");
   section.className = "graft-inventory-group";
   const head = document.createElement("h4");
-  head.textContent = title;
+  head.append(graftTypeIcon(kind), document.createTextNode(title));
   section.append(head);
   const list = document.createElement("div");
   list.className = "graft-inventory-list";
@@ -3347,11 +3373,11 @@ function renderGraftInventory() {
     .filter((item) => graftVisible("credential", item.id))
     .map((item) => graftInventoryChip("credential", item.id, item.name || item.id, itemTypeLabel(item.type)));
   for (const section of [
-    graftInventorySection("Agents", agents),
-    graftInventorySection("Asset groups", assetGroups),
-    graftInventorySection("Assets", assets),
-    graftInventorySection("Credential groups", credentialGroups),
-    graftInventorySection("Credentials", credentials),
+    graftInventorySection("Agents", agents, "agent"),
+    graftInventorySection("Asset groups", assetGroups, "assetgroup"),
+    graftInventorySection("Assets", assets, "asset"),
+    graftInventorySection("Credential groups", credentialGroups, "credentialgroup"),
+    graftInventorySection("Credentials", credentials, "credential"),
   ]) {
     if (section) host.append(section);
   }
@@ -3449,65 +3475,6 @@ async function addGroupMember(groupId, kind, id, label = "") {
   const applied = await saveGroupPayload(group, overrides);
   const created = applied?.created || 0;
   message(`${name || "Item"} added to ${group.name}.${created ? ` ${created} policy${created === 1 ? "" : "ies"} generated.` : " Policy already matched."}`);
-}
-
-function openGraftSettings(kind, id, opener = null) {
-  if (!id) return;
-  if (kind === "group") {
-    beginGroupEdit(id, opener);
-    embedGraftSheet("group-sheet");
-  } else if (kind === "agent") {
-    openAgentSheet(id, opener);
-    embedGraftSheet("agent-sheet");
-  } else if (kind === "credential") {
-    selectItem(id)
-      .then(() => beginCredentialEdit())
-      .then(() => embedGraftSheet("credential-sheet"))
-      .catch((error) => message(error.message));
-  } else if (kind === "credentialgroup") {
-    beginCredentialGroupEdit(id);
-    embedGraftSheet("credential-group-sheet");
-  } else if (kind === "asset") {
-    beginAssetEdit(id);
-    embedGraftSheet("asset-sheet");
-  } else if (kind === "assetgroup") {
-    beginAssetGroupEdit(id);
-    embedGraftSheet("asset-group-sheet");
-  }
-}
-
-function embedGraftSheet(sheetId) {
-  const host = el("env-focus-settings");
-  const sheet = el(sheetId);
-  if (!host || !sheet) return;
-  for (const otherId of ["group-sheet", "agent-sheet", "credential-sheet", "credential-group-sheet", "asset-sheet", "asset-group-sheet"]) {
-    if (otherId === sheetId) continue;
-    const other = el(otherId);
-    if (other && other.parentElement === host) other.hidden = true;
-  }
-  host.append(sheet);
-  sheet.hidden = false;
-  sheet.classList.add("embedded");
-  el("sheet-scrim").hidden = true;
-  document.body.classList.remove("sheet-open");
-  el("env-focus-settings-empty").hidden = true;
-}
-
-function syncGraftSettingsEmpty() {
-  const host = el("env-focus-settings");
-  if (!host) return;
-  const visible = [...host.querySelectorAll(".sheet")].some((sheet) => !sheet.hidden);
-  el("env-focus-settings-empty").hidden = visible;
-}
-
-function restoreGraftSheets() {
-  const host = el("env-focus-settings");
-  if (!host) return;
-  for (const sheet of [...host.querySelectorAll(".sheet")]) {
-    sheet.hidden = true;
-    sheet.classList.remove("embedded");
-    document.body.append(sheet);
-  }
 }
 
 function envCard(kind, id, title, meta, hint, risk = false) {
@@ -3908,20 +3875,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   const mark = document.createElement("span");
   mark.className = "env-focus-mark";
   mark.setAttribute("aria-hidden", "true");
-  mark.textContent = options.mark || {
-    root: "EN",
-    group: "G",
-    agent: "A",
-    credential: "C",
-    credentialgroup: "CG",
-    credentials: "C",
-    host: "H",
-    agents: "A",
-    asset: "T",
-    assetgroup: "AG",
-    assets: "T",
-    direct: "D",
-  }[kind] || "?";
+  mark.append(graftTypeIcon(kind, "env-focus-mark-icon"));
 
   const main = document.createElement("div");
   main.className = "env-focus-main";
@@ -4260,167 +4214,6 @@ function moveFocusNode(event, li, direction) {
   persistFocusList(parent);
   setFocusSelection(li.dataset.kind, li.dataset.nodeId);
   message("Branch reordered in this browser.");
-}
-
-function moveFocusSelected(direction) {
-  const li = document.querySelector("#env-focus-tree .env-focus-node.selected")?.closest("li");
-  if (!li) return;
-  moveFocusNode({ stopPropagation() {} }, li, direction);
-}
-
-function setFocusSelection(kind, id) {
-  state.selectedEnvironment = { kind, id };
-  syncEnvironmentSelection();
-  renderEnvironmentFocus();
-}
-
-function focusPathFrom(li) {
-  const path = [];
-  let cursor = li;
-  while (cursor && cursor.id !== "env-focus-tree") {
-    if (cursor.dataset?.label) path.unshift(cursor.dataset.label);
-    cursor = cursor.parentElement?.closest("li");
-  }
-  return path;
-}
-
-function addFocusAction(label, className, handler) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = className;
-  button.textContent = label;
-  button.addEventListener("click", handler);
-  el("env-focus-actions").append(button);
-}
-
-let lastInspectorSelection = null;
-
-function clearGraftSettings() {
-  const host = el("env-focus-settings");
-  if (!host) return;
-  for (const sheet of host.querySelectorAll(".sheet")) sheet.hidden = true;
-  const empty = el("env-focus-settings-empty");
-  if (empty) empty.hidden = false;
-}
-
-function renderEnvironmentFocusInspector() {
-  const selected = state.selectedEnvironment;
-  const node = document.querySelector("#env-focus-tree .env-focus-node.selected");
-  const li = node?.closest("li");
-  const kind = selected?.kind || "none";
-  const selectionKey = selected ? `${selected.kind}:${selected.id}` : "none";
-  if (selectionKey !== lastInspectorSelection) {
-    clearGraftSettings();
-    lastInspectorSelection = selectionKey;
-  }
-  const title = li?.dataset.label || (kind === "none" ? "Select a branch" : "Selected");
-  const path = li ? focusPathFrom(li) : [];
-  const pathNode = el("env-focus-path");
-  pathNode.textContent = "";
-  path.forEach((part, index) => {
-    const chip = document.createElement("span");
-    chip.className = "chip";
-    chip.textContent = part;
-    pathNode.append(chip);
-    if (index < path.length - 1) {
-      const arrow = document.createElement("span");
-      arrow.className = "arrow";
-      arrow.textContent = "→";
-      pathNode.append(arrow);
-    }
-  });
-
-  const group = kind === "group" ? groupById(selected.id) : null;
-  const agent = kind === "agent" ? agentById(selected.id) : null;
-  const item = kind === "credential" ? itemById(selected.id) : null;
-  const asset = kind === "asset" ? assetById(selected.id) : null;
-  const assetGroup = kind === "assetgroup" ? assetGroupById(selected.id) : null;
-  const credentialGroup = kind === "credentialgroup" ? credentialGroupById(selected.id) : null;
-
-  el("env-focus-title").textContent = title;
-  el("env-focus-kind").textContent = kind === "none"
-    ? environmentLens.charAt(0).toUpperCase() + environmentLens.slice(1)
-    : kind === "direct" ? "Exceptions"
-      : kind === "group" ? (environmentLens === "agents" ? "Agent group" : "Access group")
-        : kind === "assetgroup" ? "Asset group"
-          : kind === "credentialgroup" ? "Credential group"
-            : kind;
-  el("env-focus-meta").textContent = "";
-  el("env-focus-note").textContent = "";
-  el("env-focus-actions").textContent = "";
-  el("env-focus-up").disabled = true;
-  el("env-focus-down").disabled = true;
-
-  if (li) {
-    const siblings = [...li.parentElement.children].filter((entry) => entry.classList.contains("env-focus-item"));
-    const index = siblings.indexOf(li);
-    el("env-focus-up").disabled = li.parentElement.id === "env-focus-tree" || index <= 0;
-    el("env-focus-down").disabled = li.parentElement.id === "env-focus-tree" || index === siblings.length - 1;
-  }
-
-  if (group) {
-    el("env-focus-meta").textContent = `${plural(group.agent_ids.length, "agent", "agents")} · ${plural(group.item_ids.length, "credential", "credentials")}${group.can_unlock ? " · can unlock the vault" : ""}`;
-    el("env-focus-note").textContent = environmentLens === "agents"
-      ? "An agent group. Each agent below shows the assets and credentials it can reach."
-      : "A named bundle of credentials and agents. Membership is the access boundary.";
-    addFocusAction("Edit group", "", () => beginGroupEdit(group.id, el("env-focus-actions")));
-  } else if (agent) {
-    const groups = groupsForAgent(agent.id);
-    const direct = directItemsForAgent(agent.id);
-    el("env-focus-meta").textContent = `${agent.status} · ${plural(groups.length, "group", "groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
-    el("env-focus-note").textContent = "A machine identity. Its branch shows every path it can take to a credential.";
-    addFocusAction("Edit access", "", () => openAgentSheet(agent.id, el("env-focus-actions")));
-    if (groups.length) addFocusAction("Open Agents", "quiet", () => activateTab("agents"));
-  } else if (item) {
-    const targets = (item.asset_ids || []).map((id) => assetById(id)).filter(Boolean);
-    el("env-focus-meta").textContent = `${itemTypeLabel(item.type)} · ${plural(targets.length + (item.asset_group_ids || []).length, "target", "targets")} · version ${item.version}`;
-    el("env-focus-note").textContent = "A stored secret. Align it to targets from an asset branch here in Graft; Graft membership decides where it is authorized.";
-    const groupPaths = state.groups.filter((group) => group.item_ids.includes(item.id));
-    const directAgents = state.agents.filter((agent) => directItemsForAgent(agent.id).includes(item.id));
-    addFocusAction("Open credential", "", () => {
-      activateTab("credentials");
-      selectItem(item.id).catch((error) => message(error.message));
-    });
-    addFocusAction("Edit credential", "quiet", () => {
-      selectItem(item.id)
-        .then(() => beginCredentialEdit())
-        .catch((error) => message(error.message));
-    });
-  } else if (asset) {
-    const users = state.items.filter((entry) => credentialUsesAsset(entry, asset.id));
-    el("env-focus-meta").textContent = `${assetKindLabel(asset.kind)} · ${asset.address}${asset.port !== 22 && asset.kind === "host" ? `:${asset.port}` : ""}`;
-    el("env-focus-note").textContent = asset.kind === "network"
-      ? "A network is a grouping scope. It does not authorize every address in the CIDR for SSH."
-      : "A target asset. Credential alignment decides which stored secrets can reach it; Graft membership authorizes their use.";
-    addFocusAction("Edit asset", "", () => beginAssetEdit(asset.id));
-    addFocusAction("Align credential", "quiet", () => openAlignmentSheet(el("env-focus-actions")));
-    addFocusAction("Align credential group", "quiet", () => openCredentialGroupAlignSheet(asset.id, "asset", el("env-focus-actions")));
-    addFocusAction("Open Assets", "quiet", () => activateTab("assets"));
-  } else if (assetGroup) {
-    const members = assetGroup.asset_ids.map((id) => assetById(id)).filter(Boolean);
-    const groups = accessGroupsForAssetGroup(assetGroup);
-    el("env-focus-meta").textContent = `${plural(members.length, "asset", "assets")} · ${accessRelationLabel(groups)}`;
-    el("env-focus-note").textContent = "A reusable bundle of targets. Membership is a view over the assets, not a copy.";
-    addFocusAction("Open Assets", "", () => activateTab("assets"));
-    addFocusAction("Align credential group", "quiet", () => openCredentialGroupAlignSheet(assetGroup.id, "assetgroup", el("env-focus-actions")));
-    addFocusAction("Edit asset group", "quiet", () => beginAssetGroupEdit(assetGroup.id));
-  } else if (credentialGroup) {
-    const members = credentialGroup.item_ids.map((id) => itemById(id)).filter(Boolean);
-    const groups = accessGroupsForCredentialGroup(credentialGroup);
-    el("env-focus-meta").textContent = `${plural(members.length, "credential", "credentials")} · ${accessRelationLabel(groups)}`;
-    el("env-focus-note").textContent = "A credential group organizes stored secrets. Membership is a label; it does not grant access.";
-    addFocusAction("Open Credentials", "", () => activateTab("credentials"));
-    addFocusAction("Edit credential group", "quiet", () => beginCredentialGroupEdit(credentialGroup.id));
-  } else {
-    el("env-focus-meta").textContent = "Select a group, agent, credential, or asset.";
-    el("env-focus-note").textContent = "The tree is Graft. Use the arrows to arrange branches; access is edited from the actions.";
-  }
-  if (["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(kind)) {
-    const hidden = graftHidden(kind, selected.id);
-    addFocusAction(hidden ? "Restore to Graft" : "Remove from Graft", "danger", () => {
-      setGraftHidden(kind, selected.id, !hidden).catch((error) => message(error.message));
-    });
-  }
 }
 
 function focusAgentLensItem(agent) {
@@ -5084,7 +4877,6 @@ function renderEnvironmentFocus() {
   container.textContent = "";
   if (top.children.length) container.append(top);
   expandFocusTree(container);
-  renderEnvironmentFocusInspector();
 }
 
 function openAgentSheet(agentId, opener = null) {
@@ -7574,20 +7366,6 @@ if (showRemoved) {
     renderEnvironment();
   });
 }
-el("env-focus-up").addEventListener("click", () => moveFocusSelected(-1));
-el("env-focus-down").addEventListener("click", () => moveFocusSelected(1));
-
-el("env-focus-tree").addEventListener("click", (event) => {
-  if (event.target.closest("button")) return;
-  const node = event.target.closest(".env-focus-node");
-  if (!node) return;
-  const kind = node.dataset.kind;
-  const id = node.dataset.id;
-  if (["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(kind)) {
-    openGraftSettings(kind, id, node);
-  }
-});
-
 el("env-tree-edit").addEventListener("click", () => {
   const selected = state.selectedEnvironment;
   if (selected?.kind === "group") beginGroupEdit(selected.id, el("env-tree-edit"));
