@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.8 — 2026-12-16
+
+- The legacy Graft group action now removes the group from Graft instead of deleting it, matching the non-destructive rule.
+
 ## 0.31.7 — 2026-12-16
 
 - The Settings section now leads the Graft inspector, directly under the selected node's header.

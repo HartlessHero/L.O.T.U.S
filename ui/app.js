@@ -3565,6 +3565,7 @@ function renderEnvironmentTree() {
     summary.textContent = `${plural(group.agent_ids.length, "agent", "agents")} · ${plural(group.item_ids.length, "credential", "credentials")}`;
     actions.hidden = false;
     el("env-tree-edit").textContent = "Edit group";
+    el("env-tree-delete").textContent = "Remove from Graft";
     show("env-tree-delete", true);
   } else if (agent) {
     root = agentTreeRoot(agent.id);
@@ -7404,8 +7405,7 @@ el("env-tree-edit").addEventListener("click", () => {
 el("env-tree-delete").addEventListener("click", () => {
   const selected = state.selectedEnvironment;
   if (selected?.kind === "group") {
-    const group = groupById(selected.id);
-    if (group) deleteGroup(group.id, group.name);
+    setGraftHidden("group", selected.id, true).catch((error) => message(error.message));
   }
 });
 
