@@ -171,9 +171,18 @@ function setFocusIndent(li, kind, id, delta) {
     }
     const parentKey = focusNodeKey(parentLi.dataset.kind, parentLi.dataset.nodeId);
     if (parentKey === key || parentLi.contains(li) || li.contains(parentLi)) return;
-    ensureFocusChildList(parentLi).append(li);
+    const childList = ensureFocusChildList(parentLi);
+    childList.hidden = false;
+    if (focusBranchStartsClosed(parentLi)) state.expandedGraftGroups.add(parentKey);
+    const caret = parentLi.querySelector(":scope > .env-focus-node > .env-focus-caret");
+    if (caret) {
+      caret.textContent = "▾";
+      caret.setAttribute("aria-label", "Collapse branch");
+    }
+    childList.append(li);
     envFocusParents[key] = parentKey;
     saveEnvFocusParents();
+    applyNestedMembership(kind, id, parentLi.dataset.kind, parentLi.dataset.nodeId);
     message(`Nested ${li.dataset.label || "item"} under ${parentLi.dataset.label || "the row above"}.`);
     return;
   }
@@ -3687,6 +3696,98 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
     : "Those credentials are already linked.");
 }
 
+async function applyNestedMembership(kind, id, parentKind, parentId) {
+  try {
+    if (["asset", "assetgroup"].includes(parentKind) && ["credential", "credentialgroup"].includes(kind)) {
+      await linkCredentialToAsset({ kind, id }, parentKind, parentId);
+      return;
+    }
+    if (parentKind === "assetgroup" && kind === "asset") {
+      const group = assetGroupById(parentId);
+      if (!group) return;
+      await api(`/api/asset-groups/${parentId}`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: group.name,
+          description: group.description || "",
+          asset_ids: [...new Set([...group.asset_ids, id])],
+        }),
+      });
+      await loadManagement();
+      message("Asset nested and linked to its asset group.");
+      return;
+    }
+    if (parentKind === "credentialgroup" && kind === "credential") {
+      const group = credentialGroupById(parentId);
+      if (!group) return;
+      await api(`/api/credential-groups/${parentId}`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: group.name,
+          description: group.description || "",
+          item_ids: [...new Set([...group.item_ids, id])],
+        }),
+      });
+      await loadManagement();
+      message("Credential nested and added to its credential group.");
+      return;
+    }
+    if (parentKind === "group" && ["agent", "asset", "credential", "assetgroup", "credentialgroup"].includes(kind)) {
+      const group = groupById(parentId);
+      if (!group) return;
+      const overrides = {};
+      if (kind === "agent") overrides.agent_ids = [...new Set([...group.agent_ids, id])];
+      if (kind === "asset") overrides.asset_ids = [...new Set([...group.asset_ids, id])];
+      if (kind === "credential") overrides.item_ids = [...new Set([...group.item_ids, id])];
+      if (kind === "assetgroup") overrides.asset_group_ids = [...new Set([...group.asset_group_ids, id])];
+      if (kind === "credentialgroup") overrides.credential_group_ids = [...new Set([...group.credential_group_ids, id])];
+      await saveGroupPayload(group, overrides);
+      message("Nested item added to the access group.");
+    }
+  } catch (error) {
+    message(error.message, "error");
+  }
+}
+
+function makeNestDropTarget(node, targetKind, targetId) {
+  node.addEventListener("dragover", (event) => {
+    const types = event.dataTransfer?.types || [];
+    if (!types.includes("application/x-lotus-graft-member") && !types.includes("text/plain")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    node.classList.add("drop-over");
+  });
+  node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
+  node.addEventListener("drop", (event) => {
+    const payload = graftDragPayload(event);
+    if (!payload || payload.kind === targetKind) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    node.classList.remove("drop-over");
+    const targetLi = node.closest("li.env-focus-item");
+    if (!targetLi) return;
+    const targetKey = focusNodeKey(targetLi.dataset.kind, targetLi.dataset.nodeId);
+    const source = document.querySelector(
+      `#env-focus-tree li.env-focus-item[data-kind="${CSS.escape(payload.kind)}"][data-node-id="${CSS.escape(payload.id)}"]`,
+    );
+    if (source && source !== targetLi && !source.contains(targetLi) && !targetLi.contains(source)) {
+      const childList = ensureFocusChildList(targetLi);
+      childList.hidden = false;
+      if (focusBranchStartsClosed(targetLi)) state.expandedGraftGroups.add(targetKey);
+      const caret = targetLi.querySelector(":scope > .env-focus-node > .env-focus-caret");
+      if (caret) {
+        caret.textContent = "▾";
+        caret.setAttribute("aria-label", "Collapse branch");
+      }
+      childList.append(source);
+    }
+    envFocusParents[focusNodeKey(payload.kind, payload.id)] = targetKey;
+    saveEnvFocusParents();
+    applyNestedMembership(payload.kind, payload.id, targetKind, targetId);
+    message(`Nested ${payload.label || payload.kind} one level deeper.`);
+  });
+}
+
 function makeGraftDropTarget(node, groupId) {
   node.classList.add("graft-drop-target");
   node.addEventListener("dragover", (event) => {
@@ -4283,7 +4384,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
 
   node.append(caret, mark, main, tools);
   makeLikeItemDropTarget(node, kind, id);
-  makeCredentialAssetDropTarget(node, kind, id);
+  makeNestDropTarget(node, kind, id);
   const select = options.selection === "agent"
     ? (nextKind, nextId) => setAgentFocusSelection(nextKind, nextId)
     : (nextKind, nextId) => setFocusSelection(nextKind, nextId);

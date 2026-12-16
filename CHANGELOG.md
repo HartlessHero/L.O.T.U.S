@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.20 — 2026-12-16
+
+- Nesting a credential or credential group under an asset now writes the asset link; nesting an asset under an asset group or a credential under a credential group writes that membership; nesting under an access group adds the item to the group. The tab hierarchy is no longer purely visual for those cases.
+
 ## 0.31.19 — 2026-12-16
 
 - Tab left and tab right now reparent rows in the canvas instead of only adding a visual margin, so the tree connector lines redraw with the nesting automatically.
