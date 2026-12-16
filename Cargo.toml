@@ -11,9 +11,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.29.1"
+version = "0.30.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

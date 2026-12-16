@@ -2884,7 +2884,9 @@ function itemSupportsBrokered(itemId) {
   const item = itemById(itemId);
   return (
     Array.isArray(item?.use_modes) &&
-    (item.use_modes.includes("proxy") || item.use_modes.includes("ssh_exec"))
+    (item.use_modes.includes("proxy") ||
+      item.use_modes.includes("ssh_exec") ||
+      item.use_modes.includes("snmp"))
   );
 }
 
@@ -6109,9 +6111,12 @@ function syncSshFields() {
       : cisco
         ? "Login password"
         : snmp
-          ? "SNMP community or auth passphrase"
+          ? "Optional; SNMPv3 credentials use the fields below"
           : "Password";
   el("item-secret").required = !snmp;
+  if (el("item-snmp-auth-password")) {
+    el("item-snmp-auth-password").required = snmp;
+  }
   el("item-secret").placeholder = ssh
     ? "Generate a key, or paste an existing OpenSSH private key"
     : token
@@ -6134,13 +6139,26 @@ const CREDENTIAL_FIELD_IDS = {
   snmp_priv_password: "item-snmp-priv-password",
 };
 
+function normalizeSnmpProtocol(key, value) {
+  const compact = value.toLowerCase().replace(/[-_\s]/g, "");
+  if (key === "snmp_auth_protocol" && (compact === "sha" || compact === "sha1")) return "sha1";
+  return compact;
+}
+
 function collectCredentialFields(type) {
   if (type !== "cisco" && type !== "snmp") return null;
   const fields = {};
   for (const [key, id] of Object.entries(CREDENTIAL_FIELD_IDS)) {
     if (key === "enable_password" && type !== "cisco") continue;
-    const value = el(id).value.trim();
+    let value = el(id).value.trim();
+    if (key.endsWith("_protocol") && value) {
+      value = normalizeSnmpProtocol(key, value);
+    }
     if (value) fields[key] = value;
+  }
+  if (type === "snmp") {
+    fields.snmp_version = "v3";
+    delete fields.snmp_community;
   }
   return fields;
 }

@@ -347,9 +347,44 @@ fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
 
+/// A signed SNMPv3 request. OIDs are data; the daemon checks the item type,
+/// asset alignment and grant exactly as it does for Brokered SSH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnmpRequest {
+    pub agent_id: String,
+    pub item_id: String,
+    pub grant_id: String,
+    pub asset_id: String,
+    /// Optional destination for a network asset. A host asset uses its address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    /// Optional UDP port; zero means 161.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub port: u16,
+    pub operation: SnmpOperation,
+    pub oids: Vec<String>,
+    pub nonce: String,
+    pub issued_at: i64,
+    #[serde(default = "default_exec_timeout")]
+    pub timeout_s: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnmpOperation {
+    Get,
+    Walk,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedExecRequest {
     pub request: ExecRequest,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedSnmpRequest {
+    pub request: SnmpRequest,
     pub signature: String,
 }
 

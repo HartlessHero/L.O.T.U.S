@@ -2,6 +2,7 @@
 name = "lotus-exec"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 description = "Brokered SSH executor for Lotus Bearer"
 
@@ -10,6 +11,7 @@ getrandom = "0.4.4"
 nix = { version = "0.32.0", features = ["socket", "signal", "process", "user"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+snmp2 = { version = "0.5.3", default-features = false, features = ["v3", "crypto-rust"] }
 zeroize = "1.9.2"
 
 [lints]

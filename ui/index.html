@@ -1058,15 +1058,12 @@
             <input id="item-enable-password" type="password" maxlength="1024" autocomplete="off">
           </div>
           <div>
-            <label for="item-snmp-version">SNMP version <span class="optional">optional</span></label>
+            <label for="item-snmp-version">SNMP version</label>
             <select id="item-snmp-version">
-              <option value="">Not set</option>
-              <option value="v1">v1</option>
-              <option value="v2c">v2c</option>
-              <option value="v3">v3</option>
+              <option value="v3" selected>v3</option>
             </select>
           </div>
-          <div>
+          <div id="snmp-community-field" hidden>
             <label for="item-snmp-community">SNMP community <span class="optional">v1 / v2c</span></label>
             <input id="item-snmp-community" type="password" maxlength="1024" autocomplete="off">
           </div>
@@ -1081,6 +1078,7 @@
               <option value="MD5">MD5</option>
               <option value="SHA">SHA-1</option>
               <option value="SHA-256">SHA-256</option>
+              <option value="SHA-384">SHA-384</option>
               <option value="SHA-512">SHA-512</option>
             </select>
           </div>
@@ -1094,6 +1092,7 @@
               <option value="">Not set</option>
               <option value="DES">DES</option>
               <option value="AES-128">AES-128</option>
+              <option value="AES-192">AES-192</option>
               <option value="AES-256">AES-256</option>
             </select>
           </div>
@@ -1102,7 +1101,7 @@
             <input id="item-snmp-priv-password" type="password" maxlength="1024" autocomplete="off">
           </div>
         </div>
-        <p class="field-hint">Enable and SNMP secrets are encrypted in the vault and appear only after Reveal. Brokered SSH uses the login password; the enable password is not sent automatically.</p>
+        <p class="field-hint">Enable and SNMP secrets are encrypted in the vault and appear only after Reveal. SNMPv3 is the only supported version; v1 and v2c are not accepted. Brokered SSH uses the login password and, when an enable password is present, enters enable mode over the same session.</p>
       </div>
     </form>
     <div class="sheet-actions">

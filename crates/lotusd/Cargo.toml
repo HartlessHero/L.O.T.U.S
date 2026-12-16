@@ -2,6 +2,7 @@
 name = "lotusd"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 description = "Lotus Bearer daemon: GUI and agent listeners"
 

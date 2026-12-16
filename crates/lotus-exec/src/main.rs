@@ -34,17 +34,43 @@ enum AuthKind {
 
 #[derive(Debug, Deserialize)]
 struct Request {
+    #[serde(default = "default_kind")]
+    kind: String,
     host: String,
     #[serde(default)]
     host_key_alias: Option<String>,
     #[serde(default = "default_port")]
     port: u16,
+    #[serde(default)]
     user: String,
+    #[serde(default)]
     command: Vec<String>,
+    #[serde(default)]
     secret: String,
-    auth: AuthKind,
+    #[serde(default)]
+    auth: Option<AuthKind>,
+    #[serde(default)]
+    enable_password: Option<String>,
     #[serde(default = "default_timeout")]
     timeout_s: u64,
+    #[serde(default)]
+    snmp: Option<SnmpRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnmpRequest {
+    auth_protocol: String,
+    auth_password: String,
+    #[serde(default)]
+    priv_protocol: Option<String>,
+    #[serde(default)]
+    priv_password: Option<String>,
+    operation: String,
+    oids: Vec<String>,
+}
+
+fn default_kind() -> String {
+    "ssh".to_owned()
 }
 
 fn default_port() -> u16 {
@@ -199,7 +225,7 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
     }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let request = match read_request(&mut stream) {
+    let mut request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
             let _ = write_response(&mut stream, &Response::error(error));
@@ -207,9 +233,12 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
         }
     };
     let valid = valid_request(&request);
-    let mut secret = request.secret;
+    let mut secret = std::mem::take(&mut request.secret);
+    let mut enable_password = request.enable_password.take().unwrap_or_default();
     let response = if let Err(error) = valid {
         Response::error(error)
+    } else if request.kind == "snmp" {
+        exec_snmp(&request)
     } else {
         exec_ssh(
             config,
@@ -219,11 +248,19 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
             &request.user,
             &request.command,
             &secret,
-            request.auth,
+            request.auth.unwrap_or(AuthKind::Password),
+            (!enable_password.is_empty()).then_some(enable_password.as_str()),
             request.timeout_s,
         )
     };
     secret.zeroize();
+    enable_password.zeroize();
+    if let Some(snmp) = request.snmp.as_mut() {
+        snmp.auth_password.zeroize();
+        if let Some(password) = snmp.priv_password.as_mut() {
+            password.zeroize();
+        }
+    }
     let _ = write_response(&mut stream, &response);
 }
 
@@ -269,35 +306,277 @@ fn valid_request(request: &Request) -> Result<(), String> {
     if !valid_host(&request.host) {
         return Err("invalid host".into());
     }
-    if let Some(alias) = request.host_key_alias.as_deref()
-        && !valid_host(alias)
-    {
-        return Err("invalid host key alias".into());
-    }
-    if request.user.is_empty()
-        || request.user.len() > 64
-        || !request
-            .user
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
-        return Err("invalid user".into());
-    }
-    if request.command.is_empty() || request.command.len() > 64 {
-        return Err("invalid command".into());
-    }
-    for arg in &request.command {
-        if arg.is_empty() || arg.len() > 1024 || arg.contains('\0') {
-            return Err("invalid command argument".into());
-        }
-    }
     if request.port == 0 {
         return Err("invalid port".into());
     }
     if request.timeout_s == 0 || request.timeout_s > 300 {
         return Err("invalid timeout".into());
     }
+    match request.kind.as_str() {
+        "ssh" => {
+            if let Some(alias) = request.host_key_alias.as_deref()
+                && !valid_host(alias)
+            {
+                return Err("invalid host key alias".into());
+            }
+            if !valid_user(&request.user) {
+                return Err("invalid user".into());
+            }
+            if request.command.is_empty() || request.command.len() > 64 {
+                return Err("invalid command".into());
+            }
+            for arg in &request.command {
+                if arg.is_empty() || arg.len() > 1024 || arg.contains('\0') {
+                    return Err("invalid command argument".into());
+                }
+            }
+            if request.auth.is_none() {
+                return Err("missing authentication kind".into());
+            }
+            if let Some(password) = request.enable_password.as_deref() {
+                if password.len() > 256 || password.contains(['\n', '\r', '\0']) {
+                    return Err("invalid enable password".into());
+                }
+                if request.auth != Some(AuthKind::Password) {
+                    return Err("enable mode requires password authentication".into());
+                }
+            }
+        }
+        "snmp" => {
+            if !valid_user(&request.user) {
+                return Err("invalid SNMPv3 user".into());
+            }
+            let Some(snmp) = request.snmp.as_ref() else {
+                return Err("missing SNMP parameters".into());
+            };
+            if !matches!(snmp.operation.as_str(), "get" | "walk") {
+                return Err("invalid SNMP operation".into());
+            }
+            if snmp.oids.is_empty() || snmp.oids.len() > 32 {
+                return Err("invalid OID list".into());
+            }
+            for oid in &snmp.oids {
+                if !valid_oid(oid) {
+                    return Err("invalid OID".into());
+                }
+            }
+            if snmp_auth_protocol(&snmp.auth_protocol).is_none() {
+                return Err("unsupported SNMPv3 auth protocol".into());
+            }
+            if snmp.auth_password.is_empty() || snmp.auth_password.len() > 256 {
+                return Err("invalid SNMPv3 auth password".into());
+            }
+            match snmp.priv_protocol.as_deref() {
+                None => {
+                    if snmp
+                        .priv_password
+                        .as_deref()
+                        .is_some_and(|password| !password.is_empty())
+                    {
+                        return Err("privacy password without a protocol".into());
+                    }
+                }
+                Some(protocol) => {
+                    if snmp_cipher(protocol).is_none() {
+                        return Err("unsupported SNMPv3 privacy protocol".into());
+                    }
+                    match snmp.priv_password.as_deref() {
+                        Some(password) if !password.is_empty() && password.len() <= 256 => {}
+                        _ => return Err("invalid SNMPv3 privacy password".into()),
+                    }
+                }
+            }
+        }
+        _ => return Err("unknown request kind".into()),
+    }
     Ok(())
+}
+
+fn valid_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_oid(oid: &str) -> bool {
+    let oid = oid.trim_start_matches('.');
+    !oid.is_empty()
+        && oid.len() <= 128
+        && oid.split('.').count() >= 2
+        && oid
+            .split('.')
+            .all(|arc| !arc.is_empty() && arc.len() <= 10 && arc.parse::<u32>().is_ok())
+}
+
+fn snmp_auth_protocol(name: &str) -> Option<snmp2::v3::AuthProtocol> {
+    use snmp2::v3::AuthProtocol;
+    match name.to_ascii_lowercase().as_str() {
+        "md5" => Some(AuthProtocol::Md5),
+        "sha1" => Some(AuthProtocol::Sha1),
+        "sha224" => Some(AuthProtocol::Sha224),
+        "sha256" => Some(AuthProtocol::Sha256),
+        "sha384" => Some(AuthProtocol::Sha384),
+        "sha512" => Some(AuthProtocol::Sha512),
+        _ => None,
+    }
+}
+
+fn snmp_cipher(name: &str) -> Option<snmp2::v3::Cipher> {
+    use snmp2::v3::Cipher;
+    match name.to_ascii_lowercase().as_str() {
+        "des" => Some(Cipher::Des),
+        "aes128" => Some(Cipher::Aes128),
+        "aes192" => Some(Cipher::Aes192),
+        "aes256" => Some(Cipher::Aes256),
+        _ => None,
+    }
+}
+
+fn exec_snmp(request: &Request) -> Response {
+    use snmp2::v3;
+    use snmp2::{Oid, SyncSession};
+    use std::str::FromStr;
+
+    let Some(snmp) = request.snmp.as_ref() else {
+        return Response::error("missing SNMP parameters");
+    };
+    let auth_protocol = match snmp_auth_protocol(&snmp.auth_protocol) {
+        Some(protocol) => protocol,
+        None => return Response::error("unsupported SNMPv3 auth protocol"),
+    };
+    let auth = match snmp.priv_protocol.as_deref() {
+        Some(protocol) => {
+            let Some(cipher) = snmp_cipher(protocol) else {
+                return Response::error("unsupported SNMPv3 privacy protocol");
+            };
+            v3::Auth::AuthPriv {
+                cipher,
+                privacy_password: snmp.priv_password.clone().unwrap_or_default().into_bytes(),
+            }
+        }
+        None => v3::Auth::AuthNoPriv,
+    };
+    let security = v3::Security::new(request.user.as_bytes(), snmp.auth_password.as_bytes())
+        .with_auth_protocol(auth_protocol)
+        .with_auth(auth);
+    let timeout = Duration::from_secs(request.timeout_s.min(30));
+    let mut session = match SyncSession::new_v3(
+        (request.host.as_str(), request.port),
+        Some(timeout),
+        1,
+        security,
+    ) {
+        Ok(session) => session,
+        Err(error) => return Response::error(format!("could not open SNMP session: {error}")),
+    };
+    let deadline = Instant::now() + Duration::from_secs(request.timeout_s);
+    let mut varbinds = Vec::new();
+    let mut truncated = false;
+
+    for raw_oid in &snmp.oids {
+        let base = raw_oid.trim_start_matches('.').to_owned();
+        if snmp.operation == "get" {
+            let oid = match Oid::from_str(&base) {
+                Ok(oid) => oid,
+                Err(_) => return Response::error("invalid OID"),
+            };
+            let pdu = match session.get(&oid) {
+                Ok(pdu) => pdu,
+                Err(error) => return Response::error(format!("SNMP get failed: {error}")),
+            };
+            for (oid, value) in pdu.varbinds {
+                varbinds.push(snmp_varbind(oid.to_string(), value));
+            }
+            continue;
+        }
+
+        let mut current = base.clone();
+        let mut count = 0usize;
+        loop {
+            if Instant::now() >= deadline {
+                truncated = true;
+                break;
+            }
+            let next = {
+                let oid = match Oid::from_str(&current) {
+                    Ok(oid) => oid,
+                    Err(_) => return Response::error("invalid OID"),
+                };
+                let mut pdu = match session.getnext(&oid) {
+                    Ok(pdu) => pdu,
+                    Err(error) => return Response::error(format!("SNMP walk failed: {error}")),
+                };
+                let mut next = None;
+                if let Some((oid, value)) = pdu.varbinds.next() {
+                    let text = oid.to_string();
+                    varbinds.push(snmp_varbind(text.clone(), value));
+                    next = Some(text);
+                }
+                next
+            };
+            let Some(next) = next else { break };
+            if !(next == base || next.starts_with(&format!("{base}."))) {
+                break;
+            }
+            count += 1;
+            if count >= 2000 || varbinds.len() >= 4000 {
+                truncated = true;
+                break;
+            }
+            current = next;
+        }
+    }
+
+    let body = serde_json::json!({
+        "operation": snmp.operation,
+        "varbinds": varbinds,
+        "truncated": truncated,
+    });
+    Response {
+        status: Some(0),
+        stdout: body.to_string(),
+        stderr: String::new(),
+        error: None,
+    }
+}
+
+fn snmp_varbind(oid: String, value: snmp2::Value<'_>) -> serde_json::Value {
+    use snmp2::Value as SnmpValue;
+    let (kind, value) = match value {
+        SnmpValue::Boolean(value) => ("boolean", serde_json::json!(value)),
+        SnmpValue::Integer(value) => ("integer", serde_json::json!(value)),
+        SnmpValue::OctetString(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text)
+                if text.chars().all(|character| {
+                    !character.is_control() || character == '\n' || character == '\t'
+                }) =>
+            {
+                ("octet_string", serde_json::json!(text))
+            }
+            _ => ("octet_string", serde_json::json!(hex(bytes))),
+        },
+        SnmpValue::ObjectIdentifier(value) => ("oid", serde_json::json!(value.to_string())),
+        SnmpValue::IpAddress(address) => (
+            "ip_address",
+            serde_json::json!(format!(
+                "{}.{}.{}.{}",
+                address[0], address[1], address[2], address[3]
+            )),
+        ),
+        SnmpValue::Counter32(value) => ("counter32", serde_json::json!(value)),
+        SnmpValue::Unsigned32(value) => ("unsigned32", serde_json::json!(value)),
+        SnmpValue::Timeticks(value) => ("timeticks", serde_json::json!(value)),
+        SnmpValue::Counter64(value) => ("counter64", serde_json::json!(value)),
+        SnmpValue::Opaque(bytes) => ("opaque", serde_json::json!(hex(bytes))),
+        SnmpValue::Null => ("null", serde_json::Value::Null),
+        SnmpValue::NoSuchObject => ("no_such_object", serde_json::Value::Null),
+        SnmpValue::NoSuchInstance => ("no_such_instance", serde_json::Value::Null),
+        SnmpValue::EndOfMibView => ("end_of_mib_view", serde_json::Value::Null),
+        other => ("unsupported", serde_json::json!(format!("{other:?}"))),
+    };
+    serde_json::json!({ "oid": oid, "type": kind, "value": value })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -310,8 +589,15 @@ fn exec_ssh(
     command: &[String],
     secret: &str,
     auth: AuthKind,
+    enable_password: Option<&str>,
     timeout_s: u64,
 ) -> Response {
+    if let Some(enable) = enable_password
+        && !enable.is_empty()
+        && auth == AuthKind::Password
+    {
+        return exec_ssh_enable(config, host, port, user, command, secret, enable, timeout_s);
+    }
     if !config.ssh.is_file() {
         return Response::error("ssh binary is missing");
     }
@@ -473,6 +759,271 @@ fn exec_ssh(
     }
 }
 
+fn remote_command_line(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|argument| sh_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sh_quote(argument: &str) -> String {
+    if !argument.is_empty()
+        && argument.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'@' | b',' | b'%' | b'+'
+                )
+        })
+    {
+        argument.to_owned()
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    }
+}
+
+/// Cisco enable mode needs an interactive SSH session: the executor sends
+/// `enable`, waits for the password prompt, and only then runs the command.
+/// The enable password travels over stdin, never in argv or the environment.
+#[allow(clippy::too_many_arguments)]
+fn exec_ssh_enable(
+    config: &Config,
+    host: &str,
+    port: u16,
+    user: &str,
+    command: &[String],
+    secret: &str,
+    enable_password: &str,
+    timeout_s: u64,
+) -> Response {
+    if !config.ssh.is_file() {
+        return Response::error("ssh binary is missing");
+    }
+    let tag = match random_tag() {
+        Ok(tag) => tag,
+        Err(_) => return Response::error("randomness failed"),
+    };
+    let password_path = config.data_dir.join(format!("password-{tag}"));
+    let askpass_path = config.data_dir.join(format!("askpass-{tag}.sh"));
+    let cleanup = || {
+        let _ = fs::remove_file(&password_path);
+        let _ = fs::remove_file(&askpass_path);
+    };
+    if let Err(error) = write_private(&password_path, secret.as_bytes(), 0o600) {
+        cleanup();
+        return Response::error(format!("could not stage SSH password: {error}"));
+    }
+    let script = "#!/bin/sh\ncat \"$LOTUS_ASKPASS_FILE\"\n";
+    if let Err(error) = write_private(&askpass_path, script.as_bytes(), 0o700) {
+        cleanup();
+        return Response::error(format!("could not stage askpass helper: {error}"));
+    }
+
+    let mut builder = Command::new(&config.ssh);
+    builder
+        .process_group(0)
+        .arg("-F")
+        .arg("/dev/null")
+        .arg("-o")
+        .arg("BatchMode=no")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=yes")
+        .arg("-o")
+        .arg(format!(
+            "UserKnownHostsFile={}",
+            config.known_hosts.display()
+        ))
+        .arg("-o")
+        .arg("GlobalKnownHostsFile=/dev/null")
+        .arg("-o")
+        .arg(format!("HostKeyAlias={host}"))
+        .arg("-o")
+        .arg(format!("ConnectTimeout={}", timeout_s.min(10)))
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
+        .arg("-o")
+        .arg("NumberOfPasswordPrompts=1")
+        .arg("-o")
+        .arg("LogLevel=ERROR")
+        .arg("-o")
+        .arg("PreferredAuthentications=password,keyboard-interactive")
+        .arg("-o")
+        .arg("PubkeyAuthentication=no")
+        .arg("-o")
+        .arg("KbdInteractiveAuthentication=yes")
+        .arg("-tt")
+        .arg("-l")
+        .arg(user)
+        .arg("-p")
+        .arg(port.to_string())
+        .arg(host)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &config.data_dir)
+        .env("LANG", "C")
+        .env("SSH_ASKPASS", &askpass_path)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("LOTUS_ASKPASS_FILE", &password_path)
+        .env("DISPLAY", ":0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match builder.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup();
+            return Response::error(format!("could not start ssh: {error}"));
+        }
+    };
+    let mut stdin = match child.stdin.take() {
+        Some(stdin) => stdin,
+        None => {
+            cleanup();
+            return Response::error("ssh stdin is unavailable");
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let out_reader = stdout.map(|mut stdout| {
+        thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if sender.send(buffer[..count].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    });
+    let err_reader = stderr.map(|stderr| thread::spawn(move || read_capped(stderr)));
+
+    let started = Instant::now();
+    let deadline = Duration::from_secs(timeout_s);
+    let mut output = Vec::new();
+    let mut sent_password = false;
+    let mut sent_command = false;
+    let mut denied = false;
+    let mut timed_out = false;
+    let command_line = format!("{}\n", remote_command_line(command));
+
+    let _ = stdin.write_all(b"terminal length 0\n");
+    let _ = stdin.write_all(b"enable\n");
+    let _ = stdin.flush();
+    let status = loop {
+        if started.elapsed() >= deadline {
+            timed_out = true;
+            let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => {
+                output.extend_from_slice(&chunk);
+                let text = String::from_utf8_lossy(&output).to_ascii_lowercase();
+                if !sent_password && text.contains("password") {
+                    let _ = stdin.write_all(enable_password.as_bytes());
+                    let _ = stdin.write_all(b"\n");
+                    let _ = stdin.flush();
+                    sent_password = true;
+                }
+                if !sent_command && (sent_password || started.elapsed() >= Duration::from_secs(3)) {
+                    let _ = stdin.write_all(command_line.as_bytes());
+                    let _ = stdin.write_all(b"exit\n");
+                    let _ = stdin.flush();
+                    sent_command = true;
+                }
+                if text.contains("% access denied")
+                    || text.contains("% authorization failed")
+                    || text.contains("authentication failed")
+                {
+                    denied = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !sent_command && (sent_password || started.elapsed() >= Duration::from_secs(3)) {
+                    let _ = stdin.write_all(command_line.as_bytes());
+                    let _ = stdin.write_all(b"exit\n");
+                    let _ = stdin.flush();
+                    sent_command = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break child.try_wait().ok().flatten();
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            break Some(status);
+        }
+    };
+    let status = match status {
+        Some(status) => Some(status),
+        None => child.wait().ok(),
+    };
+    let _ = stdin.write_all(b"exit\n");
+    let _ = stdin.flush();
+    drop(stdin);
+    if let Some(handle) = out_reader {
+        let _ = handle.join();
+    }
+    let stderr = err_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    cleanup();
+
+    if timed_out {
+        return Response {
+            status: None,
+            stdout: filter_enable_output(&String::from_utf8_lossy(&output)),
+            stderr,
+            error: Some("SSH command timed out".into()),
+        };
+    }
+    if denied {
+        return Response {
+            status: status.and_then(|status| status.code()),
+            stdout: String::new(),
+            stderr,
+            error: Some("enable mode was refused".into()),
+        };
+    }
+    Response {
+        status: status.and_then(|status| status.code()),
+        stdout: filter_enable_output(&String::from_utf8_lossy(&output)),
+        stderr,
+        error: None,
+    }
+}
+
+fn filter_enable_output(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            !(lower == "enable"
+                || lower.ends_with(">enable")
+                || lower.ends_with("#enable")
+                || lower == "exit"
+                || lower.ends_with(">exit")
+                || lower.ends_with("#exit")
+                || lower == "password"
+                || lower.starts_with("password:")
+                || lower.ends_with("password:"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn write_private(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -536,14 +1087,17 @@ mod tests {
 
     fn base_request() -> Request {
         Request {
+            kind: "ssh".into(),
             host: "service.example".into(),
             host_key_alias: None,
             port: 22,
             user: "admin".into(),
             command: vec!["id".into()],
             secret: "secret".into(),
-            auth: AuthKind::Password,
+            auth: Some(AuthKind::Password),
+            enable_password: None,
             timeout_s: 30,
+            snmp: None,
         }
     }
 
@@ -602,7 +1156,8 @@ mod tests {
             &request.user,
             &request.command,
             &request.secret,
-            request.auth,
+            request.auth.unwrap_or(AuthKind::Password),
+            None,
             request.timeout_s.max(30),
         );
         assert_eq!(
@@ -680,6 +1235,7 @@ mod tests {
             &["id".into()],
             key_like_password,
             AuthKind::Password,
+            None,
             5,
         );
         assert_eq!(response.status, Some(0));
@@ -696,6 +1252,7 @@ mod tests {
             &["id".into()],
             "not-a-pem-key",
             AuthKind::SshKey,
+            None,
             5,
         );
         assert_eq!(response.status, Some(0));
@@ -737,6 +1294,7 @@ mod tests {
             &["id".into()],
             "secret",
             AuthKind::Password,
+            None,
             1,
         );
         assert!(
@@ -747,6 +1305,112 @@ mod tests {
                 .contains("timed out")
         );
         assert!(started.elapsed() < Duration::from_secs(4));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn snmp_request() -> Request {
+        let mut request = base_request();
+        request.kind = "snmp".into();
+        request.port = 161;
+        request.user = "monitor".into();
+        request.command.clear();
+        request.secret.clear();
+        request.auth = None;
+        request.snmp = Some(SnmpRequest {
+            auth_protocol: "sha256".into(),
+            auth_password: "auth-secret".into(),
+            priv_protocol: Some("aes128".into()),
+            priv_password: Some("priv-secret".into()),
+            operation: "get".into(),
+            oids: vec!["1.3.6.1.2.1.1.1.0".into()],
+        });
+        request
+    }
+
+    #[test]
+    fn snmp_validation_requires_v3_credentials_and_numeric_oids() {
+        assert!(valid_request(&snmp_request()).is_ok());
+
+        let mut bad = snmp_request();
+        if let Some(snmp) = bad.snmp.as_mut() {
+            snmp.oids = vec!["1.3.6.1.inject".into()];
+        }
+        assert!(valid_request(&bad).is_err());
+
+        let mut bad = snmp_request();
+        if let Some(snmp) = bad.snmp.as_mut() {
+            snmp.oids = vec!["1.3.6.1.2.1.1.1.0".into(); 33];
+        }
+        assert!(valid_request(&bad).is_err());
+
+        let mut bad = snmp_request();
+        if let Some(snmp) = bad.snmp.as_mut() {
+            snmp.auth_protocol = "none".into();
+        }
+        assert!(valid_request(&bad).is_err());
+
+        let mut bad = snmp_request();
+        if let Some(snmp) = bad.snmp.as_mut() {
+            snmp.priv_password = None;
+        }
+        assert!(valid_request(&bad).is_err());
+
+        let mut bad = snmp_request();
+        bad.kind = "telnet".into();
+        assert!(valid_request(&bad).is_err());
+    }
+
+    #[test]
+    fn snmp_values_are_rendered_as_typed_json() {
+        use snmp2::Value as SnmpValue;
+        let integer = snmp_varbind("1.3.6.1".into(), SnmpValue::Integer(7));
+        assert_eq!(integer["type"], "integer");
+        assert_eq!(integer["value"], 7);
+
+        let text = snmp_varbind("1.3.6.1".into(), SnmpValue::OctetString(b"lotus"));
+        assert_eq!(text["value"], "lotus");
+
+        let binary = snmp_varbind("1.3.6.1".into(), SnmpValue::OctetString(&[0xff, 0x00]));
+        assert_eq!(binary["value"], "ff00");
+    }
+
+    #[test]
+    fn enable_arguments_are_quoted_and_prompts_are_stripped() {
+        assert_eq!(sh_quote("show"), "show");
+        assert_eq!(sh_quote("192.168.1.1"), "192.168.1.1");
+        assert_eq!(sh_quote("a b"), "'a b'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(
+            filter_enable_output("switch>enable\nPassword: \nswitch#show run\nexit\n"),
+            "switch#show run"
+        );
+    }
+
+    #[test]
+    fn enable_mode_prompts_for_the_password_and_runs_the_command() {
+        let script = "#!/bin/sh\nread first\nread second\nprintf 'Password: '\nread secret\nprintf '\\nswitch#'\nread command\necho \"OUTPUT: $command\"\nread done\nexit 0\n";
+        let (config, dir) = fake_ssh_config(script);
+        fs::create_dir_all(&config.data_dir).expect("data dir");
+        let response = exec_ssh(
+            &config,
+            "switch.example",
+            None,
+            22,
+            "admin",
+            &["show".into(), "version".into()],
+            "login-secret",
+            AuthKind::Password,
+            Some("enable-secret"),
+            10,
+        );
+        assert_eq!(response.status, Some(0), "error: {:?}", response.error);
+        assert!(
+            response.stdout.contains("OUTPUT: show version"),
+            "stdout: {}",
+            response.stdout
+        );
+        assert!(!response.stdout.contains("enable-secret"));
+        assert!(!response.stdout.contains("Password:"));
         let _ = fs::remove_dir_all(dir);
     }
 }

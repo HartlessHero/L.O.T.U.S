@@ -26,7 +26,8 @@ pub use agent::{
     Agent, AgentAccessMode, AgentAuthProof, AgentKey, AgentRequest, AgentStatus, AgentUnlockMode,
     ExecRequest, FormLogin, Grant, GrantMode, GrantStatus, Policy, ProposalRequest, ProxyAuth,
     ProxyPolicy, ProxyRequest, SignedAgentRequest, SignedExecRequest, SignedProposalRequest,
-    SignedProxyRequest, verify as verify_agent_signature,
+    SignedProxyRequest, SignedSnmpRequest, SnmpOperation, SnmpRequest,
+    verify as verify_agent_signature,
 };
 pub use audit::{
     ActorType, AuditEvent, AuditKey, AuditLog, Decision, DetailValue, EventInput, Source, Surface,

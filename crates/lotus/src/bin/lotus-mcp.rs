@@ -14,6 +14,7 @@ use lotus_core::aead;
 use lotus_core::agent::{
     AgentAuthProof, AgentKey, AgentRequest, ExecRequest, GrantMode, ProposalRequest, ProxyRequest,
     SignedAgentRequest, SignedExecRequest, SignedProposalRequest, SignedProxyRequest,
+    SignedSnmpRequest, SnmpOperation, SnmpRequest,
 };
 use lotus_core::kem::AgentKemKey;
 use serde_json::{Value, json};
@@ -386,6 +387,91 @@ impl Broker {
         self.request("POST", "/agent/exec", Some(json!(signed)), true)
     }
 
+    fn snmp_request(&self, args: &Value) -> Result<Value, String> {
+        let item_id = args
+            .get("item_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "item_id is required".to_owned())?;
+        let asset_id = args
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "asset_id is required".to_owned())?;
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let port = match args.get("port").and_then(Value::as_u64).unwrap_or(0) {
+            0..=65535 => args.get("port").and_then(Value::as_u64).unwrap_or(0) as u16,
+            _ => return Err("port must be between 1 and 65535".to_owned()),
+        };
+        let operation = match args
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("get")
+        {
+            "get" => SnmpOperation::Get,
+            "walk" => SnmpOperation::Walk,
+            other => return Err(format!("unknown SNMP operation {other}")),
+        };
+        let oids: Vec<String> = args
+            .get("oids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "oids array is required".to_owned())?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "OID entries must be strings".to_owned())
+            })
+            .collect::<Result<_, _>>()?;
+        if oids.is_empty() {
+            return Err("at least one OID is required".to_owned());
+        }
+        let timeout_s = args
+            .get("timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 60);
+        let grant = self.request_grant(item_id, GrantMode::Grant, "SNMPv3", 60)?;
+        let grant_id = grant
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Lotus did not issue a grant".to_owned())?
+            .to_owned();
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let request = SnmpRequest {
+            agent_id,
+            item_id: item_id.to_owned(),
+            grant_id,
+            asset_id: asset_id.to_owned(),
+            target,
+            port,
+            operation,
+            oids,
+            nonce: hex::encode(nonce),
+            issued_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "clock".to_owned())?
+                .as_secs() as i64,
+            timeout_s,
+        };
+        let signature = self
+            .signing_key()?
+            .sign(&request)
+            .map_err(|error| error.to_string())?;
+        let signed = SignedSnmpRequest { request, signature };
+        self.request("POST", "/agent/snmp", Some(json!(signed)), true)
+    }
+
     fn proxy_request(&self, args: &Value) -> Result<Value, String> {
         let item_id = args
             .get("item_id")
@@ -567,6 +653,24 @@ fn tools() -> Value {
             })
         ),
         tool(
+            "snmp_request",
+            "Use an SNMPv3 credential against an authorized asset without receiving it. operation is get or walk; OIDs are numeric dotted strings. Auth: MD5, SHA-1, SHA-224, SHA-256, SHA-384 or SHA-512; privacy: DES, AES-128, AES-192 or AES-256. Lotus polls the device and returns typed varbinds; the secret is never returned.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "item_id":{"type":"string"},
+                    "asset_id":{"type":"string"},
+                    "target":{"type":"string"},
+                    "port":{"type":"integer","minimum":1,"maximum":65535},
+                    "operation":{"type":"string","enum":["get","walk"]},
+                    "oids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32},
+                    "timeout_s":{"type":"integer","minimum":1,"maximum":60}
+                },
+                "required":["item_id","asset_id","oids"],
+                "additionalProperties":false
+            })
+        ),
+        tool(
             "proxy_request",
             "Use a proxied credential without receiving it. Lotus sends the HTTP request, authenticates with the credential, and returns the response. If an explicit route exists it is used; otherwise Lotus resolves an ephemeral route from the credential's effective asset alignment for this URL. Password credentials use form login; API tokens use a configurable header and optional prefix, defaulting to a raw Authorization header; the secret is never returned.",
             json!({
@@ -714,6 +818,7 @@ fn main() {
                             .map(str::to_owned),
                     ),
                     "ssh_exec" => broker.ssh_exec(&arguments),
+                    "snmp_request" => broker.snmp_request(&arguments),
                     "proxy_request" => broker.proxy_request(&arguments),
                     "propose_change" => broker.propose_change(&arguments),
                     "list_proposals" => broker.list_proposals(),
@@ -751,12 +856,13 @@ mod tests {
             .collect();
         assert!(names.contains(&"proxy_request".to_owned()));
         assert!(names.contains(&"ssh_exec".to_owned()));
+        assert!(names.contains(&"snmp_request".to_owned()));
         assert!(names.contains(&"list_credentials".to_owned()));
         assert!(names.contains(&"propose_change".to_owned()));
         assert!(names.contains(&"list_proposals".to_owned()));
         assert!(names.contains(&"withdraw_proposal".to_owned()));
         assert!(!names.contains(&"request_credential".to_owned()));
         assert!(!names.contains(&"redeem_credential".to_owned()));
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 12);
     }
 }

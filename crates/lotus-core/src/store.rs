@@ -743,6 +743,7 @@ impl fmt::Display for ItemId {
 pub enum UseMode {
     Proxy,
     SshExec,
+    Snmp,
 }
 
 impl UseMode {
@@ -750,6 +751,7 @@ impl UseMode {
         match self {
             Self::Proxy => "proxy",
             Self::SshExec => "ssh_exec",
+            Self::Snmp => "snmp",
         }
     }
 }
@@ -787,7 +789,7 @@ impl ItemType {
             Self::Token => &[UseMode::Proxy],
             Self::SshKey => &[UseMode::SshExec],
             Self::Cisco => &[UseMode::SshExec],
-            Self::Snmp => &[],
+            Self::Snmp => &[UseMode::Snmp],
             Self::RecoveryCode | Self::Note => &[],
         }
     }
@@ -5351,13 +5353,14 @@ mod tests {
         assert!(!ItemType::SshKey.supports_use_mode(UseMode::Proxy));
         assert!(ItemType::Cisco.supports_use_mode(UseMode::SshExec));
         assert!(!ItemType::Cisco.supports_use_mode(UseMode::Proxy));
-        assert_eq!(ItemType::Snmp.use_modes(), &[]);
+        assert_eq!(ItemType::Snmp.use_modes(), &[UseMode::Snmp]);
         assert_eq!(ItemType::Cisco.as_str(), "cisco");
         assert_eq!(ItemType::Snmp.as_str(), "snmp");
         assert_eq!(ItemType::parse("cisco").unwrap(), ItemType::Cisco);
         assert_eq!(ItemType::parse("snmp").unwrap(), ItemType::Snmp);
         assert_eq!(ItemType::Note.use_modes(), &[]);
         assert_eq!(UseMode::SshExec.as_str(), "ssh_exec");
+        assert_eq!(UseMode::Snmp.as_str(), "snmp");
     }
 
     #[test]

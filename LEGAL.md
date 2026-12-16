@@ -14,17 +14,17 @@ format, and security properties may change without notice.
 
 ## License
 
-Lotus Bearer is proprietary software. Copyright © 2026 the Lotus Bearer
-authors. All rights reserved. No license is granted to use, copy, modify,
-distribute, sublicense, sell, host, or create derivative works except under a
-separate written agreement. See [LICENSE](LICENSE).
+Lotus Bearer is free and open source, available under either the MIT License or
+the Apache License, Version 2.0, at your option. Copyright © 2026 the Lotus
+Bearer authors. See [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE).
 
 ## No warranty
 
 The software is provided "as is", without warranty of any kind. The authors and
 copyright holders are not liable for any claim, damages, or other liability
-arising from the software or its use. This summary is qualified by the LICENSE
-file.
+arising from the software or its use. This summary is qualified by the
+`LICENSE-MIT` and `LICENSE-APACHE` files.
 
 ## Security review
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.30.0 — 2026-12-16
+
+- Broker SNMPv3 through `lotus-exec`: new `UseMode::Snmp`, a signed `/agent/snmp` route, and an MCP `snmp_request` tool (`get` or `walk`). The executor polls the device; the credential never leaves it.
+- Support SNMPv3 auth MD5/SHA-1/SHA-224/256/384/512 and privacy DES/AES-128/192/256. SNMP credentials are v3-only at save time, and protocol labels from the form are normalized (`SHA-256` → `sha256`).
+- Cisco enable mode is now brokered: when an enable password is present, the executor opens an interactive SSH session, sends `enable`, waits for the password prompt, writes the password over stdin, and runs the command. The login path is unchanged when no enable password is set.
+- The grant policy now accepts a brokered use mode of either `ssh_exec` or `snmp`; without this, SNMP items could never receive a grant.
+- UI: SNMP form is v3-only, the community field is gone, and SNMP credentials show as brokered.
+- License the project under MIT OR Apache-2.0; remove the archived agent plaintext-reveal note and tag.
+
 ## 0.29.1 — 2026-12-16
 
 - Restore now checks whether `agent.sock` is live instead of treating a leftover socket file as a running daemon, so a clean stop no longer blocks the next restore. Permission errors fail closed.

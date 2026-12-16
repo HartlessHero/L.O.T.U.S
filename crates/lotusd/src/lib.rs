@@ -43,8 +43,9 @@ use lotus_core::{
     AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, FormLogin, Grant,
     GrantMode, GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
     ProposalStatus, ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest,
-    SignedExecRequest, SignedProposalRequest, SignedProxyRequest, Store, StoreError, Surface,
-    UseMode, VaultKey, create_bundle, verify_agent_signature, verify_bundle_with_key,
+    SignedExecRequest, SignedProposalRequest, SignedProxyRequest, SignedSnmpRequest, SnmpOperation,
+    Store, StoreError, Surface, UseMode, VaultKey, create_bundle, verify_agent_signature,
+    verify_bundle_with_key,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -1979,15 +1980,53 @@ fn credential_fields(
         if value.trim().is_empty() {
             continue;
         }
-        if key == "snmp_version" && !matches!(value.as_str(), "v1" | "v2c" | "v3") {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "SNMP version must be v1, v2c, or v3",
-            ));
+        if key == "snmp_version" {
+            if !matches!(value.as_str(), "v1" | "v2c" | "v3") {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "SNMP version must be v1, v2c, or v3",
+                ));
+            }
+            if item_type == ItemType::Snmp && value != "v3" {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "SNMP credentials must use version 3",
+                ));
+            }
+            normalized.insert(key, value.clone());
+            continue;
+        }
+        if key == "snmp_auth_protocol" || key == "snmp_priv_protocol" {
+            let canonical =
+                normalize_snmp_protocol(key.as_str(), value.as_str()).ok_or_else(|| {
+                    api_error(
+                        StatusCode::BAD_REQUEST,
+                        "unsupported SNMP authentication or privacy protocol",
+                    )
+                })?;
+            normalized.insert(key, canonical.to_owned());
+            continue;
         }
         normalized.insert(key, value.clone());
     }
     Ok(normalized)
+}
+
+fn normalize_snmp_protocol(key: &str, value: &str) -> Option<&'static str> {
+    let compact = value.to_ascii_lowercase().replace(['-', '_', ' '], "");
+    match (key, compact.as_str()) {
+        ("snmp_auth_protocol", "md5") => Some("md5"),
+        ("snmp_auth_protocol", "sha" | "sha1") => Some("sha1"),
+        ("snmp_auth_protocol", "sha224") => Some("sha224"),
+        ("snmp_auth_protocol", "sha256") => Some("sha256"),
+        ("snmp_auth_protocol", "sha384") => Some("sha384"),
+        ("snmp_auth_protocol", "sha512") => Some("sha512"),
+        ("snmp_priv_protocol", "des") => Some("des"),
+        ("snmp_priv_protocol", "aes" | "aes128") => Some("aes128"),
+        ("snmp_priv_protocol", "aes192") => Some("aes192"),
+        ("snmp_priv_protocol", "aes256") => Some("aes256"),
+        _ => None,
+    }
 }
 
 fn new_ssh_keypair() -> Result<(String, String), String> {
@@ -4162,6 +4201,7 @@ pub fn agent_router(state: AppState) -> Router {
         .route("/agent/claim-seed", post(claim_agent_seed))
         .route("/agent/request", post(agent_request))
         .route("/agent/exec", post(agent_exec))
+        .route("/agent/snmp", post(agent_snmp))
         .route("/agent/proxy", post(agent_proxy))
         .route(
             "/agent/proposals",
@@ -5845,7 +5885,11 @@ async fn agent_request(
         }
     }
     if request.mode == GrantMode::Grant
-        && !(item.item_type.supports_use_mode(UseMode::SshExec)
+        && !(item
+            .item_type
+            .use_modes()
+            .iter()
+            .any(|mode| matches!(mode, UseMode::SshExec | UseMode::Snmp))
             && inner
                 .store
                 .item_has_asset_alignment(&item_id)
@@ -5948,6 +5992,8 @@ struct ExecutorRequest<'a> {
     command: &'a [String],
     secret: &'a str,
     auth: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_password: Option<&'a str>,
     timeout_s: u64,
 }
 
@@ -5981,6 +6027,7 @@ struct PreparedExec {
     command: Vec<String>,
     secret: String,
     auth: &'static str,
+    enable_password: Option<String>,
     timeout_s: u64,
     grant_id: String,
 }
@@ -6042,6 +6089,7 @@ async fn agent_exec(
         command: &prepared.command,
         secret: &prepared.secret,
         auth: prepared.auth,
+        enable_password: prepared.enable_password.as_deref(),
         timeout_s: prepared.timeout_s,
     };
     let response =
@@ -6056,6 +6104,482 @@ async fn agent_exec(
         "stderr": response.stderr,
     }))
     .into_response())
+}
+
+#[derive(serde::Serialize)]
+struct SnmpExecutorRequest<'a> {
+    kind: &'static str,
+    host: &'a str,
+    port: u16,
+    user: &'a str,
+    timeout_s: u64,
+    snmp: SnmpExecutorFields<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct SnmpExecutorFields<'a> {
+    auth_protocol: &'a str,
+    auth_password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priv_protocol: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priv_password: Option<&'a str>,
+    operation: &'a str,
+    oids: &'a [String],
+}
+
+struct PreparedSnmp {
+    exec_socket: PathBuf,
+    agent_id: String,
+    asset_id: String,
+    host: String,
+    port: u16,
+    allow_private: bool,
+    user: String,
+    auth_protocol: String,
+    auth_password: String,
+    priv_protocol: Option<String>,
+    priv_password: Option<String>,
+    operation: &'static str,
+    oids: Vec<String>,
+    timeout_s: u64,
+    grant_id: String,
+}
+
+fn snmp_auth_protocol_allowed(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512"
+    )
+}
+
+fn snmp_priv_protocol_allowed(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "des" | "aes128" | "aes192" | "aes256"
+    )
+}
+
+fn valid_snmp_oid(oid: &str) -> bool {
+    let oid = oid.trim_start_matches('.');
+    !oid.is_empty()
+        && oid.len() <= 128
+        && oid.split('.').count() >= 2
+        && oid
+            .split('.')
+            .all(|arc| !arc.is_empty() && arc.len() <= 10 && arc.parse::<u32>().is_ok())
+}
+
+#[axum::debug_handler]
+async fn agent_snmp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(signed): Json<SignedSnmpRequest>,
+) -> Result<Response, ApiError> {
+    let prepared = prepare_agent_snmp(&state, &headers, signed)?;
+    let host = if prepared.host.parse::<IpAddr>().is_ok() {
+        prepared.host.clone()
+    } else {
+        match resolve_pinned_host(&prepared.host, prepared.port, prepared.allow_private).await {
+            Ok(addresses) => addresses
+                .first()
+                .map(|address| address.ip().to_string())
+                .ok_or_else(|| api_error(StatusCode::BAD_GATEWAY, "upstream error"))?,
+            Err(ResolveError::Blocked) => {
+                let mut inner = state.lock_inner();
+                audit_agent(
+                    &mut inner,
+                    &prepared.agent_id,
+                    "snmp.request",
+                    Decision::Deny,
+                    Some("dns_address"),
+                    Some(format!("asset:{}", prepared.asset_id)),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            Err(ResolveError::Lookup) => {
+                let mut inner = state.lock_inner();
+                audit_agent(
+                    &mut inner,
+                    &prepared.agent_id,
+                    "snmp.request",
+                    Decision::Deny,
+                    Some("dns_lookup"),
+                    Some(format!("asset:{}", prepared.asset_id)),
+                )?;
+                return Err(api_error(StatusCode::BAD_GATEWAY, "upstream error"));
+            }
+        }
+    };
+    let executor_request = SnmpExecutorRequest {
+        kind: "snmp",
+        host: &host,
+        port: prepared.port,
+        user: &prepared.user,
+        timeout_s: prepared.timeout_s,
+        snmp: SnmpExecutorFields {
+            auth_protocol: &prepared.auth_protocol,
+            auth_password: &prepared.auth_password,
+            priv_protocol: prepared.priv_protocol.as_deref(),
+            priv_password: prepared.priv_password.as_deref(),
+            operation: prepared.operation,
+            oids: &prepared.oids,
+        },
+    };
+    let response =
+        call_executor(&prepared.exec_socket, &executor_request, prepared.timeout_s).await?;
+    if let Some(error) = response.error {
+        return Err(internal(&format!("executor: {error}")));
+    }
+    let result: serde_json::Value = serde_json::from_str(&response.stdout)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": response.stdout }));
+    Ok(Json(json!({
+        "grant_id": prepared.grant_id,
+        "status": response.status,
+        "result": result,
+    }))
+    .into_response())
+}
+
+fn prepare_agent_snmp(
+    state: &AppState,
+    headers: &HeaderMap,
+    signed: SignedSnmpRequest,
+) -> Result<PreparedSnmp, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let agent_id = agent_header(headers)?;
+    if agent_id != signed.request.agent_id {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    let agent = match inner.store.get_agent(&agent_id) {
+        Ok(agent) => agent,
+        Err(_) => return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed")),
+    };
+    if agent.status != AgentStatus::Active
+        || !verify_agent_signature(&agent.public_key, &signed.request, &signed.signature)
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "snmp.request",
+            Decision::Deny,
+            Some("authentication"),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    active_agent(&inner, &agent_id)?;
+
+    let request = signed.request;
+    if let Err(reason) =
+        accept_agent_request(&mut inner, &agent_id, &request.nonce, request.issued_at)
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "snmp.request",
+            Decision::Deny,
+            Some(reason),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    if request.timeout_s == 0 || request.timeout_s > 60 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "timeout is out of range",
+        ));
+    }
+    if request.grant_id.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "grant_id is required"));
+    }
+    if request.oids.is_empty() || request.oids.len() > 32 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid OID list"));
+    }
+    if request.oids.iter().any(|oid| !valid_snmp_oid(oid)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid OID"));
+    }
+    let item_id = ItemId::from_hex(&request.item_id)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad item id"))?;
+    group_access_allowed(&inner, &agent_id, &item_id)?;
+    let vault = inner
+        .vault
+        .as_ref()
+        .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+    let item = match inner.store.get_item(vault, &item_id) {
+        Ok(item) => item,
+        Err(_) => {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "snmp.request",
+                Decision::Deny,
+                Some("item_not_found"),
+                Some(format!("item:{}", item_id.to_hex())),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
+    };
+    if item.payload.canary {
+        inner.canary_alerts = inner.canary_alerts.saturating_add(1);
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "item.reveal",
+            Decision::Deny,
+            Some("canary"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    group_access_allowed(&inner, &agent_id, &item_id)?;
+    if item.item_type != ItemType::Snmp {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "snmp.request",
+            Decision::Deny,
+            Some("item_type"),
+            Some(format!("item:{}", item_id.to_hex())),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    let fields = &item.payload.fields;
+    let version = fields
+        .get("snmp_version")
+        .map(String::as_str)
+        .unwrap_or("v3");
+    if version != "v3" {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "SNMP credential is not v3",
+        ));
+    }
+    let auth_protocol = fields
+        .get("snmp_auth_protocol")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "SNMP auth protocol is missing"))?;
+    if !snmp_auth_protocol_allowed(&auth_protocol) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported auth protocol",
+        ));
+    }
+    let auth_password = fields
+        .get("snmp_auth_password")
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "SNMP auth password is missing"))?;
+    let priv_protocol = fields
+        .get("snmp_priv_protocol")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let priv_password = fields
+        .get("snmp_priv_password")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    if priv_protocol.is_some() != priv_password.is_some() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "SNMP privacy protocol and password must both be set",
+        ));
+    }
+    if let Some(protocol) = priv_protocol.as_deref()
+        && !snmp_priv_protocol_allowed(protocol)
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported privacy protocol",
+        ));
+    }
+    let Some(user) = item
+        .payload
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty())
+    else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "SNMP credential has no username",
+        ));
+    };
+    let user = user.to_owned();
+    let operation = match request.operation {
+        SnmpOperation::Get => "get",
+        SnmpOperation::Walk => "walk",
+    };
+    let oids: Vec<String> = request
+        .oids
+        .iter()
+        .map(|oid| oid.trim_start_matches('.').to_owned())
+        .collect();
+    let asset_id = request.asset_id.trim().to_owned();
+    if asset_id.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "asset_id is required"));
+    }
+    if !inner
+        .store
+        .access_asset_allows(&agent_id, &item_id, &asset_id)
+        .map_err(|error| internal(&error))?
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "snmp.request",
+            Decision::Deny,
+            Some("asset"),
+            Some(format!("asset:{asset_id}")),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    let asset = inner
+        .store
+        .get_asset(&asset_id)
+        .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+    let port = if request.port == 0 { 161 } else { request.port };
+    let (target, allow_private) = match asset.kind {
+        AssetKind::Host => {
+            let target = request.target.trim();
+            if !target.is_empty() && target != asset.address {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "snmp.request",
+                    Decision::Deny,
+                    Some("asset_target"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            (asset.address.clone(), asset.allow_private)
+        }
+        AssetKind::Network => {
+            let target = request.target.trim();
+            if !valid_target_host(target) || !network_allows_host(&asset.address, target) {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "snmp.request",
+                    Decision::Deny,
+                    Some("network_target"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            (target.to_owned(), false)
+        }
+        AssetKind::Domain => {
+            let target = if request.target.trim().is_empty() {
+                asset.address.trim_end_matches('.')
+            } else {
+                request.target.trim().trim_end_matches('.')
+            };
+            if !valid_target_host(target) || !domain_scope_matches(&asset.address, target) {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "snmp.request",
+                    Decision::Deny,
+                    Some("domain_target"),
+                    Some(format!("asset:{asset_id}")),
+                )?;
+                return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+            }
+            (target.to_owned(), asset.allow_private)
+        }
+        _ => {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "snmp.request",
+                Decision::Deny,
+                Some("asset_kind"),
+                Some(format!("asset:{asset_id}")),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
+    };
+    let grant = inner
+        .store
+        .get_grant(&request.grant_id)
+        .map_err(|_| api_error(StatusCode::FORBIDDEN, "request denied"))?;
+    if grant.agent_id != agent_id
+        || grant.item_id != request.item_id
+        || grant.status != GrantStatus::Active
+        || grant.mode != GrantMode::Grant
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "snmp.request",
+            Decision::Deny,
+            Some("grant_unavailable"),
+            Some(format!("grant:{}", request.grant_id)),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+    let now = now_rfc3339().map_err(|_| internal(&"clock"))?;
+    let expires = OffsetDateTime::parse(&grant.expires_at, &Rfc3339)
+        .map_err(|_| internal(&"grant expiry"))?;
+    let current = OffsetDateTime::parse(&now, &Rfc3339).map_err(|_| internal(&"clock"))?;
+    if current >= expires || grant.uses_left == 0 {
+        let _ = inner
+            .store
+            .set_grant_status(&grant.id, GrantStatus::Expired);
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "snmp.request",
+            Decision::Deny,
+            Some("expired"),
+            Some(format!("grant:{}", grant.id)),
+        )?;
+        return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+    }
+
+    let oid_hash = Sha256::digest(format!("{operation}:{}", oids.join(",")).as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let asset_ref: String = asset_id.chars().take(12).collect();
+    audit_agent(
+        &mut inner,
+        &agent_id,
+        "snmp.request",
+        Decision::Allow,
+        Some("grant"),
+        Some(format!(
+            "asset:{asset_ref}:item:{}:oids:{oid_hash}",
+            item_id.to_hex()
+        )),
+    )?;
+    let grant = inner
+        .store
+        .consume_grant(&grant.id, &now)
+        .map_err(|error| internal(&error))?;
+    Ok(PreparedSnmp {
+        exec_socket: state.exec_socket.as_ref().clone(),
+        agent_id,
+        asset_id,
+        host: target,
+        port,
+        allow_private,
+        user,
+        auth_protocol,
+        auth_password,
+        priv_protocol,
+        priv_password,
+        operation,
+        oids,
+        timeout_s: request.timeout_s,
+        grant_id: grant.id,
+    })
 }
 
 fn valid_target_host(host: &str) -> bool {
@@ -6463,6 +6987,15 @@ fn prepare_agent_exec(
         .map_err(|error| internal(&error))?;
     let secret = String::from_utf8(item.payload.secret)
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "secret is not text"))?;
+    let enable_password = if item.item_type == ItemType::Cisco {
+        item.payload
+            .fields
+            .get("enable_password")
+            .filter(|value| !value.is_empty())
+            .cloned()
+    } else {
+        None
+    };
     Ok(PreparedExec {
         exec_socket: state.exec_socket.as_ref().clone(),
         agent_id,
@@ -6475,14 +7008,15 @@ fn prepare_agent_exec(
         command: request.command,
         secret,
         auth,
+        enable_password,
         timeout_s: request.timeout_s,
         grant_id: grant.id,
     })
 }
 
-async fn call_executor(
+async fn call_executor<T: serde::Serialize>(
     socket: &Path,
-    request: &ExecutorRequest<'_>,
+    request: &T,
     timeout_s: u64,
 ) -> Result<ExecutorResponse, ApiError> {
     let body = serde_json::to_vec(request).map_err(|error| internal(&error))?;
@@ -9358,6 +9892,262 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "a replayed exec request must be refused before the grant check"
         );
+    }
+
+    #[test]
+    fn snmp_credential_fields_are_normalized_and_v3_only() {
+        use std::collections::BTreeMap;
+        let mut fields = BTreeMap::new();
+        fields.insert("snmp_version".to_owned(), "v3".to_owned());
+        fields.insert("snmp_auth_protocol".to_owned(), "SHA-256".to_owned());
+        fields.insert("snmp_priv_protocol".to_owned(), "AES-128".to_owned());
+        let normalized = credential_fields(ItemType::Snmp, Some(&fields)).expect("fields");
+        assert_eq!(normalized["snmp_auth_protocol"], "sha256");
+        assert_eq!(normalized["snmp_priv_protocol"], "aes128");
+
+        fields.insert("snmp_version".to_owned(), "v2c".to_owned());
+        assert!(credential_fields(ItemType::Snmp, Some(&fields)).is_err());
+
+        fields.insert("snmp_version".to_owned(), "v3".to_owned());
+        fields.insert("snmp_auth_protocol".to_owned(), "bogus".to_owned());
+        assert!(credential_fields(ItemType::Snmp, Some(&fields)).is_err());
+    }
+
+    #[tokio::test]
+    async fn snmp_request_returns_varbinds_without_the_secret() {
+        use lotus_core::agent::{
+            AgentRequest, GrantMode, SignedSnmpRequest, SnmpOperation, SnmpRequest,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        use tokio::sync::oneshot;
+
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+
+        let create = authed(
+            request(
+                Method::POST,
+                "/api/items",
+                Some(json!({
+                    "type": "snmp",
+                    "name": "Core switch SNMP",
+                    "username": "monitor",
+                    "secret": "",
+                    "fields": {
+                        "snmp_version": "v3",
+                        "snmp_auth_protocol": "sha256",
+                        "snmp_auth_password": "auth-secret",
+                        "snmp_priv_protocol": "aes128",
+                        "snmp_priv_password": "priv-secret"
+                    }
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(create).await.expect("create");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let item_id = body(response).await["id"].as_str().expect("id").to_owned();
+
+        let create_asset = authed(
+            request(
+                Method::POST,
+                "/api/assets",
+                Some(json!({
+                    "name": "core switch",
+                    "kind": "host",
+                    "address": "192.168.2.10",
+                    "port": 0
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(create_asset).await.expect("asset");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let asset_id = body(response).await["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+
+        let align = authed(
+            request(
+                Method::POST,
+                &format!("/api/items/{item_id}/assets"),
+                Some(json!({"asset_ids": [asset_id]})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(align).await.expect("align").status(),
+            StatusCode::OK
+        );
+
+        let enroll = authed(
+            request(
+                Method::POST,
+                "/api/agents",
+                Some(json!({"name": "snmp-agent"})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(enroll).await.expect("enroll");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let enrolled = body(response).await;
+        let agent_id = enrolled["id"].as_str().expect("agent id").to_owned();
+        let seed = hex::decode(enrolled["agent_seed"].as_str().expect("seed")).unwrap();
+        let agent_key = AgentKey::from_seed(&seed).unwrap();
+
+        let create_group = authed(
+            request(
+                Method::POST,
+                "/api/groups",
+                Some(json!({
+                    "name": "SNMP environment",
+                    "item_ids": [item_id],
+                    "agent_ids": [agent_id],
+                    "asset_ids": [asset_id]
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone()
+                .oneshot(create_group)
+                .await
+                .expect("group")
+                .status(),
+            StatusCode::CREATED
+        );
+
+        let policy = authed(
+            request(
+                Method::POST,
+                "/api/policies",
+                Some(json!({
+                    "agent_id": agent_id,
+                    "item_id": item_id,
+                    "mode": "grant",
+                    "high_risk": false
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        assert_eq!(
+            gui.clone().oneshot(policy).await.expect("policy").status(),
+            StatusCode::OK
+        );
+
+        let grant_request = AgentRequest {
+            agent_id: agent_id.clone(),
+            item_id: item_id.clone(),
+            mode: GrantMode::Grant,
+            purpose: "snmp test".into(),
+            ttl_s: 60,
+            nonce: "snmp-grant-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+        };
+        let signed_grant = SignedAgentRequest {
+            signature: agent_key.sign(&grant_request).unwrap(),
+            request: grant_request,
+        };
+        let response = agent_api
+            .clone()
+            .oneshot(add_header(
+                request(Method::POST, "/agent/request", Some(json!(signed_grant))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("grant");
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant_id = body(response).await["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned();
+
+        let snmp_request = SnmpRequest {
+            agent_id: agent_id.clone(),
+            item_id,
+            grant_id,
+            asset_id,
+            target: String::new(),
+            port: 0,
+            operation: SnmpOperation::Get,
+            oids: vec!["1.3.6.1.2.1.1.1.0".into()],
+            nonce: "snmp-request-nonce".into(),
+            issued_at: now_unix().expect("clock"),
+            timeout_s: 5,
+        };
+        let signed_snmp = SignedSnmpRequest {
+            signature: agent_key.sign(&snmp_request).unwrap(),
+            request: snmp_request,
+        };
+
+        let listener = UnixListener::bind(&*state.exec_socket).expect("fake executor");
+        let (request_tx, request_rx) = oneshot::channel();
+        let executor = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut length = [0u8; 4];
+            socket.read_exact(&mut length).await.expect("length");
+            let mut body = vec![0u8; u32::from_be_bytes(length) as usize];
+            socket.read_exact(&mut body).await.expect("body");
+            let request: Value = serde_json::from_slice(&body).expect("executor request");
+            let _ = request_tx.send(request);
+            let stdout = json!({
+                "operation": "get",
+                "varbinds": [{
+                    "oid": "1.3.6.1.2.1.1.1.0",
+                    "type": "octet_string",
+                    "value": "Lotus switch"
+                }],
+                "truncated": false
+            })
+            .to_string();
+            let response = serde_json::to_vec(&json!({
+                "status": 0,
+                "stdout": stdout,
+                "stderr": "",
+                "error": null
+            }))
+            .expect("response");
+            socket
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .await
+                .expect("response length");
+            socket.write_all(&response).await.expect("response");
+            socket.flush().await.expect("flush");
+        });
+
+        let response = agent_api
+            .oneshot(add_header(
+                request(Method::POST, "/agent/snmp", Some(json!(signed_snmp))),
+                "x-lotus-agent",
+                &agent_id,
+            ))
+            .await
+            .expect("snmp");
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = body(response).await;
+        assert_eq!(payload["status"], 0);
+        assert_eq!(payload["result"]["varbinds"][0]["value"], "Lotus switch");
+        assert!(
+            !payload.to_string().contains("auth-secret")
+                && !payload.to_string().contains("priv-secret")
+        );
+        let forwarded = request_rx.await.expect("forwarded");
+        assert_eq!(forwarded["kind"], "snmp");
+        assert_eq!(forwarded["snmp"]["auth_protocol"], "sha256");
+        assert_eq!(forwarded["snmp"]["priv_protocol"], "aes128");
+        assert_eq!(forwarded["port"], 161, "SNMP defaults to UDP 161");
+        executor.await.expect("executor");
     }
 
     #[test]

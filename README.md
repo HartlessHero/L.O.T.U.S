@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.29.1, pre-release.** The suite contains 189 tests; formatting and
+**Status: v0.30.0, pre-release.** The suite contains 195 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -242,10 +242,11 @@ request only.
 
 ## License and legal
 
-Lotus Bearer is **proprietary software**. Copyright © 2026 the Lotus Bearer
-authors. All rights reserved. No license is granted to use, copy, modify,
-distribute, sublicense or sell the software except under a separate written
-agreement. See [`LICENSE`](LICENSE).
+Lotus Bearer is free and open source, available under either the **MIT
+License** or the **Apache License, Version 2.0**, at your option. Copyright ©
+2026 the Lotus Bearer authors. See [`LICENSE-MIT`](LICENSE-MIT) and
+[`LICENSE-APACHE`](LICENSE-APACHE). Contributions are accepted under the same
+terms.
 
 **Legal review is pending.** This repository is a pre-release engineering
 artifact, not legal advice, and it has not been reviewed for export-control,

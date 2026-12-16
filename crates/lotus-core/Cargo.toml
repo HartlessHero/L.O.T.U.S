@@ -2,6 +2,7 @@
 name = "lotus-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 description = "Core cryptography, envelope, storage, policy, and audit for Lotus Bearer"
 
