@@ -395,9 +395,9 @@ function activateTab(name) {
       "env-focus-new-agent",
       "env-focus-new-asset",
     ],
-    credentials: ["credential-add"],
-    agents: ["agent-add"],
-    assets: ["asset-focus-new-asset"],
+    credentials: ["credential-add", "credential-new-group"],
+    agents: ["agent-add", "agent-new-group"],
+    assets: ["asset-focus-new-asset", "asset-new-group"],
   };
   const visibleActions = new Set(pageActions[title] || []);
   for (const button of document.querySelectorAll("#page-actions button")) {
@@ -3666,6 +3666,13 @@ async function createLikeItemGroup(kind, firstId, secondId) {
 function makeLikeItemDropTarget(node, kind, id) {
   if (!["agent", "asset", "credential"].includes(kind)) return;
   node.classList.add("graft-drop-target");
+  node.addEventListener("dragenter", (event) => {
+    if (!(event.dataTransfer?.types || []).includes("application/x-lotus-graft-member")
+      && !(event.dataTransfer?.types || []).includes("text/plain")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    node.classList.add("drop-over");
+  });
   node.addEventListener("dragover", (event) => {
     if (!(event.dataTransfer?.types || []).includes("application/x-lotus-graft-member")
       && !(event.dataTransfer?.types || []).includes("text/plain")) return;
@@ -3689,6 +3696,12 @@ function makeCredentialAssetDropTarget(node, kind, id) {
   if (!["asset", "assetgroup"].includes(kind)) return;
   const accepts = (event) => (event.dataTransfer?.types || []).includes("application/x-lotus-graft-member")
     || (event.dataTransfer?.types || []).includes("text/plain");
+  node.addEventListener("dragenter", (event) => {
+    if (!accepts(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "link";
+    node.classList.add("drop-over");
+  });
   node.addEventListener("dragover", (event) => {
     if (!accepts(event)) return;
     event.preventDefault();
@@ -3805,6 +3818,12 @@ async function applyNestedMembership(kind, id, parentKind, parentId) {
 }
 
 function makeNestDropTarget(node, targetKind, targetId) {
+  node.addEventListener("dragenter", (event) => {
+    if (event.target.closest("li.env-focus-item") !== node) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    node.classList.add("drop-over");
+  });
   node.addEventListener("dragover", (event) => {
     if (event.target.closest("li.env-focus-item") !== node) return;
     event.preventDefault();
@@ -8142,9 +8161,24 @@ el("credential-add").addEventListener("click", () => {
   openCredentialSheet(el("credential-add"));
 });
 
+el("credential-new-group").addEventListener("click", () => {
+  resetCredentialGroupForm();
+  openCredentialGroupSheet(el("credential-new-group"));
+});
+
 el("agent-add").addEventListener("click", () => {
   resetAgentForm();
   openAgentEnrollSheet(el("agent-add"));
+});
+
+el("agent-new-group").addEventListener("click", () => {
+  resetGroupForm();
+  openGroupSheet(el("agent-new-group"));
+});
+
+el("asset-new-group").addEventListener("click", () => {
+  resetAssetGroupForm();
+  openAssetGroupSheet(el("asset-new-group"));
 });
 
 el("agent-enroll-close").addEventListener("click", () => {

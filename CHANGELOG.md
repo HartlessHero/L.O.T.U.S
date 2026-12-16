@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.31.29 — 2026-12-16
+
+- Accept native drag enter on graft rows; Chrome requires the dragenter gate before it will deliver the drop event.
+- Added **+ New group** beside the create action on the Credentials, Assets, and Agents pages.
+
+## 0.31.28 — 2026-12-16
+
+- Added **+ New group** beside the create action on the Credentials, Assets, and Agents pages, opening the matching group sheet.
+
 ## 0.31.27 — 2026-12-16
 
 - Accept any drag over a graft section so the drop handler always receives the inventory payload.
