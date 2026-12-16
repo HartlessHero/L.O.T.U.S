@@ -38,6 +38,7 @@ const selectedProposalIds = new Set();
 let selectedCredentialGroup = null;
 let editingCredentialGroup = null;
 let editingGroup = null;
+let groupSheetMode = "graft";
 let editingItem = null;
 let editingAsset = null;
 let editingAssetGroup = null;
@@ -2003,7 +2004,8 @@ function beginAssetEdit(id) {
   el("asset-sheet-meta").textContent = `${assetKindLabel(asset.kind)} · ${assetAddressLabel(asset)}`;
   el("asset-submit").textContent = "Save asset";
   if (el("asset-delete")) el("asset-delete").hidden = false;
-  show("asset-alignment-section", true);
+  show("asset-alignment-section", false);
+  show("asset-group-alignment-section", false);
   renderAlignedCredentialGroups(
     "asset-aligned-groups",
     "asset-aligned-groups-count",
@@ -2034,7 +2036,7 @@ function beginAssetGroupEdit(id) {
   el("asset-group-form-title").textContent = "Edit asset group";
   el("asset-group-submit").textContent = "Save asset group";
   if (el("asset-group-delete")) el("asset-group-delete").hidden = false;
-  show("asset-group-alignment-section", true);
+  show("asset-group-alignment-section", false);
   renderAlignedCredentialGroups(
     "asset-group-aligned-groups",
     "asset-group-aligned-groups-count",
@@ -2200,8 +2202,10 @@ function renderAgentFocusInspector() {
     if (el("agent-focus-lifecycle")) {
       el("agent-focus-lifecycle").textContent = `${plural(group.item_ids.length, "credential", "credentials")} · ${plural(group.asset_ids.length + group.asset_group_ids.length, "target", "targets")}`;
     }
-    el("agent-focus-note").textContent = "An access group branch. Its agents inherit the group's credentials and targets.";
+    el("agent-focus-note").textContent = "An agent group. It only groups agents in the inventory; credentials and targets are aligned in Graft.";
     renderAgentFocusRelated(members.map((entry) => entry.name));
+    addAgentFocusAction("Edit group", "", () => beginAgentGroupEdit(group.id));
+    addAgentFocusAction("Delete group", "danger", () => deleteAgentGroupFromTree(group.id));
     addAgentFocusAction("Open in Graft", "", () => {
       state.selectedEnvironment = { kind: "group", id: group.id };
       activateTab("environment");
@@ -6031,6 +6035,7 @@ function openGroupSheet(opener = null) {
   groupSheetReturnFocus = opener || document.activeElement;
   el("sheet-scrim").hidden = false;
   el("group-sheet").hidden = false;
+  applyGroupSheetMode();
   document.body.classList.add("sheet-open");
   el("group-name").focus();
 }
@@ -6048,6 +6053,7 @@ function closeGroupSheet() {
 function beginGroupEdit(id, opener = null) {
   const group = state.groups.find((entry) => entry.id === id);
   if (!group) return;
+  groupSheetMode = "graft";
   editingGroup = id;
   groupDraftItems = new Set(group.item_ids);
   groupDraftAgents = new Set(group.agent_ids);
@@ -6079,6 +6085,7 @@ function beginGroupEdit(id, opener = null) {
   el("group-form-title").textContent = "Access group";
   el("group-submit").textContent = "Save and apply access";
   renderGroups();
+  applyGroupSheetMode();
   renderGroupTree(id);
   syncEnvironmentSelection();
   renderEnvironmentTree();
@@ -6087,7 +6094,73 @@ function beginGroupEdit(id, opener = null) {
   openGroupSheet(opener);
 }
 
-function resetGroupForm() {
+function applyGroupSheetMode() {
+  const agentMode = groupSheetMode === "agents";
+  for (const id of [
+    "group-credential-policy-section",
+    "group-asset-policy-section",
+    "group-unlock-label",
+    "group-unlock-hint",
+    "group-access-hint",
+    "group-policy-hint",
+    "group-access-preview",
+    "group-schedule-editor",
+    "group-tree-panel",
+  ]) {
+    if (el(id)) el(id).hidden = agentMode;
+  }
+  el("group-form-title").textContent = agentMode
+    ? (editingGroup ? "Edit agent group" : "New agent group")
+    : (editingGroup ? "Access group" : "New access group");
+  el("group-submit").textContent = agentMode
+    ? (editingGroup ? "Save group" : "Create group")
+    : (editingGroup ? "Save and apply access" : "Create access group");
+  if (el("group-tree-summary")) {
+    el("group-tree-summary").textContent = agentMode
+      ? "Groups agents for the inventory. Credential and target alignment happens in Graft."
+      : "";
+  }
+}
+
+function resetAgentGroupForm() {
+  groupSheetMode = "agents";
+  resetGroupForm("agents");
+  applyGroupSheetMode();
+}
+
+function beginAgentGroupEdit(id, opener = null) {
+  const group = state.groups.find((entry) => entry.id === id);
+  if (!group) return;
+  groupSheetMode = "agents";
+  editingGroup = id;
+  groupDraftAgents = new Set(group.agent_ids || []);
+  groupDraftItems = new Set(group.item_ids || []);
+  groupDraftAssets = new Set(group.asset_ids || []);
+  groupDraftAssetGroups = new Set(group.asset_group_ids || []);
+  groupDraftCredentialGroups = new Set(group.credential_group_ids || []);
+  el("group-name").value = group.name;
+  el("group-form").reset();
+  el("group-name").value = group.name;
+  renderGroups();
+  applyGroupSheetMode();
+  openGroupSheet(opener);
+}
+
+async function deleteAgentGroupFromTree(id) {
+  const group = state.groups.find((entry) => entry.id === id);
+  if (!group) return;
+  if (!confirm(`Delete agent group ${group.name}? The agents and inventory stay; the group and its access rules are removed.`)) return;
+  try {
+    await api(`/api/groups/${id}/delete`, { method: "POST" });
+    await loadManagement();
+    message("Agent group deleted.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+}
+
+function resetGroupForm(mode = "graft") {
+  groupSheetMode = mode;
   editingGroup = null;
   groupDraftItems = new Set();
   groupDraftAgents = new Set();
@@ -7913,6 +7986,37 @@ el("alignment-save").addEventListener("click", async () => {
 el("group-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
+  if (groupSheetMode === "agents") {
+    const current = editingGroup
+      ? state.groups.find((group) => group.id === editingGroup)
+      : null;
+    const payload = {
+      name: el("group-name").value,
+      high_risk: Boolean(current?.high_risk),
+      can_unlock: Boolean(current?.can_unlock),
+      access_mode: current?.access_mode || "inherit",
+      item_ids: current?.item_ids || [],
+      credential_group_ids: current?.credential_group_ids || [],
+      agent_ids: [...groupDraftAgents],
+      asset_ids: current?.asset_ids || [],
+      asset_group_ids: current?.asset_group_ids || [],
+    };
+    try {
+      const saved = await api(editingGroup ? `/api/groups/${editingGroup}` : "/api/groups", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      const groupId = editingGroup || saved.group?.id;
+      resetGroupForm();
+      closeGroupSheet();
+      if (groupId) state.selectedAgentTree = { kind: "group", id: groupId };
+      await loadManagement();
+      message("Agent group saved.");
+    } catch (error) {
+      message(error.message, "error");
+    }
+    return;
+  }
   const credentialGroupIds = [...groupDraftCredentialGroups].filter(
     (id) => id !== UNGROUPED_CREDENTIALS && credentialGroupById(id),
   );
@@ -8275,7 +8379,7 @@ el("agent-add").addEventListener("click", () => {
 });
 
 el("agent-new-group").addEventListener("click", () => {
-  resetGroupForm();
+  resetAgentGroupForm();
   openGroupSheet(el("agent-new-group"));
 });
 

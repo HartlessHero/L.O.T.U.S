@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.38 — 2026-12-16
+
+- Added **Edit group** and **Delete group** actions to the Agents page.
+- The agent-group sheet now edits only the group name and agent membership; credential, asset, unlock, and schedule policy controls are hidden there. Credential and target alignment remains in Graft.
+- Hid the asset-page alignment controls so alignment happens only in Graft.
+
 ## 0.31.37 — 2026-12-16
 
 - Render assigned asset and credential groups in the graft tree even when the group is empty, so a successful nested drop is visible immediately.

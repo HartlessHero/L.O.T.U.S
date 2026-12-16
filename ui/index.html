@@ -920,7 +920,7 @@
       <label for="group-name">Group name</label>
       <input id="group-name" type="text" maxlength="128" placeholder="Engineering, on-call, finance" required>
 
-      <div class="transfer-grid single">
+      <div id="group-credential-policy-section" class="transfer-grid single">
         <section class="transfer-column">
           <div class="transfer-head"><span>Credential groups</span><span class="transfer-head-actions"><span id="group-credential-group-count" class="count"></span><button id="group-new-credential-group" type="button" class="quiet transfer-new">+ New</button></span></div>
           <input id="group-credential-group-search" class="filter" type="search" placeholder="Filter credential groups" aria-label="Filter credential groups">
@@ -951,7 +951,7 @@
         </section>
       </div>
 
-      <div class="transfer-grid single">
+      <div id="group-asset-policy-section" class="transfer-grid single">
         <section class="transfer-column">
           <div class="transfer-head"><span>Asset groups</span><span class="transfer-head-actions"><span id="group-asset-group-count" class="count"></span><button id="group-new-asset-group" type="button" class="quiet transfer-new">+ New</button></span></div>
           <input id="group-asset-group-search" class="filter" type="search" placeholder="Filter asset groups" aria-label="Filter asset groups">
@@ -966,12 +966,12 @@
         </section>
       </div>
 
-      <label class="inline"><input id="group-unlock" type="checkbox"> Allow members to unlock the vault</label>
-      <p class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
-      <p class="field-hint">Agents use credentials through the proxy or SSH executor; raw secrets are not exposed.</p>
-      <p class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group and aligns each credential to the group's targets; removing a member does not revoke access already granted.</p>
+      <label id="group-unlock-label" class="inline"><input id="group-unlock" type="checkbox"> Allow members to unlock the vault</label>
+      <p id="group-unlock-hint" class="field-hint">Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.</p>
+      <p id="group-access-hint" class="field-hint">Agents use credentials through the proxy or SSH executor; raw secrets are not exposed.</p>
+      <p id="group-policy-hint" class="field-hint">Group membership grants access. Saving creates the missing access rules for every active agent and credential in this group and aligns each credential to the group's targets; removing a member does not revoke access already granted.</p>
       <div id="group-access-preview" class="access-preview" role="status" aria-live="polite"></div>
-      <div class="agent-schedule-editor">
+      <div id="group-schedule-editor" class="agent-schedule-editor">
         <div class="section-head">
           <div>
             <h3>Access schedule</h3>
