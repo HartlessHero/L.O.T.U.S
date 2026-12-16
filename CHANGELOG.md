@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.39 — 2026-12-16
+
+- Render only the asset and credential groups actually assigned to a graft, instead of every group that happens to contain one of its assets.
+- Restore a group's members when the group is added to a graft, so a group with previously hidden members is not shown empty.
+- Deduplicate membership arrays when saving a graft.
+
 ## 0.31.38 — 2026-12-16
 
 - Added **Edit group** and **Delete group** actions to the Agents page.

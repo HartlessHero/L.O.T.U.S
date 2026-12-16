@@ -3747,6 +3747,7 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
     : [payload.id];
   if (!itemIds.length) return;
   const wasHidden = graftHidden(payload.kind, payload.id);
+  await restoreGraftMembers(payload.kind, payload.id);
   await restoreGraftIfHidden(payload.kind, payload.id);
   let linked = 0;
   for (const itemId of itemIds) {
@@ -3782,8 +3783,46 @@ async function restoreGraftIfHidden(kind, id) {
   state.hiddenGraft.delete(`${kind}:${id}`);
 }
 
+async function restoreGraftMembers(kind, id) {
+  if (kind === "assetgroup") {
+    const group = assetGroupById(id);
+    if (!group) return;
+    await restoreGraftIfHidden("assetgroup", id);
+    for (const assetId of group.asset_ids) {
+      await restoreGraftIfHidden("asset", assetId);
+    }
+  } else if (kind === "credentialgroup") {
+    const group = credentialGroupById(id);
+    if (!group) return;
+    await restoreGraftIfHidden("credentialgroup", id);
+    for (const itemId of group.item_ids) {
+      await restoreGraftIfHidden("credential", itemId);
+    }
+  } else if (kind === "group") {
+    const group = groupById(id);
+    if (!group) return;
+    await restoreGraftIfHidden("group", id);
+    for (const agentId of group.agent_ids || []) {
+      await restoreGraftIfHidden("agent", agentId);
+    }
+    for (const assetId of group.asset_ids || []) {
+      await restoreGraftIfHidden("asset", assetId);
+    }
+    for (const assetGroupId of group.asset_group_ids || []) {
+      await restoreGraftMembers("assetgroup", assetGroupId);
+    }
+    for (const itemId of group.item_ids || []) {
+      await restoreGraftIfHidden("credential", itemId);
+    }
+    for (const credentialGroupId of group.credential_group_ids || []) {
+      await restoreGraftMembers("credentialgroup", credentialGroupId);
+    }
+  }
+}
+
 async function applyNestedMembership(kind, id, parentKind, parentId) {
   try {
+    await restoreGraftMembers(kind, id);
     await restoreGraftIfHidden(kind, id);
     if (["agents", "assets", "credentials"].includes(parentKind)) {
       const prefix = `${parentKind}:`;
@@ -3987,11 +4026,11 @@ async function saveGroupPayload(group, overrides = {}) {
     high_risk: Boolean(group.high_risk),
     can_unlock: Boolean(group.can_unlock),
     access_mode: group.access_mode,
-    item_ids: group.item_ids.filter((id) => !groupedItems.has(id)),
-    credential_group_ids: credentialGroupIds,
-    agent_ids: group.agent_ids,
-    asset_ids: (group.asset_ids || []).filter((id) => !groupedAssets.has(id)),
-    asset_group_ids: assetGroupIds,
+    item_ids: [...new Set(group.item_ids.filter((id) => !groupedItems.has(id)))],
+    credential_group_ids: [...new Set(credentialGroupIds)],
+    agent_ids: [...new Set(group.agent_ids)],
+    asset_ids: [...new Set((group.asset_ids || []).filter((id) => !groupedAssets.has(id)))],
+    asset_group_ids: [...new Set(assetGroupIds)],
     ...overrides,
   };
   await api(`/api/groups/${group.id}`, {
@@ -5127,20 +5166,20 @@ function credentialGroupsForItems(items) {
     .filter((entry) => entry.members.length > 0);
 }
 
-function appendEnvironmentAssetGroups(parent, assets, key, assignedAssetGroupIds = []) {
+function appendEnvironmentAssetGroups(parent, assets, key, assignedAssetGroupIds = null) {
   const visibleAssets = assets.filter((asset) => graftVisible("asset", asset.id));
-  const groups = assetGroupsForAssets(visibleAssets)
-    .filter((entry) => graftVisible("assetgroup", entry.assetGroup.id));
-  const seen = new Set(groups.map((entry) => entry.assetGroup.id));
-  for (const assetGroupId of assignedAssetGroupIds) {
-    const assetGroup = assetGroupById(assetGroupId);
-    if (!assetGroup || seen.has(assetGroupId) || !graftVisible("assetgroup", assetGroup.id)) continue;
-    const members = assetGroup.asset_ids
-      .map((id) => assetById(id))
-      .filter((asset) => asset && graftVisible("asset", asset.id));
-    groups.push({ assetGroup, members });
-    seen.add(assetGroup.id);
-  }
+  const groups = assignedAssetGroupIds
+    ? assignedAssetGroupIds
+        .map((id) => assetGroupById(id))
+        .filter((assetGroup) => assetGroup && graftVisible("assetgroup", assetGroup.id))
+        .map((assetGroup) => ({
+          assetGroup,
+          members: assetGroup.asset_ids
+            .map((id) => assetById(id))
+            .filter((asset) => asset && graftVisible("asset", asset.id)),
+        }))
+    : assetGroupsForAssets(visibleAssets)
+        .filter((entry) => graftVisible("assetgroup", entry.assetGroup.id));
   const grouped = new Set(groups.flatMap((entry) => entry.members.map((asset) => asset.id)));
   for (const { assetGroup, members } of groups) {
     const branch = focusNode(
@@ -5178,20 +5217,20 @@ function appendEnvironmentAssetGroups(parent, assets, key, assignedAssetGroupIds
   }
 }
 
-function appendEnvironmentCredentials(parent, items, key, assignedCredentialGroupIds = []) {
+function appendEnvironmentCredentials(parent, items, key, assignedCredentialGroupIds = null) {
   const visibleItems = items.filter((item) => graftVisible("credential", item.id));
-  const groups = credentialGroupsForItems(visibleItems)
-    .filter((entry) => graftVisible("credentialgroup", entry.credentialGroup.id));
-  const seen = new Set(groups.map((entry) => entry.credentialGroup.id));
-  for (const credentialGroupId of assignedCredentialGroupIds) {
-    const credentialGroup = credentialGroupById(credentialGroupId);
-    if (!credentialGroup || seen.has(credentialGroupId) || !graftVisible("credentialgroup", credentialGroup.id)) continue;
-    const members = credentialGroup.item_ids
-      .map((id) => itemById(id))
-      .filter((item) => item && graftVisible("credential", item.id));
-    groups.push({ credentialGroup, members });
-    seen.add(credentialGroup.id);
-  }
+  const groups = assignedCredentialGroupIds
+    ? assignedCredentialGroupIds
+        .map((id) => credentialGroupById(id))
+        .filter((credentialGroup) => credentialGroup && graftVisible("credentialgroup", credentialGroup.id))
+        .map((credentialGroup) => ({
+          credentialGroup,
+          members: credentialGroup.item_ids
+            .map((id) => itemById(id))
+            .filter((item) => item && graftVisible("credential", item.id)),
+        }))
+    : credentialGroupsForItems(visibleItems)
+        .filter((entry) => graftVisible("credentialgroup", entry.credentialGroup.id));
   const grouped = new Set(groups.flatMap((entry) => entry.members.map((item) => item.id)));
   for (const { credentialGroup, members } of groups) {
     const branch = focusNode(
