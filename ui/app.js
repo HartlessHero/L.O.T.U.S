@@ -3759,9 +3759,14 @@ async function restoreGraftIfHidden(kind, id) {
 async function applyNestedMembership(kind, id, parentKind, parentId) {
   try {
     await restoreGraftIfHidden(kind, id);
-    if (["agents", "assets", "credentials"].includes(parentKind) && parentId.startsWith("group:")) {
-      const branchGroupId = parentId.split(":")[1];
-      if (branchGroupId) {
+    if (["agents", "assets", "credentials"].includes(parentKind)) {
+      const prefix = `${parentKind}:`;
+      const branchGroupId = parentId.startsWith("group:")
+        ? parentId.slice("group:".length)
+        : parentId.startsWith(prefix)
+          ? parentId.slice(prefix.length)
+          : "";
+      if (branchGroupId && groupById(branchGroupId)) {
         parentKind = "group";
         parentId = branchGroupId;
       }
@@ -3843,7 +3848,6 @@ function makeNestDropTarget(node, targetKind, targetId) {
     if (!targetLi) return;
     if (["agents", "assets", "credentials"].includes(targetKind)) {
       applyNestedMembership(payload.kind, payload.id, targetKind, targetId);
-      message(`Added ${payload.label || payload.kind} to the access group.`);
       return;
     }
     const before = snapshotFocusParents();

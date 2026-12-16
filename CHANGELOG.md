@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.31 — 2026-12-16
+
+- Resolve Agents, Assets, and Credentials branch drops to the owning access group, so dropping an asset group onto the Agents branch writes real membership instead of only moving the row.
+
 ## 0.31.30 — 2026-12-16
 
 - Reworked the Credentials inspector into the same sectioned right-side layout as Agents and Assets: What this is, Members or Details, Secret, and Actions.
