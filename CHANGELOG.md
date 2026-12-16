@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.30 — 2026-12-16
+
+- Reworked the Credentials inspector into the same sectioned right-side layout as Agents and Assets: What this is, Members or Details, Secret, and Actions.
+
 ## 0.31.29 — 2026-12-16
 
 - Accept native drag enter on graft rows; Chrome requires the dragenter gate before it will deliver the drop event.

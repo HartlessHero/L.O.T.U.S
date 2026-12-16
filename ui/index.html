@@ -303,26 +303,50 @@
                       <h2 id="detail-name" hidden></h2>
                       <p id="detail-meta" class="muted" hidden></p>
                     </div>
+                  </div>
+                  <section class="env-focus-section">
+                    <h3>What this is</h3>
+                    <dl id="detail-fields" class="detail-fields"></dl>
+                  </section>
+                  <section class="env-focus-section">
+                    <h3>Secret</h3>
+                    <pre id="detail-secret" class="secret" hidden></pre>
+                  </section>
+                  <section class="env-focus-section">
+                    <h3>Actions</h3>
                     <div class="button-row">
                       <button id="copy-username" type="button" class="quiet" hidden>Copy username</button>
                       <button id="copy-secret" type="button" class="quiet" hidden>Copy secret</button>
                       <button id="edit-credential" type="button" class="quiet">Edit</button>
                       <button id="reveal-button" type="button">Reveal secret</button>
+                      <button id="delete-button" type="button" class="danger">Delete credential</button>
                     </div>
-                  </div>
-                  <dl id="detail-fields" class="detail-fields"></dl>
-                  <pre id="detail-secret" class="secret" hidden></pre>
-                  <button id="delete-button" type="button" class="danger">Delete credential</button>
+                  </section>
                 </article>
                 <div id="credential-group-detail" hidden>
-                  <p id="credential-group-focus-description" class="muted"></p>
-                  <p id="credential-group-note" class="field-hint"></p>
-                  <ul id="credential-group-members-list" class="tree-panel"></ul>
-                  <div id="credential-group-actions" class="button-row"></div>
+                  <section class="env-focus-section">
+                    <h3>What this is</h3>
+                    <p id="credential-group-focus-description" class="muted"></p>
+                    <p id="credential-group-note" class="field-hint"></p>
+                  </section>
+                  <section class="env-focus-section">
+                    <h3>Members</h3>
+                    <ul id="credential-group-members-list" class="tree-panel"></ul>
+                  </section>
+                  <section class="env-focus-section">
+                    <h3>Actions</h3>
+                    <div id="credential-group-actions" class="button-row"></div>
+                  </section>
                 </div>
                 <div id="credential-root-detail" hidden>
-                  <p id="credential-root-note" class="muted"></p>
-                  <div id="credential-root-actions" class="button-row"></div>
+                  <section class="env-focus-section">
+                    <h3>What this is</h3>
+                    <p id="credential-root-note" class="muted"></p>
+                  </section>
+                  <section class="env-focus-section">
+                    <h3>Actions</h3>
+                    <div id="credential-root-actions" class="button-row"></div>
+                  </section>
                 </div>
               </div>
             </aside>
