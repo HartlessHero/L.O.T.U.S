@@ -27,7 +27,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "15";
+const SCHEMA_VERSION: &str = "16";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -202,10 +202,21 @@ pub struct AgentEnrollment {
     pub public_key: String,
     pub kem_public_key: String,
     pub code: String,
+    pub csr_pem: Option<String>,
     pub status: String,
     pub agent_id: Option<String>,
     pub created_at: String,
     pub expires_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentCertificateRecord {
+    pub agent_id: String,
+    pub cert_pem: String,
+    pub serial: String,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +589,7 @@ CREATE TABLE IF NOT EXISTS agent_enrollments (
     kem_public_key TEXT NOT NULL,
     nonce          TEXT NOT NULL,
     code           TEXT NOT NULL,
+    csr_pem        TEXT,
     status         TEXT NOT NULL,
     agent_id       TEXT,
     created_at     TEXT NOT NULL,
@@ -587,6 +599,15 @@ CREATE TABLE IF NOT EXISTS agent_enrollments (
 
 CREATE INDEX IF NOT EXISTS agent_enrollments_status
     ON agent_enrollments(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS agent_certificates (
+    agent_id   TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    cert_pem   TEXT NOT NULL,
+    serial     TEXT NOT NULL,
+    issued_at  TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS agent_seasons (
     agent_id      TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
@@ -996,11 +1017,15 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         ensure_v14_columns(&conn)?;
         ensure_v15_columns(&conn)?;
+        ensure_v16_columns(&conn)?;
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
             match version {
-                "15" => {}
+                "16" => {}
+                "15" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "14" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -1769,6 +1794,7 @@ impl Store {
     }
 
     /// Create a pending enrollment with a short-lived GUI verification code.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_agent_enrollment(
         &self,
         name: &str,
@@ -1776,6 +1802,7 @@ impl Store {
         kem_public_key: &str,
         nonce: &str,
         code: &str,
+        csr_pem: Option<&str>,
         ttl_seconds: i64,
     ) -> Result<AgentEnrollment, StoreError> {
         if !crate::agent::valid_public_key_hex(public_key)
@@ -1792,16 +1819,16 @@ impl Store {
         let expires_at = (Utc::now() + chrono::Duration::seconds(ttl_seconds)).to_rfc3339();
         self.conn.execute(
             "INSERT INTO agent_enrollments
-             (id, name, public_key, kem_public_key, nonce, code, status, agent_id, created_at, expires_at, decided_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', NULL, ?7, ?8, NULL)",
-            params![id, name, public_key, kem_public_key, nonce, code, now, expires_at],
+             (id, name, public_key, kem_public_key, nonce, code, csr_pem, status, agent_id, created_at, expires_at, decided_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, ?8, ?9, NULL)",
+            params![id, name, public_key, kem_public_key, nonce, code, csr_pem, now, expires_at],
         )?;
         self.get_agent_enrollment(&id)
     }
 
     pub fn list_agent_enrollments(&self) -> Result<Vec<AgentEnrollment>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, name, public_key, kem_public_key, code, status, agent_id, created_at, expires_at
+            "SELECT id, name, public_key, kem_public_key, code, csr_pem, status, agent_id, created_at, expires_at
              FROM agent_enrollments ORDER BY created_at DESC, id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -1811,10 +1838,11 @@ impl Store {
                 public_key: row.get(2)?,
                 kem_public_key: row.get(3)?,
                 code: row.get(4)?,
-                status: row.get(5)?,
-                agent_id: row.get(6)?,
-                created_at: row.get(7)?,
-                expires_at: row.get(8)?,
+                csr_pem: row.get(5)?,
+                status: row.get(6)?,
+                agent_id: row.get(7)?,
+                created_at: row.get(8)?,
+                expires_at: row.get(9)?,
             })
         })?;
         let mut enrollments = Vec::new();
@@ -1827,7 +1855,7 @@ impl Store {
     pub fn get_agent_enrollment(&self, id: &str) -> Result<AgentEnrollment, StoreError> {
         self.conn
             .query_row(
-                "SELECT id, name, public_key, kem_public_key, code, status, agent_id, created_at, expires_at
+                "SELECT id, name, public_key, kem_public_key, code, csr_pem, status, agent_id, created_at, expires_at
                  FROM agent_enrollments WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1837,10 +1865,11 @@ impl Store {
                         public_key: row.get(2)?,
                         kem_public_key: row.get(3)?,
                         code: row.get(4)?,
-                        status: row.get(5)?,
-                        agent_id: row.get(6)?,
-                        created_at: row.get(7)?,
-                        expires_at: row.get(8)?,
+                        csr_pem: row.get(5)?,
+                        status: row.get(6)?,
+                        agent_id: row.get(7)?,
+                        created_at: row.get(8)?,
+                        expires_at: row.get(9)?,
                     })
                 },
             )
@@ -1919,8 +1948,60 @@ impl Store {
         self.get_agent(id)
     }
 
+    /// Store the certificate issued to an agent. A renewal replaces the old
+    /// certificate for the same agent.
+    pub fn set_agent_certificate(
+        &self,
+        agent_id: &str,
+        cert_pem: &str,
+        serial: &str,
+        expires_at: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO agent_certificates (agent_id, cert_pem, serial, issued_at, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                cert_pem = excluded.cert_pem,
+                serial = excluded.serial,
+                issued_at = excluded.issued_at,
+                expires_at = excluded.expires_at,
+                revoked_at = NULL",
+            params![agent_id, cert_pem, serial, now_rfc3339()?, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent_certificate(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<AgentCertificateRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT agent_id, cert_pem, serial, issued_at, expires_at, revoked_at
+                 FROM agent_certificates WHERE agent_id = ?1",
+                params![agent_id],
+                |row| {
+                    Ok(AgentCertificateRecord {
+                        agent_id: row.get(0)?,
+                        cert_pem: row.get(1)?,
+                        serial: row.get(2)?,
+                        issued_at: row.get(3)?,
+                        expires_at: row.get(4)?,
+                        revoked_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn revoke_agent(&self, id: &str) -> Result<(), StoreError> {
         let now = now_rfc3339()?;
+        self.conn.execute(
+            "UPDATE agent_certificates SET revoked_at = ?1
+             WHERE agent_id = ?2 AND revoked_at IS NULL",
+            params![now, id],
+        )?;
         let changed = self.conn.execute(
             "UPDATE agents SET status = 'revoked', revoked_at = ?1
              WHERE id = ?2 AND status IN ('active', 'disabled')",
@@ -4296,6 +4377,23 @@ fn asset_error(error: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(error)
 }
 
+fn ensure_v16_columns(conn: &Connection) -> Result<(), StoreError> {
+    if !column_exists(conn, "agent_enrollments", "csr_pem")? {
+        conn.execute("ALTER TABLE agent_enrollments ADD COLUMN csr_pem TEXT", [])?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_certificates (
+            agent_id   TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+            cert_pem   TEXT NOT NULL,
+            serial     TEXT NOT NULL,
+            issued_at  TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT
+        ) STRICT;",
+    )?;
+    Ok(())
+}
+
 fn ensure_v15_columns(conn: &Connection) -> Result<(), StoreError> {
     if !column_exists(conn, "assets", "allow_private")? {
         conn.execute(
@@ -4792,7 +4890,7 @@ mod tests {
             meta_get(&store.conn, "schema_version")
                 .expect("version")
                 .expect("present"),
-            b"15"
+            SCHEMA_VERSION.as_bytes()
         );
         assert!(
             store
@@ -5072,7 +5170,7 @@ mod tests {
         let version = meta_get(&store.conn, "schema_version")
             .expect("version")
             .expect("present");
-        assert_eq!(version, b"15");
+        assert_eq!(version, SCHEMA_VERSION.as_bytes());
         let asset_private_column: i64 = store
             .conn
             .query_row(

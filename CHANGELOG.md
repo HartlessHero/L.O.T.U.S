@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.0 — 2026-12-16
+
+- Lotus now acts as the agent CA. Enrollment requests may carry a PKCS#10 CSR; approval signs it with the vault CA, binds the subject and SAN to the agent ID, marks it for client authentication, and stores it for 90 days.
+- Add `POST /agent/certificate` for renewal. The request is signed with the agent's ML-DSA key; `lotus-mcp` renews automatically when its certificate is missing or older than 60 days.
+- Add optional agent mTLS (`agent_mtls`, off by default). When enabled, the agent TLS listener verifies client certificates against the Lotus CA and requires one on every route except enrollment and certificate renewal. The ML-DSA request signature remains the identity check.
+- Schema v16: enrollment CSRs and issued agent certificates (serial, issue time, expiry, revocation) are persisted; revoking an agent also revokes its certificate record.
+- Issue a CSR and store the returned certificate and CA in `lotus-mcp`; the broker presents the identity on every request once it exists.
+
 ## 0.30.0 — 2026-12-16
 
 - Broker SNMPv3 through `lotus-exec`: new `UseMode::Snmp`, a signed `/agent/snmp` route, and an MCP `snmp_request` tool (`get` or `walk`). The executor polls the device; the credential never leaves it.

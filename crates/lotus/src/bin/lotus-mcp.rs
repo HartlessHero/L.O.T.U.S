@@ -35,20 +35,121 @@ struct Broker {
 impl Broker {
     fn new(config: Config) -> Result<Self, String> {
         fs::create_dir_all(&config.key_dir).map_err(|error| error.to_string())?;
-        let mut builder = reqwest::blocking::Client::builder();
-        if let Some(ca) = &config.ca {
-            let pem = fs::read(ca).map_err(|error| format!("CA: {error}"))?;
-            let cert = reqwest::Certificate::from_pem(&pem)
-                .map_err(|error| format!("CA certificate: {error}"))?;
-            builder = builder.add_root_certificate(cert);
-        }
-        let client = builder.build().map_err(|error| error.to_string())?;
+        let client = build_http_client(&config.key_dir, config.ca.as_deref())?;
         let state = read_state(&config.key_dir).unwrap_or_else(|| json!({}));
-        Ok(Self {
+        let mut broker = Self {
             config,
             client,
             state,
-        })
+        };
+        if let Err(error) = broker.renew_certificate_if_needed() {
+            eprintln!("lotus-mcp: certificate renewal skipped: {error}");
+        }
+        Ok(broker)
+    }
+
+    fn tls_paths(&self) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        (
+            self.config.key_dir.join("tls-key.pem"),
+            self.config.key_dir.join("tls.csr.pem"),
+            self.config.key_dir.join("tls-cert.pem"),
+            self.config.key_dir.join("tls-ca.pem"),
+        )
+    }
+
+    fn ensure_tls_csr(&self) -> Result<String, String> {
+        let (key_path, csr_path, _, _) = self.tls_paths();
+        if csr_path.exists() {
+            return fs::read_to_string(&csr_path).map_err(|error| error.to_string());
+        }
+        let key = if key_path.exists() {
+            let pem = fs::read_to_string(&key_path).map_err(|error| error.to_string())?;
+            rcgen::KeyPair::from_pem(&pem).map_err(|error| error.to_string())?
+        } else {
+            let key = rcgen::KeyPair::generate().map_err(|error| error.to_string())?;
+            write_private(&key_path, key.serialize_pem().as_bytes())?;
+            key
+        };
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
+            .map_err(|error| error.to_string())?;
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "lotus-agent");
+        let csr = params
+            .serialize_request(&key)
+            .map_err(|error| error.to_string())?;
+        let pem = csr.pem().map_err(|error| error.to_string())?;
+        write_private(&csr_path, pem.as_bytes())?;
+        Ok(pem)
+    }
+
+    fn save_tls_material(&mut self, certificate_pem: &str, ca_pem: &str) -> Result<(), String> {
+        let (_, _, cert_path, ca_path) = self.tls_paths();
+        write_private(&cert_path, certificate_pem.as_bytes())?;
+        write_private(&ca_path, ca_pem.as_bytes())?;
+        self.client = build_http_client(&self.config.key_dir, self.config.ca.as_deref())?;
+        Ok(())
+    }
+
+    fn renew_certificate_if_needed(&mut self) -> Result<(), String> {
+        if self.state.get("agent_id").and_then(Value::as_str).is_none() {
+            return Ok(());
+        }
+        let (_, _, cert_path, _) = self.tls_paths();
+        let metadata = match fs::metadata(&cert_path) {
+            Ok(metadata) => metadata,
+            Err(_) => return self.renew_certificate(),
+        };
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        if age < 60 * 24 * 60 * 60 {
+            return Ok(());
+        }
+        self.renew_certificate()
+    }
+
+    fn renew_certificate(&mut self) -> Result<(), String> {
+        let agent_id = self
+            .state
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent is not enrolled yet".to_owned())?
+            .to_owned();
+        let csr_pem = self.ensure_tls_csr()?;
+        let signing = self.signing_key()?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
+        let issued_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "clock".to_owned())?
+            .as_secs() as i64;
+        let request = lotus_core::agent::CertificateRequest {
+            agent_id,
+            csr_pem,
+            nonce: hex::encode(nonce),
+            issued_at,
+        };
+        let signature = signing.sign(&request).map_err(|error| error.to_string())?;
+        let response = self.request(
+            "POST",
+            "/agent/certificate",
+            Some(json!({"request": request, "signature": signature})),
+            true,
+        )?;
+        let certificate_pem = response
+            .get("certificate_pem")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "no certificate in response".to_owned())?;
+        let ca_pem = response
+            .get("ca_certificate_pem")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "no CA in response".to_owned())?;
+        self.save_tls_material(certificate_pem, ca_pem)
     }
 
     fn save_state(&self) -> Result<(), String> {
@@ -154,6 +255,7 @@ impl Broker {
         }
         let name = name.unwrap_or(&self.config.name);
         let (signing, kem) = self.ensure_keys()?;
+        let csr_pem = self.ensure_tls_csr()?;
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|_| "randomness".to_owned())?;
         let response = self.request(
@@ -164,6 +266,7 @@ impl Broker {
                 "public_key": signing.verifying_key_hex(),
                 "kem_public_key": kem.public_key_hex(),
                 "nonce": hex::encode(nonce),
+                "csr_pem": csr_pem,
             })),
             false,
         )?;
@@ -194,6 +297,12 @@ impl Broker {
         if response.get("status").and_then(Value::as_str) == Some("approved")
             && let Some(agent_id) = response.get("agent_id").and_then(Value::as_str)
         {
+            if let (Some(certificate), Some(ca)) = (
+                response.get("certificate_pem").and_then(Value::as_str),
+                response.get("ca_certificate_pem").and_then(Value::as_str),
+            ) {
+                self.save_tls_material(certificate, ca)?;
+            }
             self.state["agent_id"] = json!(agent_id);
             self.save_state()?;
         }
@@ -581,6 +690,38 @@ impl Broker {
             true,
         )
     }
+}
+
+fn build_http_client(
+    key_dir: &Path,
+    ca: Option<&Path>,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder();
+    if let Some(ca) = ca {
+        let pem = fs::read(ca).map_err(|error| format!("CA: {error}"))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .map_err(|error| format!("CA certificate: {error}"))?;
+        builder = builder.add_root_certificate(cert);
+    } else {
+        let tls_ca = key_dir.join("tls-ca.pem");
+        if tls_ca.exists() {
+            let pem = fs::read(&tls_ca).map_err(|error| format!("CA: {error}"))?;
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+    let cert_path = key_dir.join("tls-cert.pem");
+    let key_path = key_dir.join("tls-key.pem");
+    if cert_path.exists() && key_path.exists() {
+        let mut pem =
+            fs::read(&cert_path).map_err(|error| format!("client certificate: {error}"))?;
+        pem.extend(fs::read(&key_path).map_err(|error| format!("client key: {error}"))?);
+        let identity = reqwest::Identity::from_pem(&pem)
+            .map_err(|error| format!("client identity: {error}"))?;
+        builder = builder.identity(identity);
+    }
+    builder.build().map_err(|error| error.to_string())
 }
 
 fn read_state(dir: &Path) -> Option<Value> {

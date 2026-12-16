@@ -20,6 +20,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum_server::accept::Accept;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -28,14 +30,20 @@ use chrono::{DateTime, Datelike, Days, TimeZone, Utc};
 use chrono_tz::Tz;
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use ipnet::IpNet;
+use rustls::RootCertStore;
+use rustls::server::WebPkiClientVerifier;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
+use std::future::Future;
+use std::pin::Pin;
 use subtle::ConstantTimeEq;
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::net::{TcpListener, UnixStream, lookup_host};
+use tokio_rustls::server::TlsStream;
 use tower::ServiceExt;
 
 use lotus_core::{
@@ -43,9 +51,9 @@ use lotus_core::{
     AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, FormLogin, Grant,
     GrantMode, GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
     ProposalStatus, ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest,
-    SignedExecRequest, SignedProposalRequest, SignedProxyRequest, SignedSnmpRequest, SnmpOperation,
-    Store, StoreError, Surface, UseMode, VaultKey, create_bundle, verify_agent_signature,
-    verify_bundle_with_key,
+    SignedCertificateRequest, SignedExecRequest, SignedProposalRequest, SignedProxyRequest,
+    SignedSnmpRequest, SnmpOperation, Store, StoreError, Surface, UseMode, VaultKey, create_bundle,
+    verify_agent_signature, verify_bundle_with_key,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -66,6 +74,7 @@ pub struct Config {
     pub agent_tls_bind: Option<SocketAddr>,
     pub agent_tls_cert: Option<PathBuf>,
     pub agent_tls_key: Option<PathBuf>,
+    pub agent_mtls: bool,
     pub exec_socket: PathBuf,
     pub bind: SocketAddr,
     pub idle: Duration,
@@ -86,6 +95,9 @@ impl Config {
             std::env::var_os("LOTUS_AGENT_TLS_CERT").map(PathBuf::from);
         let mut agent_tls_key: Option<PathBuf> =
             std::env::var_os("LOTUS_AGENT_TLS_KEY").map(PathBuf::from);
+        let mut agent_mtls = std::env::var("LOTUS_AGENT_MTLS")
+            .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let mut exec_socket: PathBuf = std::env::var_os("LOTUS_EXEC_SOCKET")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/run/lotus/exec.sock"));
@@ -107,6 +119,7 @@ impl Config {
                 &mut agent_tls_bind,
                 &mut agent_tls_cert,
                 &mut agent_tls_key,
+                &mut agent_mtls,
                 &mut exec_socket,
                 &mut bind,
                 &mut idle,
@@ -134,6 +147,7 @@ impl Config {
                 }
                 "--agent-tls-cert" => agent_tls_cert = Some(PathBuf::from(value(&mut args)?)),
                 "--agent-tls-key" => agent_tls_key = Some(PathBuf::from(value(&mut args)?)),
+                "--agent-mtls" => agent_mtls = true,
                 "--exec-socket" => exec_socket = PathBuf::from(value(&mut args)?),
                 "--bind" => {
                     bind = value(&mut args)?
@@ -169,7 +183,7 @@ impl Config {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: lotusd [--config FILE] [--data-dir DIR] [--agent-socket PATH] [--agent-tls-bind ADDR] [--agent-tls-cert FILE] [--agent-tls-key FILE] [--exec-socket PATH] [--bind ADDR] [--idle-seconds N]"
+                        "usage: lotusd [--config FILE] [--data-dir DIR] [--agent-socket PATH] [--agent-tls-bind ADDR] [--agent-tls-cert FILE] [--agent-tls-key FILE] [--agent-mtls] [--exec-socket PATH] [--bind ADDR] [--idle-seconds N]"
                             .into(),
                     );
                 }
@@ -182,6 +196,7 @@ impl Config {
             agent_tls_bind,
             agent_tls_cert,
             agent_tls_key,
+            agent_mtls,
             exec_socket,
             data_dir,
             bind,
@@ -196,6 +211,7 @@ impl Config {
             agent_tls_bind: None,
             agent_tls_cert: None,
             agent_tls_key: None,
+            agent_mtls: false,
             exec_socket: data_dir.join("exec.sock"),
             data_dir,
             bind: "127.0.0.1:8710".parse().expect("test bind"),
@@ -215,6 +231,7 @@ fn apply_config(
     agent_tls_bind: &mut Option<SocketAddr>,
     agent_tls_cert: &mut Option<PathBuf>,
     agent_tls_key: &mut Option<PathBuf>,
+    agent_mtls: &mut bool,
     exec_socket: &mut PathBuf,
     bind: &mut SocketAddr,
     idle: &mut Duration,
@@ -247,6 +264,15 @@ fn apply_config(
             }
             "agent_tls_cert" => *agent_tls_cert = Some(PathBuf::from(value)),
             "agent_tls_key" => *agent_tls_key = Some(PathBuf::from(value)),
+            "agent_mtls" => {
+                *agent_mtls = match value {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    _ => {
+                        return Err(format!("config line {}: bad agent_mtls", number + 1));
+                    }
+                }
+            }
             "exec_socket" => *exec_socket = PathBuf::from(value),
             "bind" => {
                 *bind = value
@@ -301,6 +327,7 @@ struct Inner {
     idle: Duration,
     last_activity: Instant,
     data_dir: PathBuf,
+    agent_mtls: bool,
     kdf: KdfParams,
     attempts: HashMap<String, Vec<Instant>>,
     seen_nonces: HashMap<String, Instant>,
@@ -353,6 +380,7 @@ impl AppState {
                 idle: config.idle,
                 last_activity: Instant::now(),
                 data_dir: config.data_dir,
+                agent_mtls: config.agent_mtls,
                 kdf: config.kdf,
                 attempts: HashMap::new(),
                 seen_nonces: HashMap::new(),
@@ -1632,24 +1660,165 @@ async fn start_network_gui(
     Ok(handle)
 }
 
+#[derive(Clone, Debug)]
+struct PeerCertificate(Option<Vec<u8>>);
+
+#[derive(Clone)]
+struct PeerCertService<S> {
+    inner: S,
+    certificate: Option<Vec<u8>>,
+}
+
+impl<S> tower::Service<axum::http::Request<hyper::body::Incoming>> for PeerCertService<S>
+where
+    S: tower::Service<axum::http::Request<hyper::body::Incoming>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, mut request: axum::http::Request<hyper::body::Incoming>) -> Self::Future {
+        request
+            .extensions_mut()
+            .insert(PeerCertificate(self.certificate.clone()));
+        self.inner.call(request)
+    }
+}
+
+#[derive(Clone)]
+struct ClientCertAcceptor {
+    inner: RustlsAcceptor,
+}
+
+impl<S> Accept<TcpStream, S> for ClientCertAcceptor
+where
+    S: tower::Service<axum::http::Request<hyper::body::Incoming>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Stream = TlsStream<TcpStream>;
+    type Service = PeerCertService<S>;
+    type Future =
+        Pin<Box<dyn Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send>>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let (tls, service) = inner.accept(stream, service).await?;
+            let certificate = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certificates| certificates.first())
+                .map(|certificate| certificate.as_ref().to_vec());
+            Ok((
+                tls,
+                PeerCertService {
+                    inner: service,
+                    certificate,
+                },
+            ))
+        })
+    }
+}
+
+fn client_ca_roots(path: &Path) -> Result<RootCertStore, String> {
+    let pem = fs::read(path).map_err(|error| format!("read client CA: {error}"))?;
+    let mut roots = RootCertStore::empty();
+    for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
+        let certificate = certificate.map_err(|error| format!("client CA: {error}"))?;
+        roots
+            .add(certificate)
+            .map_err(|error| format!("client CA: {error}"))?;
+    }
+    if roots.is_empty() {
+        return Err("client CA has no certificates".to_owned());
+    }
+    Ok(roots)
+}
+
+#[allow(deprecated)]
+async fn mtls_config(cert: &Path, key: &Path, ca: &Path) -> Result<RustlsConfig, String> {
+    let roots = client_ca_roots(ca)?;
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        .allow_unauthenticated()
+        .build()
+        .map_err(|error| format!("client verifier: {error}"))?;
+    let cert_pem = fs::read(cert).map_err(|error| format!("read TLS certificate: {error}"))?;
+    let key_pem = fs::read(key).map_err(|error| format!("read TLS key: {error}"))?;
+    let certificates: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice())
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("TLS certificate: {error}"))?;
+    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
+        .map_err(|error| format!("TLS key: {error}"))?
+        .ok_or_else(|| "TLS key is missing".to_owned())?;
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certificates, key)
+        .map_err(|error| format!("TLS config: {error}"))?;
+    Ok(RustlsConfig::from_config(Arc::new(config)))
+}
+
+async fn require_client_certificate(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    if path.starts_with("/agent/enroll/") || path == "/agent/certificate" {
+        return next.run(request).await;
+    }
+    let presented = request
+        .extensions()
+        .get::<PeerCertificate>()
+        .is_some_and(|certificate| certificate.0.is_some());
+    if presented {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": "client certificate required"})),
+    )
+        .into_response()
+}
+
 async fn start_tls_listener(
     state: &AppState,
     addr: SocketAddr,
     cert: &Path,
     key: &Path,
 ) -> Result<(), ApiError> {
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
-        .await
-        .map_err(|error| internal(&format!("agent TLS config: {error}")))?;
+    let mtls = state.lock_inner().agent_mtls;
+    let tls = if mtls {
+        let ca_path = tls::default_paths(&state.lock_inner().data_dir).0;
+        mtls_config(cert, key, &ca_path)
+            .await
+            .map_err(|error| internal(&format!("agent TLS config: {error}")))?
+    } else {
+        RustlsConfig::from_pem_file(cert, key)
+            .await
+            .map_err(|error| internal(&format!("agent TLS config: {error}")))?
+    };
     let listener = std::net::TcpListener::bind(addr)
         .map_err(|error| internal(&format!("TLS bind {addr}: {error}")))?;
     listener
         .set_nonblocking(true)
         .map_err(|error| internal(&format!("TLS listener: {error}")))?;
     let handle = axum_server::Handle::new();
-    let server = axum_server::from_tcp_rustls(listener, tls)
+    let acceptor = ClientCertAcceptor {
+        inner: RustlsAcceptor::new(tls),
+    };
+    let app = if mtls {
+        agent_router(state.clone()).layer(middleware::from_fn(require_client_certificate))
+    } else {
+        agent_router(state.clone())
+    };
+    let server = axum_server::Server::from_tcp(listener)
+        .acceptor(acceptor)
         .handle(handle.clone())
-        .serve(agent_router(state.clone()).into_make_service());
+        .serve(app.into_make_service());
     tokio::spawn(async move {
         if let Err(error) = server.await {
             eprintln!("agent TLS listener stopped: {error}");
@@ -2236,6 +2405,8 @@ struct EnrollmentRequest {
     public_key: String,
     kem_public_key: String,
     nonce: String,
+    #[serde(default)]
+    csr_pem: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4192,6 +4363,7 @@ pub fn agent_router(state: AppState) -> Router {
         .route("/agent/whoami", get(agent_whoami))
         .route("/agent/enroll/request", post(agent_enroll_request))
         .route("/agent/enroll/{id}", get(agent_enroll_status))
+        .route("/agent/certificate", post(agent_certificate))
         .route("/agent/unlock/groups", get(agent_unlock_groups))
         .route("/agent/unlock/{group_id}", get(agent_unlock_group))
         .route("/agent/unlock", post(agent_unlock))
@@ -4319,6 +4491,7 @@ async fn agent_enroll_request(
             &request.kem_public_key,
             &request.nonce,
             &code,
+            request.csr_pem.as_deref(),
             600,
         )
         .map_err(|error| match error {
@@ -4358,11 +4531,114 @@ async fn agent_enroll_status(
             StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "enrollment not found"),
             other => internal(&other),
         })?;
+    let mut certificate_pem = Value::Null;
+    let mut ca_certificate_pem = Value::Null;
+    let mut certificate_expires_at = Value::Null;
+    if enrollment.status == "approved"
+        && let Some(agent_id) = enrollment.agent_id.as_deref()
+        && let Ok(Some(certificate)) = inner.store.get_agent_certificate(agent_id)
+        && certificate.revoked_at.is_none()
+    {
+        certificate_pem = json!(certificate.cert_pem);
+        certificate_expires_at = json!(certificate.expires_at);
+        if let Ok(material) = tls::ensure_material(&inner.data_dir, false) {
+            ca_certificate_pem = json!(material.ca_pem);
+        }
+    }
     Ok(Json(json!({
         "request_id": enrollment.id,
         "status": enrollment.status,
         "agent_id": enrollment.agent_id,
         "expires_at": enrollment.expires_at,
+        "certificate_pem": certificate_pem,
+        "ca_certificate_pem": ca_certificate_pem,
+        "certificate_expires_at": certificate_expires_at,
+    }))
+    .into_response())
+}
+
+async fn agent_certificate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(signed): Json<SignedCertificateRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    let agent_id = agent_header(&headers)?;
+    if agent_id != signed.request.agent_id {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    let agent = match inner.store.get_agent(&agent_id) {
+        Ok(agent) => agent,
+        Err(_) => return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed")),
+    };
+    if agent.status != AgentStatus::Active
+        || !verify_agent_signature(&agent.public_key, &signed.request, &signed.signature)
+    {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "agent.certificate_issued",
+            Decision::Deny,
+            Some("authentication"),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    if !allow_attempt(&mut inner, "cert:issue") {
+        return Err(api_error(StatusCode::TOO_MANY_REQUESTS, "rate limited"));
+    }
+    if let Err(reason) = accept_agent_request(
+        &mut inner,
+        &agent_id,
+        &signed.request.nonce,
+        signed.request.issued_at,
+    ) {
+        audit_agent(
+            &mut inner,
+            &agent_id,
+            "agent.certificate_issued",
+            Decision::Deny,
+            Some(reason),
+            None,
+        )?;
+        return Err(api_error(StatusCode::UNAUTHORIZED, "authentication failed"));
+    }
+    let csr = signed.request.csr_pem.trim();
+    if csr.len() < 200 || csr.len() > 8192 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid certificate signing request",
+        ));
+    }
+    let certificate =
+        tls::issue_agent_certificate(&inner.data_dir, csr, &agent_id, 90).map_err(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid certificate signing request",
+            )
+        })?;
+    inner
+        .store
+        .set_agent_certificate(
+            &agent_id,
+            &certificate.cert_pem,
+            &certificate.serial,
+            &certificate.expires_at,
+        )
+        .map_err(|error| internal(&error))?;
+    audit_agent(
+        &mut inner,
+        &agent_id,
+        "agent.certificate_issued",
+        Decision::Allow,
+        Some("agent"),
+        Some(format!("agent:{agent_id}:serial:{}", certificate.serial)),
+    )?;
+    Ok(Json(json!({
+        "certificate_pem": certificate.cert_pem,
+        "ca_certificate_pem": certificate.ca_pem,
+        "expires_at": certificate.expires_at,
+        "serial": certificate.serial,
     }))
     .into_response())
 }
@@ -4392,6 +4668,13 @@ async fn approve_enrollment(
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, true)?;
     inner.last_activity = Instant::now();
+    let enrollment = inner
+        .store
+        .get_agent_enrollment(&id)
+        .map_err(|error| match error {
+            StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "enrollment not found"),
+            other => internal(&other),
+        })?;
     let agent = inner
         .store
         .approve_agent_enrollment(&id, &request.group_ids)
@@ -4400,6 +4683,40 @@ async fn approve_enrollment(
             StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "enrollment not found"),
             other => internal(&other),
         })?;
+    let mut certificate_issued = false;
+    if let Some(csr) = enrollment.csr_pem.as_deref() {
+        match tls::issue_agent_certificate(&inner.data_dir, csr, &agent.id, 90) {
+            Ok(certificate) => {
+                inner
+                    .store
+                    .set_agent_certificate(
+                        &agent.id,
+                        &certificate.cert_pem,
+                        &certificate.serial,
+                        &certificate.expires_at,
+                    )
+                    .map_err(|error| internal(&error))?;
+                certificate_issued = true;
+                audit_optional(
+                    &mut inner,
+                    "agent.certificate_issued",
+                    Decision::Allow,
+                    Some("enrollment"),
+                    Some(format!("agent:{}", agent.id)),
+                )?;
+            }
+            Err(error) => {
+                audit_optional(
+                    &mut inner,
+                    "agent.certificate_issued",
+                    Decision::Deny,
+                    Some("invalid_csr"),
+                    Some(format!("agent:{}", agent.id)),
+                )?;
+                eprintln!("agent certificate not issued: {error}");
+            }
+        }
+    }
     let mut access_created = 0u32;
     if let Some(vault) = inner.vault.as_ref() {
         for group_id in &request.group_ids {
@@ -4441,6 +4758,7 @@ async fn approve_enrollment(
         "agent": agent,
         "request_id": id,
         "access_created": access_created,
+        "certificate_issued": certificate_issued,
     }))
     .into_response())
 }
@@ -8497,6 +8815,7 @@ mod tests {
         let mut agent_tls_bind = None;
         let mut agent_tls_cert = None;
         let mut agent_tls_key = None;
+        let mut agent_mtls = false;
         let mut exec_socket = PathBuf::from("/run/lotus/exec.sock");
         let mut bind: std::net::SocketAddr = "127.0.0.1:8710".parse().unwrap();
         let mut idle = Duration::from_secs(900);
@@ -8508,6 +8827,7 @@ mod tests {
             &mut agent_tls_bind,
             &mut agent_tls_cert,
             &mut agent_tls_key,
+            &mut agent_mtls,
             &mut exec_socket,
             &mut bind,
             &mut idle,
@@ -9308,6 +9628,13 @@ mod tests {
 
         let signing = AgentKey::generate();
         let kem = lotus_core::kem::AgentKemKey::generate();
+        let tls_key = rcgen::KeyPair::generate().expect("tls key");
+        let csr = rcgen::CertificateParams::new(Vec::<String>::new())
+            .expect("csr params")
+            .serialize_request(&tls_key)
+            .expect("csr")
+            .pem()
+            .expect("csr pem");
         let start = request(
             Method::POST,
             "/agent/enroll/request",
@@ -9315,7 +9642,8 @@ mod tests {
                 "name": "mcp-agent",
                 "public_key": signing.verifying_key_hex(),
                 "kem_public_key": kem.public_key_hex(),
-                "nonce": "00112233445566778899aabbccddeeff"
+                "nonce": "00112233445566778899aabbccddeeff",
+                "csr_pem": csr
             })),
         );
         let response = agent_api
@@ -9357,6 +9685,24 @@ mod tests {
             .expect("agent id")
             .to_owned();
         assert_eq!(approved["agent"]["kem_public_key"], kem.public_key_hex());
+        assert_eq!(approved["certificate_issued"], true);
+        let status_request = request(Method::GET, &format!("/agent/enroll/{request_id}"), None);
+        let response = agent_api
+            .clone()
+            .oneshot(status_request)
+            .await
+            .expect("enrollment status");
+        let status = body(response).await;
+        assert!(
+            status["certificate_pem"]
+                .as_str()
+                .is_some_and(|certificate| certificate.contains("BEGIN CERTIFICATE"))
+        );
+        assert!(
+            status["ca_certificate_pem"]
+                .as_str()
+                .is_some_and(|ca| ca.contains("BEGIN CERTIFICATE"))
+        );
 
         let item = authed(
             request(

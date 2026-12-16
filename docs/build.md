@@ -513,15 +513,18 @@ Remote agents can use the optional TLS listener instead of an SSH tunnel:
 agent_tls_bind = "203.0.113.10:9443"
 agent_tls_cert = "/etc/lotus-bearer/tls/server.pem"
 agent_tls_key  = "/etc/lotus-bearer/tls/server-key.pem"
+agent_mtls     = false
 ```
 
 The certificate is CA-signed for `vault.example.com`, the host name and the local
 addresses; set `LOTUS_TLS_NAMES` to a comma-separated list when existing agents
 connect through additional DNS names. Give agents the CA PEM with
 `lotus mcp-stdio --url https://vault.example.com:9443 --ca lotus-ca.pem`. The listener serves only
-`/agent/*`, requires agent-signed requests, and the initial seed claim is token-gated. It is
-server-authenticated TLS, not mTLS: the agent has no certificate before it claims its seed, and
-its ML-DSA key is the durable identity. The GUI listens on loopback by default; the optional
+`/agent/*`, requires agent-signed requests, and the initial seed claim is token-gated. The listener
+is server-authenticated TLS by default. Set `agent_mtls = true` to require a Lotus-issued client
+certificate on every agent route except enrollment and certificate renewal; Lotus signs the agent's
+CSR at approval, binds the certificate to the agent ID, and the broker renews it before expiry. The
+ML-DSA key remains the durable identity. The GUI listens on loopback by default; the optional
 network GUI listener is opt-in, TLS-only, bound to one concrete address, and gated by a source-IP
 allowlist.
 

@@ -1436,11 +1436,12 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lotus"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
  "lotus-core",
+ "rcgen",
  "reqwest",
  "serde_json",
  "tempfile",
@@ -1449,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -1477,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-exec"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "getrandom 0.4.4",
  "nix",
@@ -1489,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-release"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "lotus-core",
  "rand 0.10.5",
@@ -1499,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-verify"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "hex",
  "lotus-core",
@@ -1508,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "lotusd"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -1519,6 +1520,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "http-body-util",
+ "hyper",
  "ipnet",
  "lotus-core",
  "nfs",
@@ -1526,6 +1528,8 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rusqlite",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1535,6 +1539,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tower",
 ]
 
@@ -2236,6 +2241,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",

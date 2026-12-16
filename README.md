@@ -22,7 +22,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.30.0, pre-release.** The suite contains 195 tests; formatting and
+**Status: v0.31.0, pre-release.** The suite contains 195 tests; formatting and
 clippy are clean. This is a source build. Signed releases are intentionally
 deferred until the operator says otherwise. There has been no external security
 audit, and the off-host audit anchor is still an open design decision.
@@ -238,7 +238,10 @@ request only.
 - The GUI is loopback-only by default. The optional network listener uses TLS,
   binds one concrete address, and admits only sources in its IP allowlist;
   loopback stays available for recovery. Remote agents use the separate TLS
-  listener, which exposes no admin routes.
+  listener, which exposes no admin routes. Agent mTLS is opt-in: Lotus issues a
+  certificate per agent at approval and the listener can require it on every
+  route except enrollment and renewal, while the ML-DSA request signature
+  remains the identity check.
 - Grants are one-use, TTL-bounded, rate-limited, and signed by the daemon.
 - Brokered SSH and HTTP run through the daemon or executor; the agent receives
   output or the response, not the secret. Access is limited by the assets

@@ -288,6 +288,22 @@ pub struct SignedAgentRequest {
     pub signature: String,
 }
 
+/// An authenticated request for a new transport certificate. The CSR carries
+/// only the agent's TLS public key; the daemon sets the identity fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateRequest {
+    pub agent_id: String,
+    pub csr_pem: String,
+    pub nonce: String,
+    pub issued_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedCertificateRequest {
+    pub request: CertificateRequest,
+    pub signature: String,
+}
+
 /// A signed, metadata-only change staged by an agent. `data` is the typed
 /// proposal body; it is encrypted at rest by the daemon and never contains a
 /// secret.

@@ -243,6 +243,78 @@ fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     fs::rename(&temp, path).map_err(|error| format!("install {}: {error}", path.display()))
 }
 
+/// A certificate issued to an agent for transport authentication.
+#[derive(Clone, Debug)]
+pub struct AgentCertificate {
+    pub cert_pem: String,
+    pub ca_pem: String,
+    pub serial: String,
+    pub expires_at: String,
+}
+
+/// Sign an agent's certificate signing request with the vault CA.
+///
+/// The CSR's public key is preserved; the subject, SAN, usages and validity are
+/// set here so an agent cannot choose its own identity or lifetime.
+pub fn issue_agent_certificate(
+    data_dir: &Path,
+    csr_pem: &str,
+    agent_id: &str,
+    days: i64,
+) -> Result<AgentCertificate, String> {
+    if agent_id.is_empty() || agent_id.len() > 64 {
+        return Err("bad agent id".to_owned());
+    }
+    if !(1..=365).contains(&days) {
+        return Err("bad certificate lifetime".to_owned());
+    }
+    let material = ensure_material(data_dir, false)?;
+    let (_, ca_key_path, _, _) = default_paths(data_dir);
+    let ca_key_pem =
+        fs::read_to_string(&ca_key_path).map_err(|error| format!("read CA key: {error}"))?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|error| format!("CA key: {error}"))?;
+    let ca_params = CertificateParams::from_ca_cert_pem(&material.ca_pem)
+        .map_err(|error| format!("CA certificate: {error}"))?;
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .map_err(|error| format!("CA certificate: {error}"))?;
+    let mut csr = rcgen::CertificateSigningRequestParams::from_pem(csr_pem)
+        .map_err(|_| "invalid certificate signing request".to_owned())?;
+
+    let mut serial = [0u8; 16];
+    getrandom::fill(&mut serial).map_err(|_| "randomness".to_owned())?;
+    let serial_hex = serial
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let now = OffsetDateTime::now_utc();
+    csr.params.distinguished_name = DistinguishedName::new();
+    csr.params
+        .distinguished_name
+        .push(DnType::CommonName, format!("agent:{agent_id}"));
+    csr.params.subject_alt_names = vec![SanType::URI(
+        format!("lotus://agent/{agent_id}")
+            .try_into()
+            .map_err(|_| "bad agent id".to_owned())?,
+    )];
+    csr.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    csr.params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    csr.params.not_before = now - Duration::days(1);
+    csr.params.not_after = now + Duration::days(days);
+    csr.params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+    let cert = csr
+        .signed_by(&ca_cert, &ca_key)
+        .map_err(|error| format!("sign agent certificate: {error}"))?;
+    Ok(AgentCertificate {
+        cert_pem: cert.pem(),
+        ca_pem: material.ca_pem,
+        serial: serial_hex,
+        expires_at: (now + Duration::days(days))
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|error| format!("format expiry: {error}"))?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +356,57 @@ mod tests {
         assert_eq!(
             ca_key,
             fs::read(dir.path().join("tls").join("ca-key.pem")).expect("ca key")
+        );
+    }
+
+    #[test]
+    fn issues_an_agent_certificate_from_a_csr() {
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = rcgen::KeyPair::generate().expect("agent key");
+        let params = CertificateParams::new(Vec::<String>::new()).expect("params");
+        let csr = params
+            .serialize_request(&key)
+            .expect("csr")
+            .pem()
+            .expect("csr pem");
+        let certificate =
+            issue_agent_certificate(dir.path(), &csr, "0123456789abcdef", 90).expect("issue");
+        assert!(certificate.cert_pem.contains("BEGIN CERTIFICATE"));
+        assert_eq!(certificate.serial.len(), 32);
+        let cert_path = dir.path().join("agent.pem");
+        std::fs::write(&cert_path, &certificate.cert_pem).expect("write cert");
+        let ca_path = dir.path().join("tls").join("ca.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "verify",
+                "-CAfile",
+                ca_path.to_str().expect("ca path"),
+                cert_path.to_str().expect("cert path"),
+            ])
+            .status()
+            .expect("openssl verify");
+        assert!(status.success());
+        let output = std::process::Command::new("openssl")
+            .args([
+                "x509",
+                "-noout",
+                "-subject",
+                "-in",
+                cert_path.to_str().expect("cert path"),
+            ])
+            .output()
+            .expect("openssl subject");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("agent:0123456789abcdef"),
+            "subject: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 
