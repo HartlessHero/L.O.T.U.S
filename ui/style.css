@@ -585,6 +585,15 @@ body.sheet-open { overflow: hidden; }
 .env-focus-inspector #env-focus-settings > .sheet #credential-group-delete { display: none; }
 .env-focus-removed { opacity: 0.55; border-style: dashed; }
 .env-focus-show-removed { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--muted); }
+.graft-inventory-group { margin-top: 0.7rem; }
+.graft-inventory-group h4 { margin: 0 0 0.35rem; font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.graft-inventory-list { display: flex; flex-direction: column; gap: 0.35rem; max-height: 11rem; overflow: auto; padding-right: 0.2rem; }
+.graft-inventory-chip { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; width: 100%; padding: 0.45rem 0.55rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); color: var(--ink); text-align: left; cursor: grab; }
+.graft-inventory-chip:hover { border-color: var(--teal); }
+.graft-inventory-chip.dragging { opacity: 0.45; }
+.graft-inventory-name { font-size: 0.82rem; }
+.graft-inventory-meta { font-size: 0.7rem; color: var(--muted); }
+.graft-drop-target.drop-over { outline: 2px solid var(--teal); outline-offset: 2px; }
 
 /* Enrollment */
 .enrollment { margin-top: 1rem; padding: 1rem; border: 1px solid var(--gold); border-radius: 8px; background: var(--gold-soft); }

@@ -56,17 +56,11 @@ const ENV_LENS_KEY = "lotus.environment.lens.v1";
 let environmentLens = loadEnvironmentLens();
 
 function loadEnvironmentLens() {
-  try {
-    const stored = localStorage.getItem(ENV_LENS_KEY);
-    if (stored === "tree" || stored === "groups" || stored === "all") return "agents";
-    return ["agents", "assets", "credentials"].includes(stored) ? stored : "agents";
-  } catch {
-    return "agents";
-  }
+  return "all";
 }
 
 function setEnvironmentLens(lens) {
-  if (!["agents", "assets", "credentials"].includes(lens)) return;
+  if (!["agents", "assets", "credentials", "all"].includes(lens)) return;
   environmentLens = lens;
   try {
     localStorage.setItem(ENV_LENS_KEY, lens);
@@ -3290,6 +3284,173 @@ function renderAgentSheet(agentId) {
   renderAgentDirectEditor(agentId);
 }
 
+function graftInventoryChip(kind, id, label, meta) {
+  const chip = document.createElement("button");
+  chip.type = "button";
+  chip.className = `graft-inventory-chip ${kind}`;
+  chip.draggable = true;
+  chip.dataset.kind = kind;
+  chip.dataset.id = id;
+  chip.title = `Drag ${label} onto an access group`;
+  const name = document.createElement("span");
+  name.className = "graft-inventory-name";
+  name.textContent = label;
+  chip.append(name);
+  if (meta) {
+    const detail = document.createElement("span");
+    detail.className = "graft-inventory-meta";
+    detail.textContent = meta;
+    chip.append(detail);
+  }
+  chip.addEventListener("dragstart", (event) => {
+    const payload = JSON.stringify({ kind, id, label });
+    event.dataTransfer.setData("application/x-lotus-graft-member", payload);
+    event.dataTransfer.setData("text/plain", payload);
+    event.dataTransfer.effectAllowed = "copy";
+    chip.classList.add("dragging");
+  });
+  chip.addEventListener("dragend", () => chip.classList.remove("dragging"));
+  return chip;
+}
+
+function graftInventorySection(title, entries) {
+  if (!entries.length) return null;
+  const section = document.createElement("section");
+  section.className = "graft-inventory-group";
+  const head = document.createElement("h4");
+  head.textContent = title;
+  section.append(head);
+  const list = document.createElement("div");
+  list.className = "graft-inventory-list";
+  entries.forEach((entry) => list.append(entry));
+  section.append(list);
+  return section;
+}
+
+function renderGraftInventory() {
+  const host = el("env-focus-inventory");
+  if (!host) return;
+  host.textContent = "";
+  const agents = state.agents
+    .filter((agent) => graftVisible("agent", agent.id))
+    .map((agent) => graftInventoryChip("agent", agent.id, agent.name, agent.status));
+  const assets = state.assets
+    .filter((asset) => graftVisible("asset", asset.id))
+    .map((asset) => graftInventoryChip("asset", asset.id, asset.name, assetKindLabel(asset.kind)));
+  const assetGroups = state.assetGroups
+    .filter((group) => graftVisible("assetgroup", group.id))
+    .map((group) => graftInventoryChip("assetgroup", group.id, group.name, plural(group.asset_ids.length, "asset", "assets")));
+  const credentialGroups = state.credentialGroups
+    .filter((group) => graftVisible("credentialgroup", group.id))
+    .map((group) => graftInventoryChip("credentialgroup", group.id, group.name, plural(group.item_ids.length, "credential", "credentials")));
+  const credentials = state.items
+    .filter((item) => graftVisible("credential", item.id))
+    .map((item) => graftInventoryChip("credential", item.id, item.name || item.id, itemTypeLabel(item.type)));
+  for (const section of [
+    graftInventorySection("Agents", agents),
+    graftInventorySection("Asset groups", assetGroups),
+    graftInventorySection("Assets", assets),
+    graftInventorySection("Credential groups", credentialGroups),
+    graftInventorySection("Credentials", credentials),
+  ]) {
+    if (section) host.append(section);
+  }
+  if (!host.children.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No inventory yet.";
+    host.append(empty);
+  }
+}
+
+function makeGraftDropTarget(node, groupId) {
+  node.classList.add("graft-drop-target");
+  node.addEventListener("dragover", (event) => {
+    if (!event.dataTransfer.types.includes("application/x-lotus-graft-member") && !event.dataTransfer.types.includes("text/plain")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    node.classList.add("drop-over");
+  });
+  node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
+  node.addEventListener("drop", (event) => {
+    event.preventDefault();
+    node.classList.remove("drop-over");
+    const raw = event.dataTransfer.getData("application/x-lotus-graft-member")
+      || event.dataTransfer.getData("text/plain");
+    let payload = null;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (payload?.kind && payload?.id) {
+      addGroupMember(groupId, payload.kind, payload.id, payload.label).catch((error) => message(error.message, "error"));
+    }
+  });
+}
+
+function groupDirectItemIds(group) {
+  const grouped = new Set(
+    (group.credential_group_ids || [])
+      .flatMap((id) => credentialGroupById(id)?.item_ids || []),
+  );
+  return group.item_ids.filter((id) => !grouped.has(id));
+}
+
+async function saveGroupPayload(group, overrides = {}) {
+  const credentialGroupIds = (group.credential_group_ids || []).filter((id) => credentialGroupById(id));
+  const assetGroupIds = (group.asset_group_ids || []).filter((id) => assetGroupById(id));
+  const groupedItems = new Set(credentialGroupIds.flatMap((id) => credentialGroupById(id)?.item_ids || []));
+  const groupedAssets = new Set(assetGroupIds.flatMap((id) => assetGroupById(id)?.asset_ids || []));
+  const payload = {
+    name: group.name,
+    high_risk: Boolean(group.high_risk),
+    can_unlock: Boolean(group.can_unlock),
+    access_mode: group.access_mode,
+    item_ids: group.item_ids.filter((id) => !groupedItems.has(id)),
+    credential_group_ids: credentialGroupIds,
+    agent_ids: group.agent_ids,
+    asset_ids: (group.asset_ids || []).filter((id) => !groupedAssets.has(id)),
+    asset_group_ids: assetGroupIds,
+    ...overrides,
+  };
+  await api(`/api/groups/${group.id}`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  const applied = await api(`/api/groups/${group.id}/apply`, { method: "POST" });
+  await loadManagement();
+  return applied;
+}
+
+async function addGroupMember(groupId, kind, id, label = "") {
+  const group = groupById(groupId);
+  if (!group) return;
+  const name = label || (kind === "agent" ? agentById(id)?.name : kind === "asset" ? assetById(id)?.name : kind === "credential" ? itemById(id)?.name : kind === "assetgroup" ? assetGroupById(id)?.name : kind === "credentialgroup" ? credentialGroupById(id)?.name : "");
+  const overrides = {};
+  if (kind === "agent") {
+    if (group.agent_ids.includes(id)) return message(`${name || "Agent"} is already in ${group.name}.`);
+    overrides.agent_ids = [...group.agent_ids, id];
+  } else if (kind === "asset") {
+    if ((group.asset_ids || []).includes(id)) return message(`${name || "Asset"} is already in ${group.name}.`);
+    overrides.asset_ids = [...(group.asset_ids || []), id];
+  } else if (kind === "credential") {
+    if (group.item_ids.includes(id)) return message(`${name || "Credential"} is already in ${group.name}.`);
+    overrides.item_ids = [...groupDirectItemIds(group), id];
+  } else if (kind === "assetgroup") {
+    if ((group.asset_group_ids || []).includes(id)) return message(`${name || "Asset group"} is already in ${group.name}.`);
+    overrides.asset_group_ids = [...(group.asset_group_ids || []), id];
+  } else if (kind === "credentialgroup") {
+    if ((group.credential_group_ids || []).includes(id)) return message(`${name || "Credential group"} is already in ${group.name}.`);
+    overrides.credential_group_ids = [...(group.credential_group_ids || []), id];
+  } else {
+    return;
+  }
+  const applied = await saveGroupPayload(group, overrides);
+  const created = applied?.created || 0;
+  message(`${name || "Item"} added to ${group.name}.${created ? ` ${created} policy${created === 1 ? "" : "ies"} generated.` : " Policy already matched."}`);
+}
+
 function openGraftSettings(kind, id, opener = null) {
   if (!id) return;
   if (kind === "group") {
@@ -3755,6 +3916,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     credentialgroup: "CG",
     credentials: "C",
     host: "H",
+    agents: "A",
     asset: "T",
     assetgroup: "AG",
     assets: "T",
@@ -4674,6 +4836,56 @@ function focusEnvironmentAgent(agent) {
   return { li, node };
 }
 
+function assetsForGroup(group) {
+  const ids = new Set(group.asset_ids || []);
+  for (const assetGroupId of group.asset_group_ids || []) {
+    for (const assetId of assetGroupById(assetGroupId)?.asset_ids || []) ids.add(assetId);
+  }
+  return state.assets.filter((asset) => ids.has(asset.id) && graftVisible("asset", asset.id));
+}
+
+function focusEnvironmentGroupAll(group) {
+  if (!graftVisible("group", group.id)) return null;
+  const agents = group.agent_ids.map((id) => agentById(id)).filter((agent) => agent && graftVisible("agent", agent.id));
+  const assets = assetsForGroup(group);
+  const items = state.items.filter((item) => group.item_ids.includes(item.id) && graftVisible("credential", item.id));
+  const { li, node } = focusNode(
+    "group",
+    group.id,
+    group.name,
+    `${plural(agents.length, "agent", "agents")} · ${plural(assets.length, "asset", "assets")} · ${plural(items.length, "credential", "credentials")}`,
+    group.can_unlock ? "admin · unlock" : "access group",
+    { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
+  );
+  const children = focusList(`focus:environment:group:${group.id}`);
+  if (agents.length) {
+    const branch = focusNode(
+      "agents",
+      `group:${group.id}:agents`,
+      "Agents",
+      plural(agents.length, "agent", "agents"),
+      "",
+      { movable: false },
+    );
+    const list = focusList(`focus:environment:group:${group.id}:agents`);
+    agents.forEach((agent) => list.append(focusNode(
+      "agent",
+      agent.id,
+      agent.name,
+      agent.status,
+      agent.status,
+      { unlockIcon: agentCanUnlock(agent.id) },
+    ).li));
+    attachFocusChildren(branch.li, branch.node, list);
+    children.append(branch.li);
+  }
+  appendEnvironmentAssetGroups(children, assets, `group:${group.id}`);
+  appendEnvironmentCredentials(children, items, `group:${group.id}`);
+  if (children.children.length) attachFocusChildren(li, node, children);
+  makeGraftDropTarget(node, group.id);
+  return { li, node };
+}
+
 function focusEnvironmentAgentGroup(group) {
   if (!graftVisible("group", group.id)) return null;
   const agents = group.agent_ids.map((id) => agentById(id)).filter((agent) => agent && graftVisible("agent", agent.id));
@@ -4798,6 +5010,12 @@ function focusEnvironmentUngroupedCredentials() {
 }
 
 function environmentLensRoot() {
+  if (environmentLens === "all") {
+    const entries = state.groups
+      .map((group) => ({ id: group.id, node: focusEnvironmentGroupAll(group)?.li }))
+      .filter((entry) => entry.node);
+    return { entries, scope: "focus:environment:all" };
+  }
   if (environmentLens === "agents") {
     const entries = state.groups
       .map((group) => ({ id: group.id, node: focusEnvironmentAgentGroup(group)?.li }))
@@ -4823,6 +5041,11 @@ function environmentLensRoot() {
 }
 
 function environmentSelectionForLens(lens) {
+  if (lens === "all") {
+    const group = state.groups.find((entry) => graftVisible("group", entry.id));
+    if (group) return { kind: "group", id: group.id };
+    return null;
+  }
   if (lens === "agents") {
     const group = state.groups.find((entry) => graftVisible("group", entry.id));
     if (group) return { kind: "group", id: group.id };
@@ -4856,31 +5079,36 @@ function renderEnvironmentFocus() {
   el("env-focus-credential-label").textContent = state.items.length === 1 ? "credential" : "credentials";
   el("env-focus-host-label").textContent = state.assets.length === 1 ? "asset" : "assets";
   el("env-focus-empty").hidden = state.agents.length + state.groups.length + state.items.length + state.assets.length > 0;
+  renderGraftInventory();
 
   for (const button of document.querySelectorAll("#env-focus-lens [data-env-lens]")) {
     const active = button.dataset.envLens === environmentLens;
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", active ? "true" : "false");
   }
-  const lensActions = {
-    agents: ["env-focus-new-group", "env-focus-new-agent"],
-    credentials: ["env-focus-add-credential", "credential-focus-new-group"],
-    assets: ["env-focus-new-asset", "asset-focus-new-group"],
-  }[environmentLens] || [];
+  const lensActions = environmentLens === "all"
+    ? ["env-focus-new-group", "env-focus-add-credential", "env-focus-new-agent", "env-focus-new-asset", "credential-focus-new-group", "asset-focus-new-group"]
+    : {
+      agents: ["env-focus-new-group", "env-focus-new-agent"],
+      credentials: ["env-focus-add-credential", "credential-focus-new-group"],
+      assets: ["env-focus-new-asset", "asset-focus-new-group"],
+    }[environmentLens] || [];
   for (const id of ["env-focus-new-group", "env-focus-add-credential", "env-focus-new-agent", "env-focus-new-asset", "credential-focus-new-group", "asset-focus-new-group"]) {
     show(id, lensActions.includes(id));
   }
 
   const current = state.selectedEnvironment;
-  const validForLens = environmentLens === "agents"
-    ? current?.kind === "group" && groupById(current.id)
-      || current?.kind === "agent" && agentById(current.id)
-      || current?.kind === "direct"
-    : environmentLens === "assets"
-      ? current?.kind === "assetgroup" && assetGroupById(current.id)
-        || current?.kind === "asset" && assetById(current.id)
-      : current?.kind === "credentialgroup" && credentialGroupById(current.id)
-        || current?.kind === "credential" && itemById(current.id);
+  const validForLens = environmentLens === "all"
+    ? ["group", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(current?.kind)
+    : environmentLens === "agents"
+      ? current?.kind === "group" && groupById(current.id)
+        || current?.kind === "agent" && agentById(current.id)
+        || current?.kind === "direct"
+      : environmentLens === "assets"
+        ? current?.kind === "assetgroup" && assetGroupById(current.id)
+          || current?.kind === "asset" && assetById(current.id)
+        : current?.kind === "credentialgroup" && credentialGroupById(current.id)
+          || current?.kind === "credential" && itemById(current.id);
   if (!validForLens) {
     state.selectedEnvironment = environmentSelectionForLens(environmentLens);
   }

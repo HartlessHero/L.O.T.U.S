@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.9 — 2026-12-16
+
+- Graft is now one canvas. The Agents, Assets and Credentials lenses are gone; each access group expands to its agents, asset groups/assets and credential groups/credentials in one tree.
+- The right rail now has an Inventory palette of every agent, asset, asset group, credential group and credential. Drag a chip onto an access group to add it; the group is saved and applied immediately, generating the policies.
+- Credentials, Assets and Agents keep their existing tabs and editors.
+
 ## 0.31.8 — 2026-12-16
 
 - The legacy Graft group action now removes the group from Graft instead of deleting it, matching the non-destructive rule.

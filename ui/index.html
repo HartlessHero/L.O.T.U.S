@@ -153,14 +153,9 @@
               <div class="env-focus-head">
                 <div>
                   <h3>Inheritance tree</h3>
-                  <p class="muted">Agents shows each agent’s asset groups, assets and credentials. Assets shows the credential groups aligned to each target. Credentials shows credential groups and their secrets.</p>
+                  <p class="muted">One canvas. Drag inventory from the right onto an access group; applying the group generates the policies.</p>
                 </div>
                 <div class="env-focus-head-actions">
-                  <div id="env-focus-lens" class="env-lens" role="group" aria-label="Graft layer">
-                    <button type="button" data-env-lens="agents">Agents</button>
-                    <button type="button" data-env-lens="assets">Assets</button>
-                    <button type="button" data-env-lens="credentials">Credentials</button>
-                  </div>
                   <div class="env-focus-stats" aria-label="Graft totals">
                     <span><b id="env-focus-agent-count">0</b> <span id="env-focus-agent-label">agents</span></span>
                     <span><b id="env-focus-group-count">0</b> <span id="env-focus-group-label">groups</span></span>
@@ -192,6 +187,11 @@
                 <p id="env-focus-meta" class="muted">Select a branch in the tree.</p>
               </div>
               <div class="env-focus-inspector-body">
+                <section class="env-focus-section" id="env-focus-inventory-section">
+                  <h3>Inventory</h3>
+                  <p class="muted">Drag an agent, asset, credential, or group onto an access group in the canvas.</p>
+                  <div id="env-focus-inventory"></div>
+                </section>
                 <section class="env-focus-section" id="env-focus-settings-section">
                   <h3>Settings</h3>
                   <div id="env-focus-settings"></div>
