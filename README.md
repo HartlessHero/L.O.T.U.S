@@ -32,9 +32,16 @@ audit, and the off-host audit anchor is still an open design decision.
 - **Generated credentials.** Ed25519 SSH keys can be generated in the credential
   form. The private key stays encrypted in the vault; the public key is ready to
   paste into GitHub or an `authorized_keys` file.
-- **A local unlock gate.** The GUI binds to `127.0.0.1`; the vault serves nothing
-  until it is unlocked. Locking is one click, and the daemon auto-locks after
-  15 minutes idle.
+- **A local-first unlock gate.** The GUI binds to `127.0.0.1` and the vault serves
+  nothing until it is unlocked. Locking is one click, and the daemon auto-locks
+  after 15 minutes idle.
+- **Network GUI, off by default.** You can enable a second HTTPS listener on one
+  concrete interface address — a LAN address or a public IP — and restrict it to
+  a source-IP allowlist. It never binds `0.0.0.0`, refuses a `0.0.0.0/0`
+  allowlist, and keeps loopback available for local recovery. The listener uses
+  its own certificate and serves the CA at `/api/tls/ca.pem` so you can install
+  it on the device you use. Settings live in `gui.json` (0600), and enabling or
+  disabling the listener is audited.
 - **Assets, not command policy.** An asset is an IP/subnet or a domain
   (optionally `*.parent`). It authorizes any IP and port in that scope, and
   the MCP client chooses the concrete target. A credential can be aligned to
@@ -47,10 +54,18 @@ audit, and the off-host audit anchor is still an open design decision.
 - **Editable agent access.** Selecting an agent in Environment opens its access
   sheet, where direct credentials can be granted or removed in place.
 - **One-use use grants.** An authorized agent asks for a short-lived grant, then
-  exercises it through `ssh_exec` or `proxy_request`; the secret stays in the daemon.
+  exercises it through `ssh_exec`, `snmp_request` or `proxy_request`; the secret
+  stays in the daemon.
 - **Brokered SSH.** An SSH or password credential is aligned to an IP/subnet or domain asset.
   The agent receives command output only; `lotus-exec` holds the key or password
-  and opens the connection. It requires the separate executor service.
+  and opens the connection. It requires the separate executor service. A Cisco
+  credential can also carry an enable password; when present, the executor enters
+  enable mode over the same interactive session and strips the exchange from the
+  output.
+- **Brokered SNMPv3.** An SNMP credential is aligned to an asset. The agent asks
+  for `get` or `walk` against numeric OIDs and receives typed varbinds; the
+  executor holds the v3 auth and privacy passwords. SNMPv1 and v2c are not
+  brokered, and the credential form only accepts v3.
 - **Brokered HTTP with automatic routes.** A token or password credential is
   aligned to an IP/subnet or domain asset. The daemon verifies the target scope,
   attaches the secret, and returns only the upstream response. When no explicit
@@ -67,8 +82,8 @@ audit, and the off-host audit anchor is still an open design decision.
   without ever receiving the passphrase.
 - **MCP-native brokering.** `lotus-mcp` is a local stdio MCP server that owns the
   agent's private keys. An MCP client calls `enroll`, `unlock`,
-  `list_credentials`, `ssh_exec` and `proxy_request`; key material stays inside
-  the broker process and credential secrets never leave the daemon.
+  `list_credentials`, `ssh_exec`, `snmp_request` and `proxy_request`; key material
+  stays inside the broker process and credential secrets never leave the daemon.
 - **A tamper-evident local audit trail.** Every request, denial, issue, use,
   enrollment, and revocation is appended to a hash-chained, signed, encrypted
   audit log before the action takes effect. The local chain is not a substitute
@@ -78,7 +93,7 @@ audit, and the off-host audit anchor is still an open design decision.
 
 ```mermaid
 flowchart LR
-    GUI[Lotus GUI<br/>127.0.0.1] -->|passphrase unlock| Daemon[lotusd]
+    GUI[Lotus GUI<br/>127.0.0.1<br/>optional TLS] -->|passphrase unlock| Daemon[lotusd]
     Agent[Agent] --> Broker[lotus-mcp<br/>owns agent keys]
     Broker -->|HTTPS + ML-DSA<br/>signed request| Daemon
     Daemon --> Vault[(Encrypted SQLite)]
@@ -92,6 +107,7 @@ The daemon has two surfaces:
 | Surface | Default | Purpose |
 | --- | --- | --- |
 | GUI | `127.0.0.1:8710` | Vault unlock, groups, credentials, enrollment, backups |
+| GUI network | one interface IP:8710, TLS, off | Same GUI, allowlisted source IPs only |
 | Agent TLS | `:9443` when enabled | Signed agent requests, MCP bridge, unlock groups |
 
 The agent listener has no admin verbs. A credential is encrypted under a key
@@ -107,7 +123,7 @@ for the daemon to lock its key pages. For a full deployment, use the provided
 systemd unit rather than running the daemon as your login user.
 
 ```sh
-git clone git@github.com:hodlhart/lotusbearer.git
+git clone https://github.com/hodlhart/lotusbearer.git
 cd lotusbearer
 
 cargo build --release
@@ -120,6 +136,9 @@ chmod 700 ./data
 
 Open <http://127.0.0.1:8710>, create the vault, and save the 24-word recovery
 phrase. The recovery phrase is shown once and is never stored by the daemon.
+To reach the GUI from another device, open **Settings → Network access** and
+enable the TLS listener on one interface address with a source-IP allowlist. It
+is off by default and never binds `0.0.0.0`.
 
 For a systemd deployment, copy `deploy/config.toml` and
 `deploy/lotusd.service` into place, create the `lotus` and `lotus-agents`
@@ -216,8 +235,10 @@ request only.
 
 - Private keys are generated and held by `lotus-mcp`, not by the model or the
   MCP client's prompt.
-- The GUI is loopback-only. Remote agents use the TLS listener with a
-  server-authenticated certificate; the listener exposes no admin routes.
+- The GUI is loopback-only by default. The optional network listener uses TLS,
+  binds one concrete address, and admits only sources in its IP allowlist;
+  loopback stays available for recovery. Remote agents use the separate TLS
+  listener, which exposes no admin routes.
 - Grants are one-use, TTL-bounded, rate-limited, and signed by the daemon.
 - Brokered SSH and HTTP run through the daemon or executor; the agent receives
   output or the response, not the secret. Access is limited by the assets

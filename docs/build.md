@@ -323,7 +323,9 @@ the GUI. No create, delete, policy, approval, or admin tool exists on the agent 
 served as streamable HTTP on the agent listener; `lotus mcp-stdio` remains a thin bridge, and
 `lotus-mcp` is the key-owning local server.
 
-Hardening: bind loopback only; Host allowlist for `localhost` and `127.0.0.1`; CSP
+Hardening: GUI binds loopback by default; an optional second GUI listener uses TLS on one concrete
+address with a source-IP allowlist (never `0.0.0.0`, never a `/0` CIDR); Host allowlist for
+`localhost`, `127.0.0.1` and the interface addresses; CSP
 `default-src 'self'`; no inline script; no external assets; session cookie `HttpOnly`,
 `SameSite=Strict`, short TTL; CSRF header checked on every state change; `Origin` checked.
 Auto-lock after 15 minutes idle, on GUI disconnect, on suspend, and on `SIGUSR1`.
@@ -519,7 +521,9 @@ connect through additional DNS names. Give agents the CA PEM with
 `lotus mcp-stdio --url https://vault.example.com:9443 --ca lotus-ca.pem`. The listener serves only
 `/agent/*`, requires agent-signed requests, and the initial seed claim is token-gated. It is
 server-authenticated TLS, not mTLS: the agent has no certificate before it claims its seed, and
-its ML-DSA key is the durable identity. The GUI remains loopback-only by design.
+its ML-DSA key is the durable identity. The GUI listens on loopback by default; the optional
+network GUI listener is opt-in, TLS-only, bound to one concrete address, and gated by a source-IP
+allowlist.
 
 Backup uses SQLite's online backup API (not a file copy of a live WAL), bundles the audit
 segments and checkpoints, signs the manifest with ML-DSA-65, and records the audit head. Restore
@@ -541,7 +545,7 @@ limit and swap before a deployment is declared ready.
 - **`mlock` limits.** `LimitMEMLOCK=infinity` in the unit; `lotus doctor` fails loudly if the
   limit is lower than the key pages.
 - **Browser holds the passphrase briefly.** No autocomplete, no persistence, clear on submit,
-  strict CSP, loopback-only listener, Host and Origin checks.
+  strict CSP, loopback listener by default, opt-in TLS network listener, Host and Origin checks.
 - **Clock skew.** TTLs use the monotonic clock; audit timestamps use wall clock; a skew check
   runs at startup.
 - **Anchor availability.** If the off-host anchor is unreachable, the daemon keeps serving and
