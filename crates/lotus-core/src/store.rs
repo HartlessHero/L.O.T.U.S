@@ -531,11 +531,24 @@ CREATE VIEW IF NOT EXISTS group_effective_agents AS
 SELECT closure.group_id, ga.agent_id
 FROM group_closure closure
 JOIN group_agents ga ON ga.group_id = closure.member_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND exclusion.kind = 'agent' AND exclusion.entity_id = ga.agent_id
+)
 UNION
 SELECT closure.group_id, aga.agent_id
 FROM group_closure closure
 JOIN group_agent_groups gag ON gag.group_id = closure.member_group_id
-JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id;
+JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND (
+          (exclusion.kind = 'agentgroup' AND exclusion.entity_id = gag.agent_group_id)
+          OR (exclusion.kind = 'agent' AND exclusion.entity_id = aga.agent_id)
+      )
+);
 
 CREATE TABLE IF NOT EXISTS assets (
     id         TEXT PRIMARY KEY,
@@ -582,6 +595,16 @@ CREATE TABLE IF NOT EXISTS group_credential_groups (
     group_id             TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     credential_group_id  TEXT NOT NULL REFERENCES credential_groups(id) ON DELETE CASCADE,
     PRIMARY KEY(group_id, credential_group_id)
+) STRICT;
+
+-- Policy-local removal. The inventory link stays; this policy just stops
+-- showing/using the entity. Adding it back clears the row.
+CREATE TABLE IF NOT EXISTS graft_exclusions (
+    group_id   TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK(kind IN ('agent', 'agentgroup', 'credential', 'credentialgroup', 'asset', 'assetgroup')),
+    entity_id  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id, kind, entity_id)
 ) STRICT;
 
 -- Target scope for a credential inside one Graft. It grants the credential on
@@ -644,20 +667,43 @@ CREATE VIEW IF NOT EXISTS group_effective_items AS
 SELECT closure.group_id, gi.item_id
 FROM group_closure closure
 JOIN group_items gi ON gi.group_id = closure.member_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(gi.item_id))
+)
 UNION
 SELECT closure.group_id, cgi.item_id
 FROM group_closure closure
 JOIN group_credential_groups gcg ON gcg.group_id = closure.member_group_id
 JOIN credential_group_items cgi ON cgi.credential_group_id = gcg.credential_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND (
+          (exclusion.kind = 'credentialgroup' AND exclusion.entity_id = gcg.credential_group_id)
+          OR (exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(cgi.item_id)))
+      )
+)
 UNION
 SELECT base.group_id, sibling.item_id
 FROM (
     SELECT closure.group_id, gi.item_id
     FROM group_closure closure
     JOIN group_items gi ON gi.group_id = closure.member_group_id
+    WHERE NOT EXISTS (
+        SELECT 1 FROM graft_exclusions exclusion
+        WHERE exclusion.group_id = closure.group_id
+          AND exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(gi.item_id))
+    )
 ) base
 JOIN credential_group_items own ON own.item_id = base.item_id
-JOIN credential_group_items sibling ON sibling.credential_group_id = own.credential_group_id;
+JOIN credential_group_items sibling ON sibling.credential_group_id = own.credential_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = base.group_id
+      AND exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(sibling.item_id))
+);
 
 CREATE TABLE IF NOT EXISTS credential_assets (
     item_id  BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -822,20 +868,43 @@ CREATE VIEW group_effective_items AS
 SELECT closure.group_id, gi.item_id
 FROM group_closure closure
 JOIN group_items gi ON gi.group_id = closure.member_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(gi.item_id))
+)
 UNION
 SELECT closure.group_id, cgi.item_id
 FROM group_closure closure
 JOIN group_credential_groups gcg ON gcg.group_id = closure.member_group_id
 JOIN credential_group_items cgi ON cgi.credential_group_id = gcg.credential_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND (
+          (exclusion.kind = 'credentialgroup' AND exclusion.entity_id = gcg.credential_group_id)
+          OR (exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(cgi.item_id)))
+      )
+)
 UNION
 SELECT base.group_id, sibling.item_id
 FROM (
     SELECT closure.group_id, gi.item_id
     FROM group_closure closure
     JOIN group_items gi ON gi.group_id = closure.member_group_id
+    WHERE NOT EXISTS (
+        SELECT 1 FROM graft_exclusions exclusion
+        WHERE exclusion.group_id = closure.group_id
+          AND exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(gi.item_id))
+    )
 ) base
 JOIN credential_group_items own ON own.item_id = base.item_id
-JOIN credential_group_items sibling ON sibling.credential_group_id = own.credential_group_id;
+JOIN credential_group_items sibling ON sibling.credential_group_id = own.credential_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = base.group_id
+      AND exclusion.kind = 'credential' AND exclusion.entity_id = lower(hex(sibling.item_id))
+);
 "#;
 
 fn refresh_group_effective_items_view(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -851,11 +920,24 @@ CREATE VIEW group_effective_agents AS
 SELECT closure.group_id, ga.agent_id
 FROM group_closure closure
 JOIN group_agents ga ON ga.group_id = closure.member_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND exclusion.kind = 'agent' AND exclusion.entity_id = ga.agent_id
+)
 UNION
 SELECT closure.group_id, aga.agent_id
 FROM group_closure closure
 JOIN group_agent_groups gag ON gag.group_id = closure.member_group_id
-JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id;
+JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND (
+          (exclusion.kind = 'agentgroup' AND exclusion.entity_id = gag.agent_group_id)
+          OR (exclusion.kind = 'agent' AND exclusion.entity_id = aga.agent_id)
+      )
+);
 "#;
 
 fn refresh_group_effective_agents_view(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -3291,11 +3373,24 @@ impl Store {
                      SELECT 1 FROM group_closure gc
                      JOIN group_assets ga2 ON ga2.group_id = gc.member_group_id
                      WHERE gc.group_id = g.id AND ga2.asset_id = ?3
+                      AND NOT EXISTS (
+                          SELECT 1 FROM graft_exclusions exclusion
+                          WHERE exclusion.group_id = g.id
+                            AND exclusion.kind = 'asset' AND exclusion.entity_id = ga2.asset_id
+                      )
                      UNION ALL
                      SELECT 1 FROM group_closure gc
                      JOIN group_asset_groups gag ON gag.group_id = gc.member_group_id
                      JOIN asset_group_assets aga ON aga.asset_group_id = gag.asset_group_id
                      WHERE gc.group_id = g.id AND aga.asset_id = ?3
+                      AND NOT EXISTS (
+                          SELECT 1 FROM graft_exclusions exclusion
+                          WHERE exclusion.group_id = g.id
+                            AND (
+                                (exclusion.kind = 'assetgroup' AND exclusion.entity_id = gag.asset_group_id)
+                                OR (exclusion.kind = 'asset' AND exclusion.entity_id = aga.asset_id)
+                            )
+                      )
                  )
                  AND (
                      ?4 = 1
@@ -3572,7 +3667,13 @@ impl Store {
             "SELECT DISTINCT ga.asset_id
              FROM group_closure closure
              JOIN group_assets ga ON ga.group_id = closure.member_group_id
-             WHERE closure.group_id = ?1 ORDER BY ga.asset_id",
+             WHERE closure.group_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM graft_exclusions exclusion
+                   WHERE exclusion.group_id = closure.group_id
+                     AND exclusion.kind = 'asset' AND exclusion.entity_id = ga.asset_id
+               )
+             ORDER BY ga.asset_id",
         )?;
         let rows = statement.query_map(params![id], |row| row.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -3584,7 +3685,13 @@ impl Store {
             "SELECT DISTINCT gag.asset_group_id
              FROM group_closure closure
              JOIN group_asset_groups gag ON gag.group_id = closure.member_group_id
-             WHERE closure.group_id = ?1 ORDER BY gag.asset_group_id",
+             WHERE closure.group_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM graft_exclusions exclusion
+                   WHERE exclusion.group_id = closure.group_id
+                     AND exclusion.kind = 'assetgroup' AND exclusion.entity_id = gag.asset_group_id
+               )
+             ORDER BY gag.asset_group_id",
         )?;
         let rows = statement.query_map(params![id], |row| row.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -3593,7 +3700,14 @@ impl Store {
 
     pub fn group_credential_group_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT credential_group_id FROM group_credential_groups WHERE group_id = ?1
+            "SELECT credential_group_id FROM group_credential_groups
+             WHERE group_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM graft_exclusions exclusion
+                   WHERE exclusion.group_id = group_credential_groups.group_id
+                     AND exclusion.kind = 'credentialgroup'
+                     AND exclusion.entity_id = group_credential_groups.credential_group_id
+               )
              ORDER BY credential_group_id",
         )?;
         let rows = statement.query_map(params![id], |row| row.get(0))?;
@@ -3881,6 +3995,48 @@ impl Store {
                 params![id, asset_group_id],
             )?;
         }
+        for item_id in item_ids {
+            tx.execute(
+                "DELETE FROM graft_exclusions
+                 WHERE group_id = ?1 AND kind = 'credential' AND entity_id = ?2",
+                params![id, hex::encode(item_id.0)],
+            )?;
+        }
+        for credential_group_id in credential_group_ids {
+            tx.execute(
+                "DELETE FROM graft_exclusions
+                 WHERE group_id = ?1 AND kind = 'credentialgroup' AND entity_id = ?2",
+                params![id, credential_group_id],
+            )?;
+        }
+        for agent_id in agent_ids {
+            tx.execute(
+                "DELETE FROM graft_exclusions
+                 WHERE group_id = ?1 AND kind = 'agent' AND entity_id = ?2",
+                params![id, agent_id],
+            )?;
+        }
+        for agent_group_id in agent_group_ids {
+            tx.execute(
+                "DELETE FROM graft_exclusions
+                 WHERE group_id = ?1 AND kind = 'agentgroup' AND entity_id = ?2",
+                params![id, agent_group_id],
+            )?;
+        }
+        for asset_id in asset_ids {
+            tx.execute(
+                "DELETE FROM graft_exclusions
+                 WHERE group_id = ?1 AND kind = 'asset' AND entity_id = ?2",
+                params![id, asset_id],
+            )?;
+        }
+        for asset_group_id in asset_group_ids {
+            tx.execute(
+                "DELETE FROM graft_exclusions
+                 WHERE group_id = ?1 AND kind = 'assetgroup' AND entity_id = ?2",
+                params![id, asset_group_id],
+            )?;
+        }
         tx.commit()?;
 
         self.get_group(id)
@@ -4007,6 +4163,82 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Hide one inventory entity from this policy without changing its
+    /// inventory membership. This is how an inherited agent, credential,
+    /// credential group, asset, or asset group can be removed when its parent
+    /// group link belongs to another policy.
+    pub fn exclude_graft_member(
+        &self,
+        group_id: &str,
+        kind: &str,
+        entity_id: &str,
+    ) -> Result<u32, StoreError> {
+        let group = self.get_group(group_id)?;
+        let entity_id = entity_id.to_ascii_lowercase();
+        match kind {
+            "agent" => {
+                self.get_agent(&entity_id)?;
+            }
+            "agentgroup" => {
+                self.get_agent_group(&entity_id)?;
+            }
+            "credential" => {
+                ItemId::from_hex(&entity_id).map_err(|_| StoreError::NotFound)?;
+            }
+            "credentialgroup" => {
+                self.get_credential_group(&entity_id)?;
+            }
+            "asset" => {
+                self.get_asset(&entity_id)?;
+            }
+            "assetgroup" => {
+                self.get_asset_group(&entity_id)?;
+            }
+            _ => return Err(StoreError::NotFound),
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO graft_exclusions (group_id, kind, entity_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![group_id, kind, entity_id, now_rfc3339()?],
+        )?;
+        let affected_agents = group.agent_ids;
+        let affected_items: Vec<ItemId> = group
+            .item_ids
+            .iter()
+            .filter_map(|hex| ItemId::from_hex(hex).ok())
+            .collect();
+        let mut revoked = 0u32;
+        for agent_id in &affected_agents {
+            for item in &affected_items {
+                if self.agent_group_item_allowed(agent_id, item)? {
+                    continue;
+                }
+                revoked += self.conn.execute(
+                    "DELETE FROM policies
+                     WHERE agent_id = ?1 AND item_id = ?2 AND mode = 'grant'",
+                    params![agent_id, &item.0[..]],
+                )? as u32;
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Clear a policy-local exclusion. Used when the item is put back into the
+    /// same Graft from the inventory.
+    pub fn clear_graft_exclusion(
+        &self,
+        group_id: &str,
+        kind: &str,
+        entity_id: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM graft_exclusions
+             WHERE group_id = ?1 AND kind = ?2 AND entity_id = ?3",
+            params![group_id, kind, entity_id.to_ascii_lowercase()],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Remove one direct reference from an access group without touching the
@@ -5037,7 +5269,14 @@ impl Store {
 
     fn group_agent_group_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT agent_group_id FROM group_agent_groups WHERE group_id = ?1
+            "SELECT agent_group_id FROM group_agent_groups
+             WHERE group_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM graft_exclusions exclusion
+                   WHERE exclusion.group_id = group_agent_groups.group_id
+                     AND exclusion.kind = 'agentgroup'
+                     AND exclusion.entity_id = group_agent_groups.agent_group_id
+               )
              ORDER BY agent_group_id",
         )?;
         let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
@@ -6468,6 +6707,73 @@ mod tests {
                 .expect("parent after remove")
                 .item_ids
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn graft_exclusions_hide_members_without_touching_inventory() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let asset = store
+            .create_asset("exclusion", AssetKind::Host, "exclusion.example", 22, None)
+            .expect("asset");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("exclusion-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Exclusion policy",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                &[],
+                std::slice::from_ref(&agent.id),
+                std::slice::from_ref(&asset.id),
+                &[],
+            )
+            .expect("group");
+        store
+            .exclude_graft_member(&group.id, "agent", &agent.id)
+            .expect("exclude agent");
+        assert!(
+            store
+                .get_group(&group.id)
+                .expect("group")
+                .agent_ids
+                .is_empty()
+        );
+        store
+            .exclude_graft_member(&group.id, "credential", &hex::encode(item.0))
+            .expect("exclude item");
+        assert!(
+            store
+                .get_group(&group.id)
+                .expect("group")
+                .item_ids
+                .is_empty()
+        );
+        store
+            .exclude_graft_member(&group.id, "asset", &asset.id)
+            .expect("exclude asset");
+        assert!(
+            store
+                .get_group(&group.id)
+                .expect("group")
+                .asset_ids
+                .is_empty()
+        );
+        assert!(
+            store
+                .clear_graft_exclusion(&group.id, "agent", &agent.id)
+                .expect("clear agent")
+        );
+        assert_eq!(
+            store.get_group(&group.id).expect("group").agent_ids,
+            vec![agent.id]
         );
     }
 

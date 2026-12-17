@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.31.64 — 2026-12-16
+
+- Every Graft row keeps its X, including agents, credentials, and assets inherited through groups. Removing an inherited member writes a policy-local exclusion instead of changing the inventory group.
+- Removing a parent row cascades through nested contents before unlinking; nested inherited members are excluded too and their layout entries are dropped.
+- Putting an item back from inventory clears its policy-local exclusion. Group edits clear exclusions for entities they re-include.
+
+## 0.31.63 — 2026-12-16
+
+- Removing a Graft row with X now removes its nested contents too, before unlinking the row itself. Nested direct members are unlinked and their layout entries are dropped, so they no longer reappear as standalone sections.
+- The removal message reports how many nested members were removed and how many grants were revoked.
+
 ## 0.31.62 — 2026-12-16
 
 - Origin checks accept a known vault host on a different public port, covering TLS terminators that forward 443 to the local listener.

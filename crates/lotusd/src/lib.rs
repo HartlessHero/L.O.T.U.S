@@ -581,6 +581,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/groups/{id}/delete", post(delete_group))
         .route("/api/groups/{id}/unlink", post(unlink_group_member))
         .route("/api/groups/{id}/scopes", post(add_graft_scope))
+        .route("/api/groups/{id}/exclude", post(exclude_graft_member))
+        .route("/api/groups/{id}/include", post(include_graft_member))
         .route("/api/groups/{id}/layout", post(set_group_layout))
         .route("/api/groups/{id}/refs", post(add_group_ref))
         .route("/api/groups/{id}/refs/delete", post(remove_group_ref))
@@ -2504,6 +2506,12 @@ struct GroupRefRequest {
 }
 
 #[derive(Deserialize)]
+struct GraftExcludeRequest {
+    kind: String,
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct GroupRequest {
     name: String,
     #[serde(default)]
@@ -3973,6 +3981,54 @@ async fn add_graft_scope(
         )),
     )?;
     Ok(Json(json!({"scoped": true})).into_response())
+}
+
+async fn exclude_graft_member(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<GraftExcludeRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let revoked = inner
+        .store
+        .exclude_graft_member(&id, &request.kind, &request.id)
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "group.exclude",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("group:{id}:{}:{}", request.kind, request.id)),
+    )?;
+    Ok(Json(json!({"removed": true, "revoked": revoked})).into_response())
+}
+
+async fn include_graft_member(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<GraftExcludeRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let included = inner
+        .store
+        .clear_graft_exclusion(&id, &request.kind, &request.id)
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "group.include",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("group:{id}:{}:{}", request.kind, request.id)),
+    )?;
+    Ok(Json(json!({"included": included})).into_response())
 }
 
 async fn list_graft_layouts(

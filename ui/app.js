@@ -2064,6 +2064,80 @@ function closeCredentialGroupAlignSheet() {
   credentialGroupAlignSelection = new Set();
 }
 
+let bulkAlignTarget = null;
+let bulkAlignSelection = new Set();
+let bulkAlignReturnFocus = null;
+
+function openBulkAlignSheet(targetId, opener = null) {
+  const target = assetGroupById(targetId);
+  if (!target) return;
+  bulkAlignTarget = { kind: "assetgroup", id: targetId };
+  bulkAlignSelection = new Set();
+  bulkAlignReturnFocus = opener || document.activeElement;
+  closeAlignmentSheet();
+  closeCredentialGroupAlignSheet();
+  closeAssetGroupSheet();
+  el("bulk-align-target").textContent =
+    `${target.name} · ${plural(target.asset_ids.length, "asset", "assets")}`;
+  checkList(
+    el("bulk-align-items"),
+    state.items.map((item) => ({ value: item.id, label: item.name || item.id })),
+    bulkAlignSelection,
+    "bulk-align",
+  );
+  el("sheet-scrim").hidden = false;
+  el("bulk-align-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("bulk-align-items").querySelector("input")?.focus();
+}
+
+function closeBulkAlignSheet() {
+  if (!el("bulk-align-sheet") || el("bulk-align-sheet").hidden) return;
+  el("bulk-align-sheet").hidden = true;
+  closeSheetScrim();
+  if (bulkAlignReturnFocus && !bulkAlignReturnFocus.hidden) bulkAlignReturnFocus.focus();
+  bulkAlignReturnFocus = null;
+  bulkAlignTarget = null;
+  bulkAlignSelection = new Set();
+}
+
+async function saveBulkAlign() {
+  const target = bulkAlignTarget;
+  if (!target) return;
+  const itemIds = [...bulkAlignSelection];
+  if (!itemIds.length) {
+    message("Choose at least one credential.", "error");
+    return;
+  }
+  const button = el("bulk-align-save");
+  button.disabled = true;
+  let linked = 0;
+  try {
+    for (const itemId of itemIds) {
+      const links = await api(`/api/items/${itemId}/assets`);
+      const assetIds = new Set(links.asset_ids || []);
+      const assetGroupIds = new Set(links.asset_group_ids || []);
+      if (assetGroupIds.has(target.id)) continue;
+      assetGroupIds.add(target.id);
+      await api(`/api/items/${itemId}/assets`, {
+        method: "POST",
+        body: JSON.stringify({
+          asset_ids: [...assetIds],
+          asset_group_ids: [...assetGroupIds],
+        }),
+      });
+      linked += 1;
+    }
+    await loadManagement();
+    closeBulkAlignSheet();
+    message(`${plural(linked, "credential", "credentials")} aligned to ${assetGroupById(target.id)?.name || "the asset group"}.`);
+  } catch (error) {
+    message(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function resetAssetForm() {
   editingAsset = null;
   el("asset-form").reset();
@@ -4015,6 +4089,10 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
       if (kind === "credential") overrides.item_ids = [...new Set([...groupDirectItemIds(group), id])];
       if (kind === "assetgroup") overrides.asset_group_ids = [...new Set([...group.asset_group_ids, id])];
       if (kind === "credentialgroup") overrides.credential_group_ids = [...new Set([...group.credential_group_ids, id])];
+      await api(`/api/groups/${group.id}/include`, {
+        method: "POST",
+        body: JSON.stringify({ kind, id }),
+      }).catch(() => {});
       await saveGroupPayload(group, overrides);
       message("Nested item added to the access group.");
       return;
@@ -4042,6 +4120,10 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
     }
     const rootId = graftPolicyRootId(parentKind, parentId, targetLi);
     if (rootId) {
+      await api(`/api/groups/${rootId}/include`, {
+        method: "POST",
+        body: JSON.stringify({ kind, id }),
+      }).catch(() => {});
       await addPolicyRootMember(rootId, kind, id);
     } else {
       message("Could not find a policy for that placement.", "error");
@@ -4580,15 +4662,61 @@ function graftParentPolicy(li) {
   return parentLi ? groupById(parentLi.dataset.nodeId) : null;
 }
 
-function graftDirectMembership(group, kind, id) {
-  if (!group) return false;
-  if (kind === "agent") return (group.direct_agent_ids || []).includes(id);
-  if (kind === "agentgroup") return (group.agent_group_ids || []).includes(id);
-  if (kind === "asset") return (group.asset_ids || []).includes(id);
-  if (kind === "credential") return groupDirectItemIds(group).includes(id);
-  if (kind === "assetgroup") return (group.asset_group_ids || []).includes(id);
-  if (kind === "credentialgroup") return (group.credential_group_ids || []).includes(id);
-  return false;
+async function removePolicyMember(group, kind, id) {
+  // Removal is always policy-local. The inventory group link stays intact,
+  // so X hides the item here instead of changing every other policy.
+  return api(`/api/groups/${group.id}/exclude`, {
+    method: "POST",
+    body: JSON.stringify({ kind, id }),
+  });
+}
+
+function placeFocusNode(kind, id, targetKind, targetId) {
+  const key = focusNodeKey(kind, id);
+  const parentKey = focusNodeKey(targetKind, targetId);
+  if (!key || key === parentKey) return;
+  if (focusDescendantKeys(key).includes(parentKey)) return;
+  envFocusParents[key] = parentKey;
+  saveEnvFocusParents();
+}
+
+function focusDescendantKeys(key) {
+  const descendants = [];
+  const pending = [key];
+  while (pending.length) {
+    const parent = pending.pop();
+    for (const [child, childParent] of Object.entries(envFocusParents)) {
+      if (childParent !== parent) continue;
+      descendants.push(child);
+      pending.push(child);
+    }
+  }
+  return descendants;
+}
+
+function splitFocusNodeKey(key) {
+  const separator = key.indexOf(":");
+  return separator < 0 ? [key, ""] : [key.slice(0, separator), key.slice(separator + 1)];
+}
+
+async function removeGraftDescendants(group, parentKey) {
+  let removed = 0;
+  let revoked = 0;
+  const descendants = focusDescendantKeys(parentKey);
+  for (const childKey of descendants) {
+    delete envFocusParents[childKey];
+    const [childKind, childId] = splitFocusNodeKey(childKey);
+    if (childKind === "group" || childKind === "groupref") continue;
+    try {
+      const result = await removePolicyMember(group, childKind, childId);
+      if (result.removed) removed += 1;
+      revoked += Number(result.revoked || 0);
+    } catch (error) {
+      message(`Could not remove ${childKind} ${childId}: ${error.message}`, "error");
+    }
+  }
+  if (descendants.length) saveEnvFocusParents();
+  return { removed, revoked };
 }
 
 async function removeFromGraftPolicy(li, kind, id, title) {
@@ -4610,36 +4738,33 @@ async function removeFromGraftPolicy(li, kind, id, title) {
     return;
   }
   if (kind === "group") {
+    const cascade = await removeGraftDescendants(group, focusNodeKey(kind, id));
     li.remove();
     delete envFocusParents[focusNodeKey(kind, id)];
     saveEnvFocusParents();
-    message(`${title} removed from this Graft layout. The group itself is unchanged.`);
+    message(`${title} removed from this Graft layout, including ${cascade.removed} nested member${cascade.removed === 1 ? "" : "s"}. The group itself is unchanged.`);
     return;
   }
   if (kind === "groupref") {
+    const cascade = await removeGraftDescendants(group, focusNodeKey(kind, id));
     const result = await api(`/api/groups/${group.id}/refs/delete`, {
       method: "POST",
       body: JSON.stringify({ child_group_id: id }),
     });
     await api(`/api/groups/${group.id}/apply`, { method: "POST" }).catch(() => {});
     await loadManagement();
-    const revoked = Number(result.revoked || 0);
-    message(`${title} removed as a branch of ${group.name}.${revoked ? ` ${revoked} access rule${revoked === 1 ? "" : "s"} revoked.` : ""} The policy itself is unchanged.`);
+    const revoked = Number(result.revoked || 0) + cascade.revoked;
+    message(`${title} removed as a branch of ${group.name}, including ${cascade.removed} nested member${cascade.removed === 1 ? "" : "s"}.${revoked ? ` ${revoked} access rule${revoked === 1 ? "" : "s"} revoked.` : ""} The policy itself is unchanged.`);
     return;
   }
-  if (!graftDirectMembership(group, kind, id)) {
-    message(`${title} comes from a group reference. Remove that group from this policy instead.`, "error");
-    return;
-  }
-  const result = await api(`/api/groups/${group.id}/unlink`, {
-    method: "POST",
-    body: JSON.stringify({ kind, id }),
-  });
+  const cascade = await removeGraftDescendants(group, focusNodeKey(kind, id));
+  const result = await removePolicyMember(group, kind, id);
   await loadManagement();
-  const revoked = Number(result.revoked || 0);
+  const revoked = Number(result.revoked || 0) + cascade.revoked;
+  const nested = cascade.removed ? ` and ${cascade.removed} nested member${cascade.removed === 1 ? "" : "s"}` : "";
   message(result.removed
-    ? `${title} removed from ${group.name}. It stays in inventory.${revoked ? ` ${revoked} access rule${revoked === 1 ? "" : "s"} revoked.` : ""}`
-    : `${title} was not a direct member of ${group.name}.`);
+    ? `${title}${nested} removed from ${group.name}. Inventory is unchanged.${revoked ? ` ${revoked} access rule${revoked === 1 ? "" : "s"} revoked.` : ""}`
+    : `${title} was not part of ${group.name}.`);
 }
 
 function deleteInventoryNode(kind, id, title) {
@@ -4816,12 +4941,14 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
       if (kind === "credentialgroup") {
         const graftLi = li.closest('li.env-focus-group[data-kind="group"]');
         if (graftLi) {
+          placeFocusNode(pending.kind, pending.id, kind, id);
           applyNestedMembership(pending.kind, pending.id, "group", graftLi.dataset.nodeId);
         } else {
           message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
         }
         return;
       }
+      placeFocusNode(pending.kind, pending.id, kind, id);
       applyNestedMembership(pending.kind, pending.id, kind, id, li);
       return;
     }
@@ -5878,18 +6005,6 @@ function renderEnvironmentFocus() {
   container.textContent = "";
   if (top.children.length) container.append(top);
   applyFocusHierarchy(container);
-  for (const button of container.querySelectorAll(".remove-from-policy")) {
-    const li = button.closest("li.env-focus-item");
-    const group = li ? graftParentPolicy(li) : null;
-    if (!group) {
-      if (li?.dataset.kind === "group" && groupById(li.dataset.nodeId)) continue;
-      button.remove();
-      continue;
-    }
-    if (!["group", "groupref"].includes(li.dataset.kind) && !graftDirectMembership(group, li.dataset.kind, li.dataset.nodeId)) {
-      button.remove();
-    }
-  }
   expandFocusTree(container);
   } finally {
     renderingGraft = false;
@@ -8143,6 +8258,21 @@ el("asset-group-align-group").addEventListener("click", () => {
   if (!editingAssetGroup) return;
   openCredentialGroupAlignSheet(editingAssetGroup, "assetgroup", el("asset-group-align-group"));
 });
+
+el("asset-group-align-credentials").addEventListener("click", () => {
+  if (!editingAssetGroup) return;
+  openBulkAlignSheet(editingAssetGroup, el("asset-group-align-credentials"));
+});
+
+el("bulk-align-items").addEventListener("change", (event) => {
+  const input = event.target.closest("input[type=checkbox]");
+  if (!input) return;
+  if (input.checked) bulkAlignSelection.add(input.value);
+  else bulkAlignSelection.delete(input.value);
+});
+
+el("bulk-align-close").addEventListener("click", closeBulkAlignSheet);
+el("bulk-align-save").addEventListener("click", saveBulkAlign);
 
 el("asset-group-form").addEventListener("submit", async (event) => {
   event.preventDefault();
