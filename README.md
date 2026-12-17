@@ -138,6 +138,8 @@ chmod 700 ./data
 
 Open <http://127.0.0.1:8710>, create the vault, and save the 24-word recovery
 phrase. The recovery phrase is shown once and is never stored by the daemon.
+For a screen-by-screen walkthrough with sample data, see
+[`docs/setup.md`](docs/setup.md).
 To reach the GUI from another device, open **Settings → Network access** and
 enable the TLS listener on one interface address with a source-IP allowlist. It
 is off by default and never binds `0.0.0.0`.
@@ -357,6 +359,7 @@ until the legal and security reviews are complete. See [`LEGAL.md`](LEGAL.md).
 
 ## Documentation
 
+- [Setup guide](docs/setup.md) — screen-by-screen first run to a three-agent lab.
 - [Security architecture](docs/security-architecture.md) — threat model,
   cryptography, invariants, assurance plan.
 - [Build plan](docs/build.md) — milestones, crate layout, schema, deployment.
