@@ -1436,7 +1436,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lotus"
-version = "0.31.52"
+version = "0.31.53"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-core"
-version = "0.31.52"
+version = "0.31.53"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-exec"
-version = "0.31.52"
+version = "0.31.53"
 dependencies = [
  "getrandom 0.4.4",
  "nix",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-release"
-version = "0.31.52"
+version = "0.31.53"
 dependencies = [
  "lotus-core",
  "rand 0.10.5",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "lotus-verify"
-version = "0.31.52"
+version = "0.31.53"
 dependencies = [
  "hex",
  "lotus-core",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "lotusd"
-version = "0.31.52"
+version = "0.31.53"
 dependencies = [
  "axum",
  "axum-server",

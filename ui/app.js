@@ -3764,36 +3764,8 @@ function makeCredentialAssetDropTarget(node, kind, id) {
     event.preventDefault();
     event.stopPropagation();
     node.classList.remove("drop-over");
-    linkCredentialToAsset(payload, kind, id).catch((error) => message(error.message, "error"));
+    applyNestedMembership(payload.kind, payload.id, kind, id, node.closest("li.env-focus-item"));
   });
-}
-
-async function linkCredentialToAsset(payload, targetKind, targetId) {
-  const itemIds = payload.kind === "credentialgroup"
-    ? (credentialGroupById(payload.id)?.item_ids || [])
-    : [payload.id];
-  if (!itemIds.length) return;
-  let linked = 0;
-  for (const itemId of itemIds) {
-    const current = await api(`/api/items/${itemId}/assets`);
-    const assetIds = new Set(current.asset_ids || []);
-    const assetGroupIds = new Set(current.asset_group_ids || []);
-    const target = targetKind === "asset" ? assetIds : assetGroupIds;
-    if (target.has(targetId)) continue;
-    target.add(targetId);
-    await api(`/api/items/${itemId}/assets`, {
-      method: "POST",
-      body: JSON.stringify({
-        asset_ids: [...assetIds],
-        asset_group_ids: [...assetGroupIds],
-      }),
-    });
-    linked += 1;
-  }
-  await loadManagement();
-  message(linked
-    ? `Linked ${linked} credential${linked === 1 ? "" : "s"} to ${targetKind === "asset" ? "that asset" : "that asset group"}.`
-    : "Those credentials are already linked.");
 }
 
 function graftPolicyRootId(kind, id, targetLi = null) {
@@ -3822,6 +3794,30 @@ async function addPolicyRootMember(groupId, kind, id, label = "") {
   if (!Object.keys(overrides).length) return;
   await saveGroupPayload(group, overrides);
   message(`${label || "Item"} added to ${group.name}.`);
+}
+
+async function scopeCredentialToTarget(groupId, payload, targetKind, targetId) {
+  if (!groupId) {
+    message("Could not find a policy for that placement.", "error");
+    return;
+  }
+  const itemIds = payload.kind === "credentialgroup"
+    ? (credentialGroupById(payload.id)?.item_ids || [])
+    : [payload.id];
+  if (!itemIds.length) return;
+  for (const itemId of itemIds) {
+    await api(`/api/groups/${groupId}/scopes`, {
+      method: "POST",
+      body: JSON.stringify({
+        item_id: itemId,
+        target_kind: targetKind,
+        target_id: targetId,
+      }),
+    });
+  }
+  await loadManagement();
+  const target = targetKind === "asset" ? assetById(targetId)?.name : assetGroupById(targetId)?.name;
+  message(`Scoped ${plural(itemIds.length, "credential", "credentials")} to ${target || "that target"} in this policy.`);
 }
 
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
@@ -3855,7 +3851,7 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
           await addPolicyRootMember(rootId, "credentialgroup", id);
         }
       }
-      await linkCredentialToAsset({ kind, id }, parentKind, parentId);
+      await scopeCredentialToTarget(rootId, { kind, id }, parentKind, parentId);
       return;
     }
     if (["assetgroup", "credentialgroup"].includes(parentKind)) {

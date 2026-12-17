@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.53 — 2026-12-16
+
+- Credential placement on an asset or asset group in Graft is now policy-local: it creates a `graft_scopes` row instead of changing the credential's inventory alignment.
+- The agent broker honors a scoped target even when the credential has no inventory alignment.
+- Unlinking a credential, asset, asset group, or credential group removes its scopes.
+
 ## 0.31.52 — 2026-12-16
 
 - Any inventory item can be placed on any Graft row. When the target has no more specific meaning, the item is added to the enclosing policy instead of the placement doing nothing.

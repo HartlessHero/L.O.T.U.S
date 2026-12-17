@@ -580,6 +580,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/groups/{id}", post(update_group))
         .route("/api/groups/{id}/delete", post(delete_group))
         .route("/api/groups/{id}/unlink", post(unlink_group_member))
+        .route("/api/groups/{id}/scopes", post(add_graft_scope))
         .route("/api/groups/{id}/apply", post(apply_group))
         .route("/api/groups/{id}/season", post(set_group_season))
         .route("/api/groups/{id}/season/delete", post(delete_group_season))
@@ -2463,6 +2464,13 @@ struct UnlinkGroupMemberRequest {
 }
 
 #[derive(Deserialize)]
+struct GraftScopeRequest {
+    item_id: String,
+    target_kind: String,
+    target_id: String,
+}
+
+#[derive(Deserialize)]
 struct GroupRequest {
     name: String,
     #[serde(default)]
@@ -3884,6 +3892,41 @@ async fn unlink_group_member(
         Some(format!("group:{}:{}:{}", id, request.kind, request.id)),
     )?;
     Ok(Json(json!({"removed": removed, "revoked": revoked})).into_response())
+}
+
+async fn add_graft_scope(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<GraftScopeRequest>,
+) -> Result<Response, ApiError> {
+    if !["asset", "assetgroup"].contains(&request.target_kind.as_str()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid scope target kind",
+        ));
+    }
+    let item_id = ItemId::from_hex(&request.item_id)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad item id"))?;
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .add_graft_scope(&id, &item_id, &request.target_kind, &request.target_id)
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "group.scope",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!(
+            "group:{}:item:{}:{}:{}",
+            id, request.item_id, request.target_kind, request.target_id
+        )),
+    )?;
+    Ok(Json(json!({"scoped": true})).into_response())
 }
 
 async fn create_group(

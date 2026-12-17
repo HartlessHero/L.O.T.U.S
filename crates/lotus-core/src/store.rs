@@ -537,6 +537,17 @@ CREATE TABLE IF NOT EXISTS group_credential_groups (
     PRIMARY KEY(group_id, credential_group_id)
 ) STRICT;
 
+-- Target scope for a credential inside one Graft. It grants the credential on
+-- the target without changing the credential's inventory-wide alignment.
+CREATE TABLE IF NOT EXISTS graft_scopes (
+    group_id    TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    item_id     BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    target_kind TEXT NOT NULL CHECK(target_kind IN ('asset', 'assetgroup')),
+    target_id   TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY(group_id, item_id, target_kind, target_id)
+) STRICT;
+
 -- Effective credential membership for an access group: direct credentials
 -- plus every credential currently inside each linked credential group. The
 -- view keeps access groups live when a credential group changes.
@@ -3158,9 +3169,7 @@ impl Store {
         item_id: &ItemId,
         asset_id: &str,
     ) -> Result<bool, StoreError> {
-        if !self.credential_can_use_asset(item_id, asset_id)? {
-            return Ok(false);
-        }
+        let aligned = self.credential_can_use_asset(item_id, asset_id)?;
         let exists: Option<i64> = self
             .conn
             .query_row(
@@ -3174,8 +3183,25 @@ impl Store {
                      SELECT 1 FROM group_asset_groups gag
                      JOIN asset_group_assets aga ON aga.asset_group_id = gag.asset_group_id
                      WHERE gag.group_id = g.id AND aga.asset_id = ?3
+                 )
+                 AND (
+                     ?4 = 1
+                     OR EXISTS (
+                         SELECT 1 FROM graft_scopes gs
+                         WHERE gs.group_id = g.id AND gs.item_id = ?2
+                           AND (
+                               (gs.target_kind = 'asset' AND gs.target_id = ?3)
+                               OR (
+                                   gs.target_kind = 'assetgroup'
+                                   AND gs.target_id IN (
+                                       SELECT asset_group_id FROM asset_group_assets
+                                       WHERE asset_id = ?3
+                                   )
+                               )
+                           )
+                     )
                  ) LIMIT 1",
-                params![agent_id, &item_id.0[..], asset_id],
+                params![agent_id, &item_id.0[..], asset_id, aligned as i64],
                 |row| row.get(0),
             )
             .optional()?;
@@ -3750,6 +3776,49 @@ impl Store {
         Ok(ids)
     }
 
+    pub fn add_graft_scope(
+        &self,
+        group_id: &str,
+        item_id: &ItemId,
+        target_kind: &str,
+        target_id: &str,
+    ) -> Result<(), StoreError> {
+        self.get_group(group_id)?;
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM items WHERE id = ?1",
+                params![&item_id.0[..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        match target_kind {
+            "asset" => {
+                self.get_asset(target_id)?;
+            }
+            "assetgroup" => {
+                self.get_asset_group(target_id)?;
+            }
+            _ => return Err(StoreError::NotFound),
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO graft_scopes
+             (group_id, item_id, target_kind, target_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                group_id,
+                &item_id.0[..],
+                target_kind,
+                target_id,
+                now_rfc3339()?
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Remove one direct reference from an access group without touching the
     /// inventory object. This is the only removal Graft performs: the object
     /// stays in inventory and can be added to another policy at any time.
@@ -3761,6 +3830,40 @@ impl Store {
         entity_id: &str,
     ) -> Result<(bool, u32), StoreError> {
         let group = self.get_group(group_id)?;
+        match kind {
+            "credential" => {
+                if let Ok(item) = ItemId::from_hex(entity_id) {
+                    self.conn.execute(
+                        "DELETE FROM graft_scopes WHERE group_id = ?1 AND item_id = ?2",
+                        params![group_id, &item.0[..]],
+                    )?;
+                }
+            }
+            "credentialgroup" => {
+                self.conn.execute(
+                    "DELETE FROM graft_scopes
+                     WHERE group_id = ?1 AND item_id IN (
+                       SELECT item_id FROM credential_group_items WHERE credential_group_id = ?2
+                     )",
+                    params![group_id, entity_id],
+                )?;
+            }
+            "asset" => {
+                self.conn.execute(
+                    "DELETE FROM graft_scopes
+                     WHERE group_id = ?1 AND target_kind = 'asset' AND target_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+            }
+            "assetgroup" => {
+                self.conn.execute(
+                    "DELETE FROM graft_scopes
+                     WHERE group_id = ?1 AND target_kind = 'assetgroup' AND target_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+            }
+            _ => {}
+        }
         let (affected_agents, affected_items): (Vec<String>, Vec<ItemId>) = match kind {
             "agent" => (
                 vec![entity_id.to_string()],
@@ -5622,6 +5725,61 @@ mod tests {
         assert!(store.list_policies(&vault).expect("policies").is_empty());
         assert!(store.get_item(&vault, &item).is_ok());
         assert!(store.get_asset(&asset.id).is_ok());
+    }
+
+    #[test]
+    fn graft_scope_grants_one_target_without_inventory_alignment() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let asset = store
+            .create_asset("scoped", AssetKind::Host, "scoped.example", 22, None)
+            .expect("asset");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("scope-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Scoped policy",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                &[],
+                std::slice::from_ref(&agent.id),
+                std::slice::from_ref(&asset.id),
+                &[],
+            )
+            .expect("group");
+        assert!(
+            !store
+                .access_asset_allows(&agent.id, &item, &asset.id)
+                .expect("before scope")
+        );
+        store
+            .add_graft_scope(&group.id, &item, "asset", &asset.id)
+            .expect("scope");
+        assert!(
+            !store
+                .credential_can_use_asset(&item, &asset.id)
+                .expect("inventory alignment stays untouched")
+        );
+        assert!(
+            store
+                .access_asset_allows(&agent.id, &item, &asset.id)
+                .expect("after scope")
+        );
+        let (removed, _) = store
+            .unlink_group_member(&group.id, "asset", &asset.id)
+            .expect("unlink asset");
+        assert!(removed);
+        assert!(
+            !store
+                .access_asset_allows(&agent.id, &item, &asset.id)
+                .expect("after unlink")
+        );
     }
 
     fn payload() -> ItemPayload {
