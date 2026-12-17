@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.31.71 — 2026-12-16
+
+- Credential and credential-group rows on the Credentials page now use the same SVG icons as the rest of the app.
+- Drag payloads are written plain-first and guarded, so browsers that reject custom MIME types still drag inventory chips.
+
+## 0.31.70 — 2026-12-16
+
+- Added a rename control to every root policy group in Graft.
+- Renaming a policy preserves its agents, credentials, assets, and exclusions.
+
 ## 0.31.69 — 2026-12-16
 
 - Clicking the same inventory chip twice clears the selection.

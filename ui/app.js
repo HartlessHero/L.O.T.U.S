@@ -701,7 +701,7 @@ function credentialFocusNode(kind, id, title, subtitle, badge = "") {
   const mark = document.createElement("span");
   mark.className = "env-focus-mark";
   mark.setAttribute("aria-hidden", "true");
-  mark.textContent = kind === "root" ? "CR" : kind === "credentialgroup" ? "CG" : "C";
+  mark.append(graftTypeIcon(kind === "root" ? "group" : kind, "env-focus-mark-icon"));
   const main = document.createElement("div");
   main.className = "env-focus-main";
   const titleRow = document.createElement("div");
@@ -3627,8 +3627,16 @@ function graftInventoryChip(kind, id, label, meta) {
   }
   chip.addEventListener("dragstart", (event) => {
     const payload = JSON.stringify({ kind, id, label });
-    event.dataTransfer.setData("application/x-lotus-graft-member", payload);
-    event.dataTransfer.setData("text/plain", `${kind}:${id}`);
+    try {
+      event.dataTransfer.setData("text/plain", `${kind}:${id}`);
+    } catch {
+      // Keep the custom payload as a fallback.
+    }
+    try {
+      event.dataTransfer.setData("application/x-lotus-graft-member", payload);
+    } catch {
+      // Some browsers reject custom MIME types.
+    }
     event.dataTransfer.effectAllowed = "copy";
     chip.classList.add("dragging");
   });
@@ -4718,6 +4726,16 @@ async function removeFromGraftPolicy(li, kind, id, title) {
     : `${title} was not part of ${group.name}.`);
 }
 
+async function renamePolicyRoot(id) {
+  const group = groupById(id);
+  if (!group) return;
+  const next = window.prompt("Rename policy group", group.name);
+  if (!next || !next.trim() || next.trim() === group.name) return;
+  const name = next.trim().slice(0, 128);
+  await saveGroupPayload(group, { name });
+  message(`Policy renamed to ${name}.`);
+}
+
 function deleteInventoryNode(kind, id, title) {
   if (kind === "credential") return deleteCredentialById(id);
   if (kind === "asset") return deleteAssetFromTree(id);
@@ -4854,6 +4872,19 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   }
   if (renderingGraft && inventoryKinds.includes(kind)) {
     const policyRoot = Boolean(options.policyRoot);
+    if (policyRoot) {
+      const rename = focusToolButton(
+        "rename-policy",
+        `Rename ${title}`,
+        `Rename policy ${title}`,
+        toolSvg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
+      );
+      rename.addEventListener("click", (event) => {
+        event.stopPropagation();
+        renamePolicyRoot(id).catch((error) => message(error.message, "error"));
+      });
+      tools.append(rename);
+    }
     const label = policyRoot ? `Delete policy ${title}` : `Remove ${title} from this policy`;
     const hint = policyRoot
       ? "Delete this policy and its access; the inventory objects stay"
