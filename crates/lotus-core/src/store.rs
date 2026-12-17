@@ -3863,6 +3863,17 @@ impl Store {
         })
     }
 
+    pub fn add_agent_to_agent_group(&self, id: &str, agent_id: &str) -> Result<(), StoreError> {
+        self.get_agent_group(id)?;
+        self.get_agent(agent_id)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO agent_group_agents (agent_group_id, agent_id)
+             VALUES (?1, ?2)",
+            params![id, agent_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_agent_group(
         &self,
         id: &str,

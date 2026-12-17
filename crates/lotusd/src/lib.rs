@@ -2419,6 +2419,8 @@ struct EnrollmentRequest {
 #[derive(Deserialize)]
 struct EnrollmentDecision {
     #[serde(default)]
+    agent_group_ids: Vec<String>,
+    #[serde(default)]
     group_ids: Vec<String>,
 }
 
@@ -4876,8 +4878,35 @@ async fn approve_enrollment(
         }
     }
     let mut access_created = 0u32;
+    for group_id in &request.agent_group_ids {
+        inner
+            .store
+            .add_agent_to_agent_group(group_id, &agent.id)
+            .map_err(|error| match error {
+                StoreError::NotFound => api_error(StatusCode::NOT_FOUND, "agent group not found"),
+                other => internal(&other),
+            })?;
+    }
+    let mut affected_group_ids = request.group_ids.clone();
+    if !request.agent_group_ids.is_empty() {
+        for group in inner
+            .store
+            .list_groups()
+            .map_err(|error| internal(&error))?
+        {
+            if group
+                .agent_group_ids
+                .iter()
+                .any(|id| request.agent_group_ids.contains(id))
+            {
+                affected_group_ids.push(group.id);
+            }
+        }
+    }
+    affected_group_ids.sort();
+    affected_group_ids.dedup();
     if let Some(vault) = inner.vault.as_ref() {
-        for group_id in &request.group_ids {
+        for group_id in &affected_group_ids {
             if let Ok(group) = inner.store.get_group(group_id) {
                 for item_hex in &group.item_ids {
                     let Ok(item_id) = ItemId::from_hex(item_hex) else {
@@ -4915,6 +4944,7 @@ async fn approve_enrollment(
     Ok(Json(json!({
         "agent": agent,
         "request_id": id,
+        "agent_group_ids": request.agent_group_ids,
         "access_created": access_created,
         "certificate_issued": certificate_issued,
     }))

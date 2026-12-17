@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.48 — 2026-12-16
+
+- Enrollment approval now adds the new agent to the selected inventory agent groups, then applies every Graft that references those groups. Approval never edits an agent group.
+- The approval form lists agent groups, not Grafts. The legacy `group_ids` field still works for direct Graft assignment.
+
 ## 0.31.47 — 2026-12-16
 
 - Removing an agent from an agent group now revokes any grant that no other group path covers.

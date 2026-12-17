@@ -2101,7 +2101,7 @@ function renderEnrollments() {
     const groups = document.createElement("div");
     groups.className = "enrollment-groups";
     const selected = new Set();
-    for (const group of state.groups) {
+    for (const group of state.agentGroups) {
       const label = document.createElement("label");
       label.className = "inline";
       const checkbox = document.createElement("input");
@@ -2112,6 +2112,12 @@ function renderEnrollments() {
       });
       label.append(checkbox, document.createTextNode(` ${group.name}`));
       groups.append(label);
+    }
+    if (!state.agentGroups.length) {
+      const empty = document.createElement("span");
+      empty.className = "muted";
+      empty.textContent = "No agent groups yet. Approve first, then group the agent on the Agents page.";
+      groups.append(empty);
     }
 
     const actions = document.createElement("div");
@@ -2133,11 +2139,11 @@ function renderEnrollments() {
   }
 }
 
-async function approveEnrollment(id, groupIds) {
+async function approveEnrollment(id, agentGroupIds) {
   try {
     await api(`/api/enrollments/${id}/approve`, {
       method: "POST",
-      body: JSON.stringify({ group_ids: groupIds }),
+      body: JSON.stringify({ agent_group_ids: agentGroupIds }),
     });
     await loadManagement();
     message("Agent approved.");
