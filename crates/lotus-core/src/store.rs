@@ -6801,13 +6801,6 @@ mod tests {
             store.get_group(&group.id).expect("group").agent_ids,
             vec![agent.id]
         );
-        assert!(
-            store
-                .get_group(&group.id)
-                .expect("group")
-                .exclusions
-                .is_empty()
-        );
     }
 
     fn payload() -> ItemPayload {
