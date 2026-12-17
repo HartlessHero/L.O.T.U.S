@@ -1095,11 +1095,19 @@ async fn get_backups(
             .cmp(left["name"].as_str().unwrap_or_default())
     });
     let next_run = next_backup_run(&config.schedule, Utc::now()).map(|value| value.to_rfc3339());
+    let disk = backup_target::disk_usage(&inner.data_dir).map(|usage| {
+        json!({
+            "total_bytes": usage.total_bytes,
+            "free_bytes": usage.free_bytes,
+            "used_percent": usage.used_percent,
+        })
+    });
     Ok(Json(json!({
         "config": backup_config_json(&config),
         "status": status,
         "next_run": next_run,
         "local": local,
+        "disk": disk,
     }))
     .into_response())
 }
@@ -1192,10 +1200,27 @@ async fn perform_backup(
     let remote = backup_target::upload(&config, &destination).await;
     let mut inner = state.lock_inner();
     inner.backup_running = false;
-    let message = match &remote {
+    let prune = backup_target::prune_local_backups(&inner.data_dir, &config.prune);
+    let mut message = match &remote {
         Ok(label) => format!("Backup uploaded to {label}"),
         Err(error) => error.clone(),
     };
+    if prune.deleted > 0 {
+        message.push_str(&format!(
+            " Pruned {} old local backup{} using {:.1} MB at the {}% threshold.",
+            prune.deleted,
+            if prune.deleted == 1 { "" } else { "s" },
+            prune.bytes as f64 / 1_048_576.0,
+            config.prune.prune_at_percent
+        ));
+        let _ = audit_optional(
+            &mut inner,
+            "backup.prune",
+            Decision::Allow,
+            Some(actor),
+            Some(format!("backup:prune:{}", prune.deleted)),
+        );
+    }
     let status = BackupStatus {
         last_run: now_rfc3339().ok(),
         last_ok: remote.is_ok(),
@@ -1226,6 +1251,8 @@ async fn perform_backup(
             "path": destination.to_string_lossy(),
             "remote": label,
             "status": status,
+            "pruned": prune.deleted,
+            "pruned_bytes": prune.bytes,
         })),
         Err(error) => Err(error),
     }
@@ -1245,6 +1272,7 @@ fn backup_config_json(config: &BackupConfig) -> Value {
             "password_set": !destination.password.is_empty(),
         },
         "schedule": config.schedule,
+        "prune": config.prune.clone(),
     })
 }
 
@@ -1289,6 +1317,12 @@ fn validate_backup_config(config: &mut BackupConfig) -> Result<(), ApiError> {
                 ));
             }
         }
+    }
+    if !(50..=95).contains(&config.prune.prune_at_percent) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "prune ratio must be between 50 and 95 percent",
+        ));
     }
     parse_backup_time(&config.schedule.time)?;
     if !(1..=7).contains(&config.schedule.weekday) {

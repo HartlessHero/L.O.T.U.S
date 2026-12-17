@@ -211,6 +211,93 @@ pub fn bundle_size(path: &Path) -> u64 {
         .sum()
 }
 
+/// Current filesystem usage for the disk that holds the vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_percent: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneResult {
+    pub deleted: usize,
+    pub bytes: u64,
+    pub usage_percent: Option<u8>,
+}
+
+pub fn disk_usage(path: &Path) -> Option<DiskUsage> {
+    let stat = nix::sys::statvfs::statvfs(path).ok()?;
+    let fragment = if stat.fragment_size() == 0 {
+        stat.block_size()
+    } else {
+        stat.fragment_size()
+    } as u64;
+    let total = (stat.blocks() as u64).saturating_mul(fragment);
+    let free = (stat.blocks_free() as u64).saturating_mul(fragment);
+    if total == 0 {
+        return None;
+    }
+    let used = total.saturating_sub(free);
+    let used_percent = ((used.saturating_mul(100) + total / 2) / total) as u8;
+    Some(DiskUsage {
+        total_bytes: total,
+        free_bytes: free,
+        used_percent,
+    })
+}
+
+fn local_bundles(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut bundles: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value == "lotus")
+        })
+        .collect();
+    bundles.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
+    bundles
+}
+
+/// Delete the oldest local bundles while the filesystem is at or above the
+/// configured threshold. The newest bundle is always retained.
+pub fn prune_local_backups(dir: &Path, config: &lotus_core::BackupPruneConfig) -> PruneResult {
+    if !config.enabled {
+        return PruneResult::default();
+    }
+    let mut bundles = local_bundles(dir);
+    let mut result = PruneResult {
+        usage_percent: disk_usage(dir).map(|usage| usage.used_percent),
+        ..PruneResult::default()
+    };
+    if bundles.len() <= 1 {
+        return result;
+    }
+    for path in bundles.iter().skip(1).rev() {
+        let Some(usage) = disk_usage(dir) else {
+            break;
+        };
+        if usage.used_percent < config.prune_at_percent {
+            break;
+        }
+        let bytes = bundle_size(path);
+        if std::fs::remove_dir_all(path).is_ok() {
+            result.deleted += 1;
+            result.bytes = result.bytes.saturating_add(bytes);
+        }
+    }
+    result.usage_percent = disk_usage(dir).map(|usage| usage.used_percent);
+    bundles.clear();
+    result
+}
+
 /// Resolve the local backup directory. Kept here so the daemon and scheduler
 /// use one definition.
 pub fn local_backup_dir(data_dir: &Path) -> PathBuf {
@@ -220,6 +307,43 @@ pub fn local_backup_dir(data_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_bundles_prune_oldest_and_keep_newest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in [
+            "20260101T000000Z-aaa.lotus",
+            "20260102T000000Z-bbb.lotus",
+            "20260103T000000Z-ccc.lotus",
+        ] {
+            let bundle = dir.path().join(name);
+            std::fs::create_dir_all(&bundle).expect("bundle");
+            std::fs::write(bundle.join("vault.db"), b"db").expect("db");
+        }
+        let config = lotus_core::BackupPruneConfig {
+            enabled: true,
+            prune_at_percent: 0,
+        };
+        let result = prune_local_backups(dir.path(), &config);
+        assert_eq!(result.deleted, 2);
+        assert!(dir.path().join("20260103T000000Z-ccc.lotus").exists());
+        assert!(!dir.path().join("20260101T000000Z-aaa.lotus").exists());
+        assert!(!dir.path().join("20260102T000000Z-bbb.lotus").exists());
+    }
+
+    #[test]
+    fn disabled_prune_keeps_all_local_bundles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["20260101T000000Z-aaa.lotus", "20260102T000000Z-bbb.lotus"] {
+            std::fs::create_dir_all(dir.path().join(name)).expect("bundle");
+        }
+        let config = lotus_core::BackupPruneConfig {
+            enabled: false,
+            prune_at_percent: 0,
+        };
+        assert_eq!(prune_local_backups(dir.path(), &config).deleted, 0);
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 2);
+    }
 
     #[test]
     fn bundle_tree_uses_relative_slash_paths() {

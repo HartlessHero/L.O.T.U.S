@@ -6431,6 +6431,15 @@ function renderGroups() {
 
 setupDropTargets();
 
+function formatBytes(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
+  const amount = value / 1024 ** index;
+  return `${amount >= 10 || index === 0 ? amount.toFixed(0) : amount.toFixed(1)} ${units[index]}`;
+}
+
 function renderBackups() {
   const data = state.backups;
   if (!data) return;
@@ -6456,6 +6465,15 @@ function renderBackups() {
   el("backup-time").value = schedule.time || "02:00";
   el("backup-weekday").value = String(schedule.weekday || 1);
   el("backup-timezone").value = schedule.timezone || "America/Chicago";
+  const prune = config.prune || { enabled: true, prune_at_percent: 80 };
+  const ratio = Math.min(95, Math.max(50, Number(prune.prune_at_percent) || 80));
+  el("backup-prune-enabled").checked = prune.enabled !== false;
+  el("backup-prune-ratio").value = String(ratio);
+  el("backup-prune-value").textContent = `${ratio}%`;
+  const disk = data.disk || null;
+  el("backup-disk").textContent = disk && disk.total_bytes
+    ? `Disk ${disk.used_percent}% used · ${formatBytes(disk.free_bytes)} free of ${formatBytes(disk.total_bytes)}`
+    : "Disk usage unavailable";
   toggleBackupFields();
 
   const status = data.status || {};
@@ -8326,6 +8344,9 @@ el("gui-disable").addEventListener("click", () => {
 
 el("backup-kind").addEventListener("change", toggleBackupFields);
 el("backup-frequency").addEventListener("change", toggleBackupFields);
+el("backup-prune-ratio").addEventListener("input", () => {
+  el("backup-prune-value").textContent = `${el("backup-prune-ratio").value}%`;
+});
 el("backup-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
@@ -8346,6 +8367,10 @@ el("backup-form").addEventListener("submit", async (event) => {
       time: el("backup-time").value,
       weekday: Number(el("backup-weekday").value),
       timezone: el("backup-timezone").value,
+    },
+    prune: {
+      enabled: el("backup-prune-enabled").checked,
+      prune_at_percent: Number(el("backup-prune-ratio").value),
     },
   };
   try {

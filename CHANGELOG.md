@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.80 — 2026-12-17
+
+- Backups includes automatic pruning, enabled by default and configurable from 50% to 95%.
+- The daemon reads live filesystem usage, deletes the oldest local backup bundles at the threshold, and always keeps the newest bundle.
+- The Backups status line reports detected disk usage and the newest pruning result.
+
 ## 0.31.79 — 2026-12-16
 
 - Stale layout rows whose parent group was deleted are pruned instead of hiding the item.

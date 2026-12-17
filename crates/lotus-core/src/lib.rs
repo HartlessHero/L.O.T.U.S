@@ -35,7 +35,7 @@ pub use audit::{
 };
 pub use backup::{
     BackupConfig, BackupDestination, BackupDestinationKind, BackupError, BackupFrequency,
-    BackupManifest, BackupSchedule, BackupStatus, create_bundle, restore_bundle,
+    BackupManifest, BackupPruneConfig, BackupSchedule, BackupStatus, create_bundle, restore_bundle,
     restore_bundle_with_key, verify_backup, verify_backup_with_key,
 };
 pub use envelope::Envelope;

@@ -819,6 +819,19 @@
                 <option value="UTC">UTC</option>
               </select>
             </div>
+            <div class="span-2">
+              <div class="section-head">
+                <h3>Automatic pruning</h3>
+                <span id="backup-disk" class="count">Detecting disk…</span>
+              </div>
+              <label class="inline">
+                <input id="backup-prune-enabled" type="checkbox" checked>
+                Delete the oldest local backups when disk usage reaches the ratio
+              </label>
+              <label for="backup-prune-ratio">Prune at <span id="backup-prune-value">80%</span></label>
+              <input id="backup-prune-ratio" type="range" min="50" max="95" step="5" value="80">
+              <p class="muted">The newest local backup is always kept. Remote copies are never deleted by this setting.</p>
+            </div>
             <div class="span-2 button-row">
               <button id="backup-save" type="submit">Save backup settings</button>
               <button id="backup-run" type="button" class="quiet">Back up now</button>

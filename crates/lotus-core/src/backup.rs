@@ -135,12 +135,39 @@ impl Default for BackupSchedule {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupPruneConfig {
+    #[serde(default = "default_prune_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_prune_at")]
+    pub prune_at_percent: u8,
+}
+
+fn default_prune_enabled() -> bool {
+    true
+}
+
+fn default_prune_at() -> u8 {
+    80
+}
+
+impl Default for BackupPruneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prune_at_percent: 80,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BackupConfig {
     #[serde(default)]
     pub destination: BackupDestination,
     #[serde(default)]
     pub schedule: BackupSchedule,
+    #[serde(default)]
+    pub prune: BackupPruneConfig,
 }
 
 /// Last scheduled or manual backup attempt, shown in the Backups tab.
@@ -662,6 +689,13 @@ mod tests {
         assert_eq!(schedule.time, "02:00");
         assert_eq!(schedule.weekday, 1);
         assert_eq!(schedule.timezone, "America/Chicago");
+    }
+
+    #[test]
+    fn automatic_pruning_is_enabled_by_default_and_backward_compatible() {
+        let config: BackupConfig = serde_json::from_str("{}").expect("empty config");
+        assert!(config.prune.enabled);
+        assert_eq!(config.prune.prune_at_percent, 80);
     }
 
     #[test]
