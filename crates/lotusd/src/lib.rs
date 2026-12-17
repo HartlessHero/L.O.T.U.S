@@ -1592,10 +1592,13 @@ async fn update_gui(
     gui_access::validate(true, bind, &allowed)
         .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
 
-    if let Some(handle) = state.lock_inner().gui_network_handle.take() {
-        handle.graceful_shutdown(Some(Duration::from_secs(2)));
+    let bind_changed = !previous.enabled || previous.bind != bind;
+    if bind_changed {
+        if let Some(handle) = state.lock_inner().gui_network_handle.take() {
+            handle.graceful_shutdown(Some(Duration::from_secs(2)));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    tokio::time::sleep(Duration::from_millis(250)).await;
 
     let next = gui_access::GuiAccess {
         enabled: true,
@@ -1603,24 +1606,33 @@ async fn update_gui(
         allowed,
     };
     state.set_gui_access(next.clone());
-    let handle = match start_network_gui(&state, bind).await {
-        Ok(handle) => handle,
-        Err(error) => {
-            state.set_gui_access(previous.clone());
+    if bind_changed {
+        let handle = match start_network_gui(&state, bind).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                state.set_gui_access(previous.clone());
+                if previous.enabled
+                    && let Ok(handle) = start_network_gui(&state, previous.bind).await
+                {
+                    state.lock_inner().gui_network_handle = Some(handle);
+                }
+                return Err(internal(&error));
+            }
+        };
+        state.lock_inner().gui_network_handle = Some(handle);
+    }
+    if let Err(error) = gui_access::save(&data_dir, &next) {
+        state.set_gui_access(previous.clone());
+        if bind_changed {
+            if let Some(handle) = state.lock_inner().gui_network_handle.take() {
+                handle.graceful_shutdown(Some(Duration::from_secs(2)));
+            }
             if previous.enabled
                 && let Ok(handle) = start_network_gui(&state, previous.bind).await
             {
                 state.lock_inner().gui_network_handle = Some(handle);
             }
-            return Err(internal(&error));
         }
-    };
-    state.lock_inner().gui_network_handle = Some(handle);
-    if let Err(error) = gui_access::save(&data_dir, &next) {
-        if let Some(handle) = state.lock_inner().gui_network_handle.take() {
-            handle.graceful_shutdown(Some(Duration::from_secs(2)));
-        }
-        state.set_gui_access(previous.clone());
         return Err(internal(&error));
     }
     let mut inner = state.lock_inner();
@@ -8735,18 +8747,48 @@ fn check_session(
 }
 
 fn origin_allowed(headers: &HeaderMap, state: &AppState, required: bool) -> bool {
-    match headers
+    let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
+    else {
+        return !required;
+    };
+    if state
+        .allowed_origins
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|allowed| allowed == origin)
     {
-        Some(origin) => state
-            .allowed_origins
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .any(|allowed| allowed == origin),
-        None => !required,
+        return true;
     }
+    // A reverse proxy may add the public host name. The browser's Origin must
+    // still match the authority it addressed, so a cross-site Origin stays
+    // rejected while aliases and forwarded host names work.
+    let authority = headers
+        .get("x-forwarded-host")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    let Some(authority) = authority else {
+        return false;
+    };
+    let Some(origin_authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .map(|rest| rest.trim_end_matches('/'))
+    else {
+        return false;
+    };
+    origin_authority.eq_ignore_ascii_case(authority)
 }
 
 fn cookie_token(headers: &HeaderMap) -> Option<String> {
@@ -11211,6 +11253,23 @@ mod tests {
             .expect("request");
         let response = app.clone().oneshot(bad_origin).await.expect("origin");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let forwarded_origin = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/unlock")
+            .header(header::HOST, "localhost:8710")
+            .header("x-forwarded-host", "lotus.home:8710")
+            .header(header::ORIGIN, "https://lotus.home:8710")
+            .header(CSRF_HEADER, &login_csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"passphrase":"whatever"}"#))
+            .expect("request");
+        let response = app
+            .clone()
+            .oneshot(forwarded_origin)
+            .await
+            .expect("forwarded origin");
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
 
         let (cookie, _csrf) = login_tokens(&app).await;
         let no_csrf = add_header(request(Method::POST, "/api/lock", None), "cookie", &cookie);

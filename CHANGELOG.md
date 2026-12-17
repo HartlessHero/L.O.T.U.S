@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.61 — 2026-12-16
+
+- Origin checks now accept the authority the browser addressed, including `X-Forwarded-Host`, so reverse-proxy and DNS aliases stop returning `origin rejected` while cross-site origins stay blocked.
+- Saving GUI settings no longer restarts the network listener when only the IP allowlist changes; bind changes still restart, with rollback if the new listener or save fails.
+
 ## 0.31.60 — 2026-12-16
 
 - Removing a nested policy reference now revokes any grant that has no remaining group path, and the response reports the revoked count.
