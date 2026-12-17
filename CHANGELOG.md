@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.81 — 2026-12-17
+
+- Backup pruning is audited before any bundle is removed.
+
 ## 0.31.80 — 2026-12-17
 
 - Backups includes automatic pruning, enabled by default and configurable from 50% to 95%.

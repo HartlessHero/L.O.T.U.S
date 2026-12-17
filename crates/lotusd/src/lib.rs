@@ -1200,7 +1200,28 @@ async fn perform_backup(
     let remote = backup_target::upload(&config, &destination).await;
     let mut inner = state.lock_inner();
     inner.backup_running = false;
-    let prune = backup_target::prune_local_backups(&inner.data_dir, &config.prune);
+    let over_ratio = config.prune.enabled
+        && backup_target::disk_usage(&inner.data_dir)
+            .is_some_and(|usage| usage.used_percent >= config.prune.prune_at_percent);
+    let mut prune_allowed = true;
+    if over_ratio {
+        prune_allowed = audit_optional(
+            &mut inner,
+            "backup.prune",
+            Decision::Allow,
+            Some(actor),
+            Some(format!(
+                "backup:prune:threshold:{}",
+                config.prune.prune_at_percent
+            )),
+        )
+        .is_ok();
+    }
+    let prune = if prune_allowed {
+        backup_target::prune_local_backups(&inner.data_dir, &config.prune)
+    } else {
+        backup_target::PruneResult::default()
+    };
     let mut message = match &remote {
         Ok(label) => format!("Backup uploaded to {label}"),
         Err(error) => error.clone(),
@@ -1213,13 +1234,6 @@ async fn perform_backup(
             prune.bytes as f64 / 1_048_576.0,
             config.prune.prune_at_percent
         ));
-        let _ = audit_optional(
-            &mut inner,
-            "backup.prune",
-            Decision::Allow,
-            Some(actor),
-            Some(format!("backup:prune:{}", prune.deleted)),
-        );
     }
     let status = BackupStatus {
         last_run: now_rfc3339().ok(),
