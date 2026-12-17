@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.77 — 2026-12-16
+
+- Click placement accepts a click anywhere on a tree row, not only the row label.
+- Direct agent grants are rendered beneath the agent, so an added credential is visible immediately.
+- Graft inventory lists no longer scroll inside their boxes; the whole inventory rail scrolls while its header stays fixed.
+
 ## 0.31.76 — 2026-12-16
 
 - Inventory chip selection is handled at the document level so a re-render cannot orphan the click.

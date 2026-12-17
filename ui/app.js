@@ -5379,13 +5379,13 @@ function moveFocusNode(event, li, direction) {
 function pendingPlacementTarget(event) {
   if (!state.pendingGraftMember) return null;
   if (event.target.closest("button, a, input, select, textarea")) return null;
-  return event.target.closest("#env-focus-tree .env-focus-node");
+  return event.target.closest("#env-focus-tree li.env-focus-item");
 }
 
 document.addEventListener("click", (event) => {
   const target = pendingPlacementTarget(event);
   if (!target) return;
-  const li = target.closest("li.env-focus-item");
+  const li = target;
   if (!li) return;
   const pending = state.pendingGraftMember;
   state.pendingGraftMember = null;
@@ -5803,6 +5803,16 @@ function appendEnvironmentCredentials(parent, items, key, assignedCredentialGrou
   parent.append(branch.li);
 }
 
+function appendAgentDirectGrants(li, node, agent) {
+  const direct = directItemsForAgent(agent.id)
+    .map((id) => itemById(id))
+    .filter((item) => item && graftVisible("credential", item.id));
+  if (!direct.length) return;
+  const list = focusList(`focus:environment:agent:${agent.id}:direct`);
+  direct.forEach((item) => list.append(focusCredentialItem(item).li));
+  attachFocusChildren(li, node, list);
+}
+
 function focusEnvironmentAgent(agent) {
   if (!graftVisible("agent", agent.id)) return null;
   const items = credentialsForAgent(agent.id);
@@ -5866,25 +5876,33 @@ function focusEnvironmentGroupAll(group) {
         { movable: false },
       );
       const memberList = focusList(`focus:environment:group:${group.id}:agentgroup:${agentGroup.id}`);
-      members.forEach((agent) => memberList.append(focusNode(
-        "agent",
-        agent.id,
-        agent.name,
-        agent.status,
-        agent.status,
-        { unlockIcon: agentCanUnlock(agent.id) },
-      ).li));
+      members.forEach((agent) => {
+        const entry = focusNode(
+          "agent",
+          agent.id,
+          agent.name,
+          agent.status,
+          agent.status,
+          { unlockIcon: agentCanUnlock(agent.id) },
+        );
+        appendAgentDirectGrants(entry.li, entry.node, agent);
+        memberList.append(entry.li);
+      });
       if (memberList.children.length) attachFocusChildren(agentGroupNode.li, agentGroupNode.node, memberList);
       children.append(agentGroupNode.li);
     }
-    directAgents.forEach((agent) => children.append(focusNode(
-      "agent",
-      agent.id,
-      agent.name,
-      `${agent.status} · direct`,
-      agent.status,
-      { unlockIcon: agentCanUnlock(agent.id) },
-    ).li));
+    directAgents.forEach((agent) => {
+      const entry = focusNode(
+        "agent",
+        agent.id,
+        agent.name,
+        `${agent.status} · direct`,
+        agent.status,
+        { unlockIcon: agentCanUnlock(agent.id) },
+      );
+      appendAgentDirectGrants(entry.li, entry.node, agent);
+      children.append(entry.li);
+    });
   }
   appendEnvironmentAssetGroups(children, assets, `group:${group.id}`, group.asset_group_ids || []);
   appendEnvironmentCredentials(children, items, `group:${group.id}`, group.credential_group_ids || []);
