@@ -28,6 +28,7 @@ const state = {
   selectedAgentTree: null,
   selectedAsset: null,
   graftLayouts: {},
+  graftOrders: {},
   expandedGraftGroups: new Set(),
   pendingGraftMember: null,
   status: null,
@@ -100,6 +101,7 @@ function saveEnvFocusOrder() {
   } catch {
     // Storage can be disabled; ordering still works for this session.
   }
+  queueGraftLayoutSave();
 }
 
 function loadEnvFocusIndent() {
@@ -157,8 +159,10 @@ function applyGraftLayout(groupId) {
   const wasUnset = graftLayoutGroup === null;
   graftLayoutGroup = groupId;
   const entries = state.graftLayouts?.[groupId] || [];
-  if (wasUnset && !entries.length && Object.keys(envFocusParents).length) {
+  const hasLocal = Object.keys(envFocusParents).length > 0 || Object.keys(envFocusOrder).length > 0;
+  if (wasUnset && !entries.length && hasLocal) {
     state.graftLayouts[groupId] = graftLayoutPayload();
+    state.graftOrders[groupId] = envFocusOrder;
     saveEnvFocusParents();
     return;
   }
@@ -167,6 +171,7 @@ function applyGraftLayout(groupId) {
     envFocusParents[focusNodeKey(entry.node_kind, entry.node_id)] =
       focusNodeKey(entry.parent_kind, entry.parent_id);
   }
+  envFocusOrder = state.graftOrders?.[groupId] || {};
 }
 
 function queueGraftLayoutSave() {
@@ -176,11 +181,12 @@ function queueGraftLayoutSave() {
   if (!groupId) return;
   const entries = graftLayoutPayload();
   state.graftLayouts[groupId] = entries;
+  state.graftOrders[groupId] = envFocusOrder;
   clearTimeout(graftLayoutSaveTimer);
   graftLayoutSaveTimer = setTimeout(() => {
     api(`/api/groups/${groupId}/layout`, {
       method: "POST",
-      body: JSON.stringify({ entries }),
+      body: JSON.stringify({ entries, order: envFocusOrder }),
     }).catch((error) => message(error.message, "error"));
   }, 250);
 }
@@ -987,6 +993,7 @@ async function loadManagement() {
   state.proposals = proposals.proposals || [];
   if (!graftLayoutsLoaded) {
     state.graftLayouts = layouts.layouts || {};
+    state.graftOrders = layouts.orders || {};
     graftLayoutsLoaded = true;
   }
   renderAgents();

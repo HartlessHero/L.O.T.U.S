@@ -2478,6 +2478,8 @@ struct GraftScopeRequest {
 struct GroupLayoutRequest {
     #[serde(default)]
     entries: Vec<GroupLayoutInput>,
+    #[serde(default)]
+    order: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -3959,6 +3961,7 @@ async fn list_graft_layouts(
         .store
         .list_graft_layouts()
         .map_err(group_store_error)?;
+    let orders = inner.store.list_graft_orders().map_err(group_store_error)?;
     let mut layouts: std::collections::BTreeMap<String, Vec<lotus_core::GroupLayoutEntry>> =
         std::collections::BTreeMap::new();
     for entry in entries {
@@ -3967,7 +3970,8 @@ async fn list_graft_layouts(
             .or_default()
             .push(entry);
     }
-    Ok(Json(json!({"layouts": layouts})))
+    let orders: std::collections::BTreeMap<String, Value> = orders.into_iter().collect();
+    Ok(Json(json!({"layouts": layouts, "orders": orders})))
 }
 
 async fn set_group_layout(
@@ -3984,6 +3988,12 @@ async fn set_group_layout(
         .store
         .set_graft_layout(&id, &request.entries)
         .map_err(group_store_error)?;
+    if let Some(order) = &request.order {
+        inner
+            .store
+            .set_graft_order(&id, order)
+            .map_err(group_store_error)?;
+    }
     audit_optional(
         &mut inner,
         "group.layout",

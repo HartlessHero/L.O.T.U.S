@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.57 — 2026-12-16
+
+- Graft sibling order is stored per policy in `graft_order`; switching policies restores its order.
+- `GET /api/layouts` now returns `orders` alongside `layouts`, and `POST /api/groups/{id}/layout` accepts an optional `order`.
+- The first run after the upgrade seeds both hierarchy and order from the browser-local maps.
+
 ## 0.31.56 — 2026-12-16
 
 - Preserve the browser-local layout on the first run after the upgrade: it seeds `graft_layout` for the selected policy instead of being discarded.

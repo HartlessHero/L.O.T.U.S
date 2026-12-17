@@ -595,6 +595,13 @@ CREATE TABLE IF NOT EXISTS graft_layout (
     PRIMARY KEY(group_id, node_kind, node_id)
 ) STRICT;
 
+-- Sibling order for each Graft. Presentation only.
+CREATE TABLE IF NOT EXISTS graft_order (
+    group_id   TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+    order_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+
 -- Effective credential membership for an access group: direct credentials
 -- plus every credential currently inside each linked credential group. The
 -- view keeps access groups live when a credential group changes.
@@ -4458,6 +4465,35 @@ impl Store {
         Ok(())
     }
 
+    pub fn list_graft_orders(&self) -> Result<Vec<(String, serde_json::Value)>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT group_id, order_json FROM graft_order ORDER BY group_id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut orders = Vec::new();
+        for row in rows {
+            let (group_id, order_json) = row?;
+            orders.push((group_id, serde_json::from_str(&order_json)?));
+        }
+        Ok(orders)
+    }
+
+    pub fn set_graft_order(
+        &self,
+        group_id: &str,
+        order: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.get_group(group_id)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO graft_order (group_id, order_json, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![group_id, serde_json::to_string(order)?, now_rfc3339()?],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_group(&self, id: &str) -> Result<(), StoreError> {
         let group = self.get_group(id)?;
         let agent_ids = group.agent_ids.clone();
@@ -6064,6 +6100,13 @@ mod tests {
                 .expect("empty layout")
                 .is_empty()
         );
+        let order = serde_json::json!({"focus:group:layout": ["a", "b"]});
+        store
+            .set_graft_order(&group.id, &order)
+            .expect("save order");
+        let orders = store.list_graft_orders().expect("load order");
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].1, order);
     }
 
     fn payload() -> ItemPayload {
