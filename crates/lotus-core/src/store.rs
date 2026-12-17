@@ -548,6 +548,18 @@ CREATE TABLE IF NOT EXISTS graft_scopes (
     PRIMARY KEY(group_id, item_id, target_kind, target_id)
 ) STRICT;
 
+-- Agent-scoped target for one Graft branch. An empty agent set means the
+-- target applies to every agent in the policy.
+CREATE TABLE IF NOT EXISTS graft_agent_scopes (
+    group_id    TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    item_id     BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    agent_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    target_kind TEXT NOT NULL CHECK(target_kind IN ('asset', 'assetgroup')),
+    target_id   TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY(group_id, item_id, agent_id, target_kind, target_id)
+) STRICT;
+
 -- Effective credential membership for an access group: direct credentials
 -- plus every credential currently inside each linked credential group. The
 -- view keeps access groups live when a credential group changes.
@@ -3200,6 +3212,20 @@ impl Store {
                                )
                            )
                      )
+                     OR EXISTS (
+                         SELECT 1 FROM graft_agent_scopes gas
+                         WHERE gas.group_id = g.id AND gas.item_id = ?2 AND gas.agent_id = ?1
+                           AND (
+                               (gas.target_kind = 'asset' AND gas.target_id = ?3)
+                               OR (
+                                   gas.target_kind = 'assetgroup'
+                                   AND gas.target_id IN (
+                                       SELECT asset_group_id FROM asset_group_assets
+                                       WHERE asset_id = ?3
+                                   )
+                               )
+                           )
+                     )
                  ) LIMIT 1",
                 params![agent_id, &item_id.0[..], asset_id, aligned as i64],
                 |row| row.get(0),
@@ -3782,6 +3808,7 @@ impl Store {
         item_id: &ItemId,
         target_kind: &str,
         target_id: &str,
+        agent_id: Option<&str>,
     ) -> Result<(), StoreError> {
         self.get_group(group_id)?;
         let exists: Option<i64> = self
@@ -3803,6 +3830,23 @@ impl Store {
                 self.get_asset_group(target_id)?;
             }
             _ => return Err(StoreError::NotFound),
+        }
+        if let Some(agent_id) = agent_id {
+            self.get_agent(agent_id)?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO graft_agent_scopes
+                 (group_id, item_id, agent_id, target_kind, target_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    group_id,
+                    &item_id.0[..],
+                    agent_id,
+                    target_kind,
+                    target_id,
+                    now_rfc3339()?
+                ],
+            )?;
+            return Ok(());
         }
         self.conn.execute(
             "INSERT OR REPLACE INTO graft_scopes
@@ -3837,11 +3881,22 @@ impl Store {
                         "DELETE FROM graft_scopes WHERE group_id = ?1 AND item_id = ?2",
                         params![group_id, &item.0[..]],
                     )?;
+                    self.conn.execute(
+                        "DELETE FROM graft_agent_scopes WHERE group_id = ?1 AND item_id = ?2",
+                        params![group_id, &item.0[..]],
+                    )?;
                 }
             }
             "credentialgroup" => {
                 self.conn.execute(
                     "DELETE FROM graft_scopes
+                     WHERE group_id = ?1 AND item_id IN (
+                       SELECT item_id FROM credential_group_items WHERE credential_group_id = ?2
+                     )",
+                    params![group_id, entity_id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM graft_agent_scopes
                      WHERE group_id = ?1 AND item_id IN (
                        SELECT item_id FROM credential_group_items WHERE credential_group_id = ?2
                      )",
@@ -3854,11 +3909,27 @@ impl Store {
                      WHERE group_id = ?1 AND target_kind = 'asset' AND target_id = ?2",
                     params![group_id, entity_id],
                 )?;
+                self.conn.execute(
+                    "DELETE FROM graft_agent_scopes
+                     WHERE group_id = ?1 AND target_kind = 'asset' AND target_id = ?2",
+                    params![group_id, entity_id],
+                )?;
             }
             "assetgroup" => {
                 self.conn.execute(
                     "DELETE FROM graft_scopes
                      WHERE group_id = ?1 AND target_kind = 'assetgroup' AND target_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM graft_agent_scopes
+                     WHERE group_id = ?1 AND target_kind = 'assetgroup' AND target_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+            }
+            "agent" => {
+                self.conn.execute(
+                    "DELETE FROM graft_agent_scopes WHERE group_id = ?1 AND agent_id = ?2",
                     params![group_id, entity_id],
                 )?;
             }
@@ -5759,7 +5830,7 @@ mod tests {
                 .expect("before scope")
         );
         store
-            .add_graft_scope(&group.id, &item, "asset", &asset.id)
+            .add_graft_scope(&group.id, &item, "asset", &asset.id, None)
             .expect("scope");
         assert!(
             !store
@@ -5779,6 +5850,65 @@ mod tests {
             !store
                 .access_asset_allows(&agent.id, &item, &asset.id)
                 .expect("after unlink")
+        );
+    }
+
+    #[test]
+    fn graft_agent_scope_grants_only_that_agent() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let asset = store
+            .create_asset(
+                "agent-scoped",
+                AssetKind::Host,
+                "agent-scoped.example",
+                22,
+                None,
+            )
+            .expect("asset");
+        let first = crate::AgentKey::generate();
+        let second = crate::AgentKey::generate();
+        let first = store
+            .create_agent("scope-first", &first.verifying_key_hex())
+            .expect("first agent");
+        let second = store
+            .create_agent("scope-second", &second.verifying_key_hex())
+            .expect("second agent");
+        let group = store
+            .create_group(
+                "Agent scoped policy",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                &[],
+                &[first.id.clone(), second.id.clone()],
+                std::slice::from_ref(&asset.id),
+                &[],
+            )
+            .expect("group");
+        store
+            .add_graft_scope(&group.id, &item, "asset", &asset.id, Some(&first.id))
+            .expect("agent scope");
+        assert!(
+            store
+                .access_asset_allows(&first.id, &item, &asset.id)
+                .expect("first agent")
+        );
+        assert!(
+            !store
+                .access_asset_allows(&second.id, &item, &asset.id)
+                .expect("second agent")
+        );
+        store
+            .add_graft_scope(&group.id, &item, "asset", &asset.id, None)
+            .expect("global scope");
+        assert!(
+            store
+                .access_asset_allows(&second.id, &item, &asset.id)
+                .expect("second agent after global scope")
         );
     }
 

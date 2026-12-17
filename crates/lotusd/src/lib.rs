@@ -2468,6 +2468,8 @@ struct GraftScopeRequest {
     item_id: String,
     target_kind: String,
     target_id: String,
+    #[serde(default)]
+    agent_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3914,7 +3916,16 @@ async fn add_graft_scope(
     inner.last_activity = Instant::now();
     inner
         .store
-        .add_graft_scope(&id, &item_id, &request.target_kind, &request.target_id)
+        .add_graft_scope(
+            &id,
+            &item_id,
+            &request.target_kind,
+            &request.target_id,
+            request
+                .agent_id
+                .as_deref()
+                .filter(|value| !value.is_empty()),
+        )
         .map_err(group_store_error)?;
     audit_optional(
         &mut inner,

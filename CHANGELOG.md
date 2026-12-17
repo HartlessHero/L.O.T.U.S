@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.54 — 2026-12-16
+
+- Graft target scopes can be agent-specific. An asset or asset group nested under an agent scopes only that agent; the same target at the policy root applies to every agent.
+- Agent-scoped rows live in `graft_agent_scopes`; access checks the current agent against them.
+- Unlinking an agent removes its target scopes.
+
 ## 0.31.53 — 2026-12-16
 
 - Credential placement on an asset or asset group in Graft is now policy-local: it creates a `graft_scopes` row instead of changing the credential's inventory alignment.

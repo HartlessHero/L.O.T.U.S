@@ -3796,7 +3796,7 @@ async function addPolicyRootMember(groupId, kind, id, label = "") {
   message(`${label || "Item"} added to ${group.name}.`);
 }
 
-async function scopeCredentialToTarget(groupId, payload, targetKind, targetId) {
+async function scopeCredentialToTarget(groupId, payload, targetKind, targetId, targetLi = null) {
   if (!groupId) {
     message("Could not find a policy for that placement.", "error");
     return;
@@ -3805,6 +3805,7 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId) {
     ? (credentialGroupById(payload.id)?.item_ids || [])
     : [payload.id];
   if (!itemIds.length) return;
+  const agentId = targetLi?.closest?.('li.env-focus-item[data-kind="agent"]')?.dataset.nodeId || null;
   for (const itemId of itemIds) {
     await api(`/api/groups/${groupId}/scopes`, {
       method: "POST",
@@ -3812,12 +3813,13 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId) {
         item_id: itemId,
         target_kind: targetKind,
         target_id: targetId,
+        ...(agentId ? { agent_id: agentId } : {}),
       }),
     });
   }
   await loadManagement();
   const target = targetKind === "asset" ? assetById(targetId)?.name : assetGroupById(targetId)?.name;
-  message(`Scoped ${plural(itemIds.length, "credential", "credentials")} to ${target || "that target"} in this policy.`);
+  message(`Scoped ${plural(itemIds.length, "credential", "credentials")} to ${target || "that target"}${agentId ? ` for ${agentById(agentId)?.name || "one agent"}` : ""} in this policy.`);
 }
 
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
@@ -3851,7 +3853,7 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
           await addPolicyRootMember(rootId, "credentialgroup", id);
         }
       }
-      await scopeCredentialToTarget(rootId, { kind, id }, parentKind, parentId);
+      await scopeCredentialToTarget(rootId, { kind, id }, parentKind, parentId, targetLi);
       return;
     }
     if (["assetgroup", "credentialgroup"].includes(parentKind)) {
@@ -4695,7 +4697,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
         }
         return;
       }
-      applyNestedMembership(pending.kind, pending.id, kind, id);
+      applyNestedMembership(pending.kind, pending.id, kind, id, li);
       return;
     }
     select(options.selectKind || kind, options.selectId || id);
