@@ -5747,6 +5747,8 @@ function focusEnvironmentGroupAll(group) {
 
 function focusEnvironmentAgentGroup(group) {
   if (!graftVisible("group", group.id)) return null;
+  const previousPolicyContext = graftPolicyContext;
+  graftPolicyContext = group;
   const agents = group.agent_ids.map((id) => agentById(id)).filter((agent) => agent && graftVisible("agent", agent.id));
   const { li, node } = focusNode(
     "group",
@@ -5754,12 +5756,13 @@ function focusEnvironmentAgentGroup(group) {
     group.name,
     plural(agents.length, "agent", "agents"),
     group.can_unlock ? "admin · unlock" : "agent group",
-    { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
+    { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock, policyRoot: true },
   );
   const children = focusList(`focus:environment:agentgroup:${group.id}`);
   focusOrdered(children.dataset.scope, agents, (agent) => agent.id)
     .forEach((agent) => children.append(focusEnvironmentAgent(agent).li));
   attachFocusChildren(li, node, children);
+  graftPolicyContext = previousPolicyContext;
   return { li, node };
 }
 

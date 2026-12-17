@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.72 — 2026-12-16
+
+- Policy roots in the Agents lens now carry the same rename and removal controls and apply their own exclusions.
+
 ## 0.31.71 — 2026-12-16
 
 - Credential and credential-group rows on the Credentials page now use the same SVG icons as the rest of the app.
