@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.56 — 2026-12-16
+
+- Preserve the browser-local layout on the first run after the upgrade: it seeds `graft_layout` for the selected policy instead of being discarded.
+
 ## 0.31.55 — 2026-12-16
 
 - Graft layout is stored per policy in `graft_layout`; switching policies restores that tree.

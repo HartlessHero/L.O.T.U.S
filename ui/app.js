@@ -154,9 +154,16 @@ function graftLayoutPayload() {
 function applyGraftLayout(groupId) {
   if (!groupId || graftLayoutGroup === groupId) return;
   if (!graftLayoutsLoaded) return;
+  const wasUnset = graftLayoutGroup === null;
   graftLayoutGroup = groupId;
+  const entries = state.graftLayouts?.[groupId] || [];
+  if (wasUnset && !entries.length && Object.keys(envFocusParents).length) {
+    state.graftLayouts[groupId] = graftLayoutPayload();
+    saveEnvFocusParents();
+    return;
+  }
   envFocusParents = {};
-  for (const entry of state.graftLayouts?.[groupId] || []) {
+  for (const entry of entries) {
     envFocusParents[focusNodeKey(entry.node_kind, entry.node_id)] =
       focusNodeKey(entry.parent_kind, entry.parent_id);
   }
