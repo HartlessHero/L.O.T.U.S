@@ -1151,6 +1151,32 @@ mod tests {
     }
 
     #[test]
+    fn host_key_proposal_applies_as_public_metadata() {
+        let mut store = Store::open_in_memory().expect("open");
+        let vault = store
+            .initialize(
+                b"passphrase",
+                lotus_core::KdfParams::new(256, 2, 1).unwrap(),
+            )
+            .expect("initialize");
+        let change = ProposalChange::HostKeyTrust {
+            host: "service.example".into(),
+            port: 2222,
+            key_type: "ssh-ed25519".into(),
+            public_key: "AAAAC3NzaC1lZDI1NTE5AAAAIKq0H0j5k3xJ9w3x7v5f5r5w5n5m5b5c5d5e5f5g5h5i"
+                .into(),
+            asset_id: None,
+        };
+        validate(&change).expect("validate");
+        let applied = apply(&mut store, &vault, &change).expect("apply");
+        assert_eq!(applied.target_label, "service.example:2222");
+        let keys = store.host_keys_for("service.example", 2222).expect("keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key_type, "ssh-ed25519");
+        assert_eq!(keys[0].fingerprint, applied.detail["fingerprint"]);
+    }
+
+    #[test]
     fn host_key_proposals_validate_and_fingerprint_public_keys() {
         // A public Ed25519 key blob; the fingerprint is computed from the
         // decoded key, exactly as OpenSSH displays it.
