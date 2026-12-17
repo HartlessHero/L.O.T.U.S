@@ -4187,12 +4187,14 @@ function makeNestDropTarget(node, targetKind, targetId) {
     const targetLi = node.closest("li.env-focus-item");
     if (!targetLi) return;
     if (["agents", "assets", "credentials"].includes(targetKind)) {
+      placeFocusNode(payload.kind, payload.id, targetKind, targetId);
       applyNestedMembership(payload.kind, payload.id, targetKind, targetId);
       return;
     }
     if (["assetgroup", "credentialgroup"].includes(targetKind)) {
       const graftLi = targetLi.closest('li.env-focus-group[data-kind="group"]');
       if (graftLi) {
+        placeFocusNode(payload.kind, payload.id, targetKind, targetId);
         applyNestedMembership(payload.kind, payload.id, "group", graftLi.dataset.nodeId);
       } else {
         message("Group membership is managed on the inventory page; Graft only builds policy.", "error");

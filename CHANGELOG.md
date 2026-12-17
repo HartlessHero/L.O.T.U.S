@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.65 — 2026-12-16
+
+- Dropping an item on a section tab (Agents, Assets, Credentials) now nests it under that tab instead of leaving it at the policy root.
+- Dropping on a credential or asset group row nests the item under that row while adding the group membership.
+
 ## 0.31.64 — 2026-12-16
 
 - Every Graft row keeps its X, including agents, credentials, and assets inherited through groups. Removing an inherited member writes a policy-local exclusion instead of changing the inventory group.
