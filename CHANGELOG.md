@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.50 — 2026-12-16
+
+- Removing an asset group from a Graft now removes its assets and the credentials aligned to them from that policy, including direct duplicates.
+- Removing a single asset also removes its aligned credentials.
+- The policy root X is labeled Delete policy and removes the policy and its grants.
+
 ## 0.31.49 — 2026-12-16
 
 - Every group row in a Graft now has the X: credential groups, asset groups, agent groups, and the policy root.

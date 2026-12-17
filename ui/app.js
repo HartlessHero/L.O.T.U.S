@@ -4622,10 +4622,15 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     tools.append(remove);
   }
   if (renderingGraft && inventoryKinds.includes(kind)) {
+    const policyRoot = Boolean(options.policyRoot);
+    const label = policyRoot ? `Delete policy ${title}` : `Remove ${title} from this policy`;
+    const hint = policyRoot
+      ? "Delete this policy and its access; the inventory objects stay"
+      : `Remove ${title} from this policy only; the inventory object stays`;
     const remove = focusToolButton(
       "remove-from-policy",
-      `Remove ${title} from this policy`,
-      `Remove ${title} from this policy only; the inventory object stays`,
+      label,
+      hint,
       toolSvg('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
     );
     remove.addEventListener("click", (event) => {
@@ -5365,7 +5370,7 @@ function focusEnvironmentGroupAll(group) {
     group.name,
     `${plural(agents.length, "agent", "agents")} · ${plural(assets.length, "asset", "assets")} · ${plural(items.length, "credential", "credentials")}`,
     group.can_unlock ? "admin · unlock" : "Group",
-    { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
+    { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock, policyRoot: true },
   );
   const children = focusList(`focus:environment:group:${group.id}`);
   const linkedAgentGroups = (group.agent_group_ids || [])

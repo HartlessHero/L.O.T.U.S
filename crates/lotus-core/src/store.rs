@@ -3706,6 +3706,50 @@ impl Store {
         self.get_group(id)
     }
 
+    fn asset_aligned_item_ids(&self, asset_id: &str) -> Result<Vec<ItemId>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT lower(hex(item_id)) FROM credential_assets WHERE asset_id = ?1
+             UNION
+             SELECT DISTINCT lower(hex(cag.item_id))
+             FROM credential_asset_groups cag
+             JOIN asset_group_assets aga ON aga.asset_group_id = cag.asset_group_id
+             WHERE aga.asset_id = ?1
+             ORDER BY 1",
+        )?;
+        let rows = statement.query_map(params![asset_id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            if let Ok(id) = ItemId::from_hex(&row?) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn asset_group_aligned_item_ids(
+        &self,
+        asset_group_id: &str,
+    ) -> Result<Vec<ItemId>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT lower(hex(ca.item_id))
+             FROM credential_assets ca
+             JOIN asset_group_assets aga ON aga.asset_id = ca.asset_id
+             WHERE aga.asset_group_id = ?1
+             UNION
+             SELECT DISTINCT lower(hex(item_id))
+             FROM credential_asset_groups WHERE asset_group_id = ?1
+             ORDER BY 1",
+        )?;
+        let rows = statement.query_map(params![asset_group_id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            if let Ok(id) = ItemId::from_hex(&row?) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// Remove one direct reference from an access group without touching the
     /// inventory object. This is the only removal Graft performs: the object
     /// stays in inventory and can be added to another policy at any time.
@@ -3737,7 +3781,14 @@ impl Store {
                     .filter_map(|hex| ItemId::from_hex(hex).ok())
                     .collect(),
             ),
-            "asset" | "assetgroup" => (group.agent_ids.clone(), Vec::new()),
+            "asset" => (
+                group.agent_ids.clone(),
+                self.asset_aligned_item_ids(entity_id)?,
+            ),
+            "assetgroup" => (
+                group.agent_ids.clone(),
+                self.asset_group_aligned_item_ids(entity_id)?,
+            ),
             "agentgroup" => (
                 self.get_agent_group(entity_id)?.agent_ids,
                 self.group_item_ids(group_id)?
@@ -3752,12 +3803,29 @@ impl Store {
                 "DELETE FROM group_agents WHERE group_id = ?1 AND agent_id = ?2",
                 params![group_id, entity_id],
             )?,
-            "asset" => self.conn.execute(
-                "DELETE FROM group_assets WHERE group_id = ?1 AND asset_id = ?2",
-                params![group_id, entity_id],
-            )?,
+            "asset" => {
+                let mut direct = 0;
+                for item in &affected_items {
+                    direct += self.conn.execute(
+                        "DELETE FROM group_items WHERE group_id = ?1 AND item_id = ?2",
+                        params![group_id, &item.0[..]],
+                    )?;
+                }
+                let asset = self.conn.execute(
+                    "DELETE FROM group_assets WHERE group_id = ?1 AND asset_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+                direct + asset
+            }
             "assetgroup" => {
-                let direct = self.conn.execute(
+                let mut direct = 0;
+                for item in &affected_items {
+                    direct += self.conn.execute(
+                        "DELETE FROM group_items WHERE group_id = ?1 AND item_id = ?2",
+                        params![group_id, &item.0[..]],
+                    )?;
+                }
+                let assets = self.conn.execute(
                     "DELETE FROM group_assets
                      WHERE group_id = ?1 AND asset_id IN (
                        SELECT asset_id FROM asset_group_assets WHERE asset_group_id = ?2
@@ -3769,7 +3837,7 @@ impl Store {
                      WHERE group_id = ?1 AND asset_group_id = ?2",
                     params![group_id, entity_id],
                 )?;
-                direct + link
+                direct + assets + link
             }
             "agentgroup" => {
                 let direct = self.conn.execute(
@@ -5504,6 +5572,56 @@ mod tests {
 
         store.delete_group(&group.id).expect("delete policy");
         assert!(store.list_policies(&vault).expect("policies").is_empty());
+    }
+
+    #[test]
+    fn unlinking_an_asset_group_removes_its_aligned_credentials_from_the_policy() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let asset = store
+            .create_asset("web", AssetKind::Host, "web.example", 22, None)
+            .expect("asset");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("asset-cascade-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let asset_group = store
+            .create_asset_group("Web tier", None, std::slice::from_ref(&asset.id))
+            .expect("asset group");
+        store
+            .set_credential_assets(&item, &[], std::slice::from_ref(&asset_group.id))
+            .expect("alignment");
+        let group = store
+            .create_group(
+                "Asset cascade",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                &[],
+                std::slice::from_ref(&agent.id),
+                &[],
+                std::slice::from_ref(&asset_group.id),
+            )
+            .expect("group");
+        store
+            .set_policy(&vault, &agent.id, &item, GrantMode::Grant, false, None)
+            .expect("policy");
+
+        let (removed, revoked) = store
+            .unlink_group_member(&group.id, "assetgroup", &asset_group.id)
+            .expect("unlink asset group");
+        assert!(removed);
+        assert_eq!(revoked, 1);
+        let refreshed = store.get_group(&group.id).expect("group after unlink");
+        assert!(refreshed.item_ids.is_empty());
+        assert!(refreshed.asset_group_ids.is_empty());
+        assert!(refreshed.asset_ids.is_empty());
+        assert!(store.list_policies(&vault).expect("policies").is_empty());
+        assert!(store.get_item(&vault, &item).is_ok());
+        assert!(store.get_asset(&asset.id).is_ok());
     }
 
     fn payload() -> ItemPayload {
