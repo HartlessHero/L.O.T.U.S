@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.79 — 2026-12-16
+
+- Stale layout rows whose parent group was deleted are pruned instead of hiding the item.
+- Adding any inventory member clears its policy exclusion before placement, so click-to-add is visible.
+
 ## 0.31.78 — 2026-12-16
 
 - The inventory rail is height-bounded to the viewport and scrolls as one column, with its header and + New Graft fixed.

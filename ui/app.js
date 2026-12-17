@@ -3992,6 +3992,15 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId, t
 
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
   try {
+    if (kind !== "graft") {
+      const policyId = graftPolicyRootId(parentKind, parentId, targetLi);
+      if (policyId) {
+        await api(`/api/groups/${policyId}/include`, {
+          method: "POST",
+          body: JSON.stringify({ kind, id }),
+        }).catch(() => {});
+      }
+    }
     if (kind === "graft") {
       const rootId = graftPolicyRootId(parentKind, parentId, targetLi);
       if (!rootId) {
@@ -6101,6 +6110,32 @@ function environmentSelectionForLens(lens) {
   return null;
 }
 
+function focusKeyExists(key) {
+  const [kind, id] = splitFocusNodeKey(key);
+  if (["root", "direct", "agents", "assets", "credentials"].includes(kind)) return true;
+  if (kind === "group") return Boolean(groupById(id));
+  if (kind === "agent") return Boolean(agentById(id));
+  if (kind === "agentgroup") return Boolean(agentGroupById(id));
+  if (kind === "credential") return Boolean(itemById(id));
+  if (kind === "credentialgroup") return Boolean(credentialGroupById(id));
+  if (kind === "asset") return Boolean(assetById(id));
+  if (kind === "assetgroup") return Boolean(assetGroupById(id));
+  if (kind === "groupref") return Boolean(groupById(id));
+  return true;
+}
+
+function pruneInvalidFocusParents() {
+  if (!state.status?.initialized) return false;
+  let changed = false;
+  for (const [key, parentKey] of Object.entries(envFocusParents)) {
+    if (!focusKeyExists(key) || !focusKeyExists(parentKey)) {
+      delete envFocusParents[key];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function renderEnvironmentFocus() {
   const container = el("env-focus-tree");
   if (!container) return;
@@ -6137,6 +6172,7 @@ function renderEnvironmentFocus() {
     ? state.selectedEnvironment.id
     : null;
   if (selectedGroupId) applyGraftLayout(selectedGroupId);
+  if (pruneInvalidFocusParents()) saveEnvFocusParents();
 
   const lensRoot = environmentLensRoot();
   const top = focusList(lensRoot.scope);
