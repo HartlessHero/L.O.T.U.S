@@ -32,6 +32,7 @@ const state = {
   graftOrders: {},
   expandedGraftGroups: new Set(),
   pendingGraftMember: null,
+  pendingInventoryMove: null,
   status: null,
 };
 
@@ -54,6 +55,9 @@ let groupDraftAssetGroups = new Set();
 let groupDraftCredentialGroups = new Set();
 let groupSheetReturnFocus = null;
 let agentSheetReturnFocus = null;
+let pendingCredentialGroupId = null;
+let pendingAssetGroupId = null;
+let pendingAgentGroupId = null;
 
 const ENV_FOCUS_ORDER_KEY = "lotus.environment.order.v1";
 let envFocusOrder = loadEnvFocusOrder();
@@ -476,6 +480,7 @@ const ACTION_LABELS = {
 
 function activateTab(name) {
   const title = TAB_TITLES[name] ? name : "environment";
+  state.pendingInventoryMove = null;
   for (const button of document.querySelectorAll("[data-tab]")) {
     button.setAttribute("aria-selected", button.dataset.tab === title ? "true" : "false");
   }
@@ -696,10 +701,262 @@ function agentGroupsForAgent(agentId) {
   return state.agentGroups.filter((group) => group.agent_ids.includes(agentId));
 }
 
+function inventoryTools(node) {
+  let tools = node.querySelector(".env-focus-tools");
+  if (!tools) {
+    tools = document.createElement("div");
+    tools.className = "env-focus-tools";
+    node.append(tools);
+  }
+  return tools;
+}
+
+function appendInventoryTool(node, className, title, ariaLabel, svg, handler, toolsEl = null) {
+  const tools = toolsEl || inventoryTools(node);
+  const button = focusToolButton(className, title, ariaLabel, svg);
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    handler(event);
+  });
+  tools.append(button);
+  return button;
+}
+
+function copyName(name) {
+  const base = (name || "Untitled").trim() || "Untitled";
+  const suffix = " (copy)";
+  return `${base.slice(0, 128 - suffix.length)}${suffix}`;
+}
+
+async function duplicateCredential(id) {
+  const source = itemById(id);
+  if (!source) return;
+  const data = await api(`/api/items/${id}/reveal`, { method: "POST" });
+  const item = data.item;
+  const name = copyName(source.name || item.name);
+  const created = await api("/api/items", {
+    method: "POST",
+    body: JSON.stringify({
+      type: item.type,
+      name,
+      username: item.username || null,
+      url: item.url || null,
+      notes: item.notes || null,
+      secret: data.secret,
+      public_key: item.public_key || null,
+      header: item.header || null,
+      prefix: item.prefix || null,
+      fields: item.fields || {},
+    }),
+  });
+  await loadItems();
+  await loadManagement();
+  await selectItem(created.id);
+  message(`Copied credential to “${name}”.`);
+}
+
+async function duplicateCredentialGroup(id) {
+  const group = credentialGroupById(id);
+  if (!group) return;
+  const name = copyName(group.name);
+  const saved = await api("/api/credential-groups", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      description: group.description || null,
+      item_ids: [...group.item_ids],
+    }),
+  });
+  selectedCredentialGroup = saved.credential_group?.id || null;
+  state.selected = null;
+  await loadManagement();
+  message(`Copied credential group to “${name}”.`);
+}
+
+async function duplicateAsset(id) {
+  const asset = assetById(id);
+  if (!asset) return;
+  resetAssetForm();
+  el("asset-name").value = copyName(asset.name);
+  el("asset-kind").value = asset.kind === "domain" ? "domain" : "network";
+  el("asset-address").value = "";
+  el("asset-port").value = "0";
+  el("asset-allow-private").checked = Boolean(asset.allow_private);
+  el("asset-notes").value = asset.notes || "";
+  el("asset-form-title").textContent = "Copy asset";
+  el("asset-sheet-meta").textContent = "Enter a new address for the copy.";
+  el("asset-submit").textContent = "Add asset";
+  syncAssetFields();
+  openAssetSheet();
+  message("Enter a new address for the copied asset.");
+}
+
+async function duplicateAssetGroup(id) {
+  const group = assetGroupById(id);
+  if (!group) return;
+  const name = copyName(group.name);
+  const saved = await api("/api/asset-groups", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      description: group.description || null,
+      asset_ids: [...group.asset_ids],
+    }),
+  });
+  state.selectedAsset = { kind: "assetgroup", id: saved.asset_group?.id };
+  await loadManagement();
+  message(`Copied asset group to “${name}”.`);
+}
+
+async function duplicateAgent(id) {
+  const agent = agentById(id);
+  if (!agent) return;
+  const name = copyName(agent.name);
+  const saved = await api("/api/agents", {
+    method: "POST",
+    body: JSON.stringify({ name, public_key: agent.public_key }),
+  });
+  state.selectedAgentTree = { kind: "agent", id: saved.id };
+  await loadManagement();
+  message(`Copied agent record to “${name}” (same public key).`);
+}
+
+async function duplicateAgentGroup(id) {
+  const group = agentGroupById(id);
+  if (!group) return;
+  const name = copyName(group.name);
+  const saved = await api("/api/agent-groups", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      description: group.description || null,
+      agent_ids: [...group.agent_ids],
+    }),
+  });
+  state.selectedAgentTree = { kind: "group", id: saved.agent_group?.id };
+  await loadManagement();
+  message(`Copied agent group to “${name}”.`);
+}
+
+async function duplicateInventory(kind, id) {
+  if (kind === "credential") return duplicateCredential(id);
+  if (kind === "credentialgroup") return duplicateCredentialGroup(id);
+  if (kind === "asset") return duplicateAsset(id);
+  if (kind === "assetgroup") return duplicateAssetGroup(id);
+  if (kind === "agent") return duplicateAgent(id);
+  if (kind === "group" || kind === "agentgroup") return duplicateAgentGroup(id);
+}
+
+function appendInventoryCopy(node, kind, id, title, toolsEl = null) {
+  appendInventoryTool(
+    node,
+    "copy-inventory-item",
+    `Copy ${title}`,
+    `Copy ${title}`,
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
+    () => duplicateInventory(kind, id).catch((error) => message(error.message, "error")),
+    toolsEl,
+  );
+}
+
+function appendInventoryGroupAdd(node, groupKind, groupId, title, toolsEl = null) {
+  const noun = groupKind === "credentialgroup"
+    ? "credential"
+    : groupKind === "assetgroup"
+      ? "asset"
+      : "agent";
+  appendInventoryTool(
+    node,
+    "add-inventory-item",
+    `Add a new ${noun} to ${title}`,
+    `Add a new ${noun} to ${title}`,
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+    (event) => {
+      if (groupKind === "credentialgroup") openNewCredentialInGroup(groupId, event.currentTarget);
+      else if (groupKind === "assetgroup") openNewAssetInGroup(groupId, event.currentTarget);
+      else openNewAgentInGroup(groupId, event.currentTarget);
+    },
+    toolsEl,
+  );
+}
+
+function setPendingInventoryMove(kind, id, label) {
+  if (state.pendingInventoryMove?.kind === kind && state.pendingInventoryMove?.id === id) {
+    state.pendingInventoryMove = null;
+    message("Selection cleared.");
+    return;
+  }
+  state.pendingInventoryMove = { kind, id, label };
+  message(`Selected ${label}. Click a group to add it.`);
+}
+
+async function addCredentialToGroup(groupId, itemId) {
+  const group = credentialGroupById(groupId);
+  const item = itemById(itemId);
+  if (!group || !item) return;
+  if (group.item_ids.includes(itemId)) {
+    message(`${item.name || "Credential"} is already in ${group.name}.`);
+    return;
+  }
+  await api(`/api/credential-groups/${groupId}`, {
+    method: "POST",
+    body: JSON.stringify({
+      name: group.name,
+      description: group.description || null,
+      item_ids: [...group.item_ids, itemId],
+    }),
+  });
+  selectedCredentialGroup = groupId;
+  state.selected = null;
+  await loadManagement();
+  message(`${item.name || "Credential"} added to ${group.name}.`);
+}
+
+async function addAssetToGroup(groupId, assetId) {
+  const group = assetGroupById(groupId);
+  const asset = assetById(assetId);
+  if (!group || !asset) return;
+  if (group.asset_ids.includes(assetId)) {
+    message(`${asset.name || "Asset"} is already in ${group.name}.`);
+    return;
+  }
+  await api(`/api/asset-groups/${groupId}`, {
+    method: "POST",
+    body: JSON.stringify({
+      name: group.name,
+      description: group.description || null,
+      asset_ids: [...group.asset_ids, assetId],
+    }),
+  });
+  state.selectedAsset = { kind: "assetgroup", id: groupId };
+  await loadManagement();
+  message(`${asset.name || "Asset"} added to ${group.name}.`);
+}
+
+async function addAgentToGroup(groupId, agentId) {
+  const group = agentGroupById(groupId);
+  const agent = agentById(agentId);
+  if (!group || !agent) return;
+  if (group.agent_ids.includes(agentId)) {
+    message(`${agent.name || "Agent"} is already in ${group.name}.`);
+    return;
+  }
+  await api(`/api/agent-groups/${groupId}`, {
+    method: "POST",
+    body: JSON.stringify({
+      name: group.name,
+      description: group.description || null,
+      agent_ids: [...group.agent_ids, agentId],
+    }),
+  });
+  state.selectedAgentTree = { kind: "group", id: groupId };
+  await loadManagement();
+  message(`${agent.name || "Agent"} added to ${group.name}.`);
+}
+
 function appendInventoryDelete(node, allowedKinds, kind, id, title) {
   if (!allowedKinds.includes(kind)) return;
-  const tools = document.createElement("div");
-  tools.className = "env-focus-tools";
+  const tools = inventoryTools(node);
   const remove = focusToolButton(
     "delete-inventory-item",
     `Delete ${title}`,
@@ -712,7 +969,6 @@ function appendInventoryDelete(node, allowedKinds, kind, id, title) {
       .catch((error) => message(error.message, "error"));
   });
   tools.append(remove);
-  node.append(tools);
 }
 
 function credentialFocusNode(kind, id, title, subtitle, badge = "") {
@@ -759,6 +1015,8 @@ function credentialFocusNode(kind, id, title, subtitle, badge = "") {
   sub.textContent = subtitle || "";
   main.append(titleRow, sub);
   node.append(caret, mark, main);
+  if (kind === "credentialgroup") appendInventoryGroupAdd(node, "credentialgroup", id, title);
+  appendInventoryCopy(node, kind, id, title);
   appendInventoryDelete(node, ["credential", "credentialgroup"], kind, id, title);
   const select = () => {
     if (kind === "root") {
@@ -768,6 +1026,12 @@ function credentialFocusNode(kind, id, title, subtitle, badge = "") {
       show("detail-empty", true);
       renderCredentialFocus();
     } else if (kind === "credentialgroup") {
+      if (state.pendingInventoryMove?.kind === "credential") {
+        const pending = state.pendingInventoryMove;
+        state.pendingInventoryMove = null;
+        addCredentialToGroup(id, pending.id).catch((error) => message(error.message, "error"));
+        return;
+      }
       selectedCredentialGroup = id;
       state.selected = null;
       show("detail", false);
@@ -776,6 +1040,7 @@ function credentialFocusNode(kind, id, title, subtitle, badge = "") {
     } else {
       selectedCredentialGroup = null;
       selectItem(id).catch((error) => message(error.message, "error"));
+      setPendingInventoryMove("credential", id, title);
     }
   };
   node.addEventListener("click", (event) => {
@@ -1619,10 +1884,24 @@ function assetFocusNode(kind, id, title, subtitle, badge = "") {
   sub.textContent = subtitle || "";
   main.append(titleRow, sub);
   node.append(caret, mark, main);
+  if (kind === "assetgroup" && id !== "ungrouped") {
+    appendInventoryGroupAdd(node, "assetgroup", id, title);
+    appendInventoryCopy(node, kind, id, title);
+  } else if (kind !== "assetgroup") {
+    appendInventoryCopy(node, kind, id, title);
+  }
   appendInventoryDelete(node, ["asset", "assetgroup"], kind, id, title);
   const select = () => {
+    if (kind === "assetgroup" && id !== "ungrouped"
+      && state.pendingInventoryMove?.kind === "asset") {
+      const pending = state.pendingInventoryMove;
+      state.pendingInventoryMove = null;
+      addAssetToGroup(id, pending.id).catch((error) => message(error.message, "error"));
+      return;
+    }
     state.selectedAsset = { kind, id };
     renderAssetFocus();
+    if (kind === "asset") setPendingInventoryMove("asset", id, title);
   };
   node.addEventListener("click", (event) => {
     if (event.target.closest("button")) return;
@@ -2034,6 +2313,15 @@ function openAssetSheet(opener = null) {
   el("asset-name").focus();
 }
 
+function openNewAssetInGroup(groupId, opener = null) {
+  const group = assetGroupById(groupId);
+  if (!group) return;
+  resetAssetForm();
+  pendingAssetGroupId = groupId;
+  el("asset-form-title").textContent = `Add an asset to ${group.name}`;
+  openAssetSheet(opener);
+}
+
 function closeAssetSheet() {
   if (!el("asset-sheet") || el("asset-sheet").hidden) return;
   el("asset-sheet").hidden = true;
@@ -2133,6 +2421,7 @@ function closeCredentialGroupAlignSheet() {
 
 function resetAssetForm() {
   editingAsset = null;
+  pendingAssetGroupId = null;
   el("asset-form").reset();
   el("asset-kind").value = "network";
   el("asset-port").value = "0";
@@ -5024,6 +5313,10 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   }
   const inventoryKinds = ["group", "groupref", "agentgroup", "agent", "credential", "credentialgroup", "asset", "assetgroup"];
   if (!renderingGraft && inventoryKinds.includes(kind)) {
+    if (kind === "group" && options.selection === "agent") {
+      appendInventoryGroupAdd(node, "agentgroup", id, title, tools);
+    }
+    appendInventoryCopy(node, kind, id, title, tools);
     const remove = focusToolButton(
       "delete-inventory-item",
       `Delete ${title}`,
@@ -5102,6 +5395,17 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
       placeFocusNode(pending.kind, pending.id, kind, id);
       applyNestedMembership(pending.kind, pending.id, kind, id, li);
       recordFocusHistory(before);
+      return;
+    }
+    if (!renderingGraft && options.selection === "agent") {
+      if (kind === "group" && state.pendingInventoryMove?.kind === "agent") {
+        const pending = state.pendingInventoryMove;
+        state.pendingInventoryMove = null;
+        addAgentToGroup(id, pending.id).catch((error) => message(error.message, "error"));
+        return;
+      }
+      select(options.selectKind || kind, options.selectId || id);
+      if (kind === "agent") setPendingInventoryMove("agent", id, title);
       return;
     }
     select(options.selectKind || kind, options.selectId || id);
@@ -7812,6 +8116,15 @@ function openCredentialSheet(opener = null) {
   el("item-name").focus();
 }
 
+function openNewCredentialInGroup(groupId, opener = null) {
+  const group = credentialGroupById(groupId);
+  if (!group) return;
+  resetCredentialForm();
+  pendingCredentialGroupId = groupId;
+  el("credential-form-title").textContent = `Add a credential to ${group.name}`;
+  openCredentialSheet(opener);
+}
+
 function closeCredentialSheet() {
   if (!el("credential-sheet") || el("credential-sheet").hidden) return;
   el("credential-sheet").hidden = true;
@@ -7822,8 +8135,10 @@ function closeCredentialSheet() {
 
 function resetAgentForm() {
   if (!el("agent-form")) return;
+  pendingAgentGroupId = null;
   el("agent-form").reset();
   el("agent-public-key").value = "";
+  if (el("agent-enroll-title")) el("agent-enroll-title").textContent = "Add an agent";
 }
 
 function openAgentEnrollSheet(opener = null) {
@@ -7836,6 +8151,15 @@ function openAgentEnrollSheet(opener = null) {
   el("agent-name").focus();
 }
 
+function openNewAgentInGroup(groupId, opener = null) {
+  const group = agentGroupById(groupId);
+  if (!group) return;
+  resetAgentForm();
+  pendingAgentGroupId = groupId;
+  el("agent-enroll-title").textContent = `Add an agent to ${group.name}`;
+  openAgentEnrollSheet(opener);
+}
+
 function closeAgentEnrollSheet() {
   if (!el("agent-enroll-sheet") || el("agent-enroll-sheet").hidden) return;
   el("agent-enroll-sheet").hidden = true;
@@ -7846,6 +8170,7 @@ function closeAgentEnrollSheet() {
 
 function resetCredentialForm() {
   editingItem = null;
+  pendingCredentialGroupId = null;
   el("create-form").reset();
   el("item-type").disabled = false;
   el("credential-form-title").textContent = "Add a credential";
@@ -8116,8 +8441,9 @@ el("create-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
   const editing = editingItem;
+  const targetGroupId = editing ? null : pendingCredentialGroupId;
   try {
-    await api(editing ? `/api/items/${editing}` : "/api/items", {
+    const result = await api(editing ? `/api/items/${editing}` : "/api/items", {
       method: "POST",
       body: JSON.stringify({
         type: el("item-type").value,
@@ -8135,11 +8461,15 @@ el("create-form").addEventListener("submit", async (event) => {
     resetCredentialForm();
     closeCredentialSheet();
     await loadItems();
-    await loadManagement();
+    if (targetGroupId) {
+      await addCredentialToGroup(targetGroupId, result.id);
+    } else {
+      await loadManagement();
+    }
     if (editing) {
       await selectItem(editing);
       message("Credential updated.");
-    } else {
+    } else if (!targetGroupId) {
       message("Credential added.");
     }
   } catch (error) {
@@ -8195,6 +8525,7 @@ el("lock-button").addEventListener("click", () => {
 el("agent-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   message("");
+  const targetGroupId = pendingAgentGroupId;
   try {
     const rawKey = el("agent-public-key").value.trim();
     const prefixed = rawKey.match(/^public_key=([0-9a-f]+)\s*$/im);
@@ -8224,8 +8555,13 @@ el("agent-form").addEventListener("submit", async (event) => {
     el("agent-form").reset();
     closeAgentEnrollSheet();
     showEnrollment(data);
-    await loadManagement();
-    message("Agent added.");
+    if (targetGroupId) {
+      await loadManagement();
+      await addAgentToGroup(targetGroupId, data.id);
+    } else {
+      await loadManagement();
+      message("Agent added.");
+    }
   } catch (error) {
     message(error.message, "error");
   }
@@ -8463,14 +8799,20 @@ el("asset-form").addEventListener("submit", async (event) => {
   };
   try {
     const editing = Boolean(editingAsset);
-    await api(editingAsset ? `/api/assets/${editingAsset}` : "/api/assets", {
+    const targetGroupId = editing ? null : pendingAssetGroupId;
+    const result = await api(editingAsset ? `/api/assets/${editingAsset}` : "/api/assets", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     resetAssetForm();
     closeAssetSheet();
-    await loadManagement();
-    message(editing ? "Asset updated." : "Asset added.");
+    if (targetGroupId) {
+      await loadManagement();
+      await addAssetToGroup(targetGroupId, result.asset.id);
+    } else {
+      await loadManagement();
+      message(editing ? "Asset updated." : "Asset added.");
+    }
   } catch (error) {
     message(error.message, "error");
   }

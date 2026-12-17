@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.4 — 2026-12-17
+
+- Inventory groups on Credentials, Assets, and Agents get a **+** action that opens the matching New sheet and adds the new record to that group on save.
+- The row copy icon duplicates a credential, asset, group, or agent record and names it `Original (copy)`; credential copies include the secret and fields, group copies include their members, and asset copies open with a blank address and port so a new unique target can be entered.
+- Select-then-click placement now works on Credentials, Assets, and Agents: select a record, then click a group to add it.
+- Duplicating an agent record reuses the original public key; delete the copy if you need a separate identity.
+
 ## 0.32.3 — 2026-12-17
 
 - The Graft layout list is a read endpoint: a browser GET no longer fails the CSRF/origin check and the "Some data did not load: origin rejected" banner is gone.

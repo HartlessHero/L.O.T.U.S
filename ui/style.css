@@ -1078,6 +1078,8 @@ body.sheet-open { overflow: hidden; }
   line-height: 1;
 }
 .env-focus-tools button:hover { color: var(--text); border-color: var(--line); background: rgba(147, 169, 183, 0.08); }
+.env-focus-tools .add-inventory-item:hover,
+.env-focus-tools .copy-inventory-item:hover { color: var(--teal); border-color: rgba(78, 199, 180, 0.4); background: rgba(78, 199, 180, 0.08); }
 .env-focus-tools button svg { width: 14px; height: 14px; }
 .env-focus-tools .remove-from-policy:hover,
 .env-focus-tools .delete-inventory-item:hover { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
