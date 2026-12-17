@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.31.69 — 2026-12-16
+
+- Clicking the same inventory chip twice clears the selection.
+- Graft roots show agents directly instead of an extra Agents layer.
+- Removed the Policies section from the Graft inventory and tree.
+- Asset and asset-group rows use the same SVG icons as the rest of the app.
+- Normalized drag payloads so inventory chips drop reliably across browsers.
+
+## 0.31.68 — 2026-12-16
+
+- Saving an inventory group no longer clears its policy exclusions, so editing another section cannot resurrect a removed Graft row.
+- X removes the row immediately after the server confirms, before the next tree render.
+
 ## 0.31.67 — 2026-12-16
 
 - Graft rendering now pins exclusions to the policy being rendered, so X removes a credential or group even when another node is selected.

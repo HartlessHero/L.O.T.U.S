@@ -1528,12 +1528,7 @@ function assetFocusNode(kind, id, title, subtitle, badge = "") {
   const mark = document.createElement("span");
   mark.className = "env-focus-mark";
   mark.setAttribute("aria-hidden", "true");
-  mark.textContent = {
-    root: "AS",
-    assetgroup: "AG",
-    asset: "T",
-    credential: "C",
-  }[kind] || "?";
+  mark.append(graftTypeIcon(kind, "env-focus-mark-icon"));
   const main = document.createElement("div");
   main.className = "env-focus-main";
   const titleRow = document.createElement("div");
@@ -3633,12 +3628,18 @@ function graftInventoryChip(kind, id, label, meta) {
   chip.addEventListener("dragstart", (event) => {
     const payload = JSON.stringify({ kind, id, label });
     event.dataTransfer.setData("application/x-lotus-graft-member", payload);
-    event.dataTransfer.setData("text/plain", payload);
+    event.dataTransfer.setData("text/plain", `${kind}:${id}`);
     event.dataTransfer.effectAllowed = "copy";
     chip.classList.add("dragging");
   });
   chip.addEventListener("dragend", () => chip.classList.remove("dragging"));
   const choose = () => {
+    if (state.pendingGraftMember?.kind === kind && state.pendingGraftMember?.id === id) {
+      state.pendingGraftMember = null;
+      chip.classList.remove("pending");
+      message("Selection cleared.");
+      return;
+    }
     state.pendingGraftMember = { kind, id, label };
     document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
     chip.classList.add("pending");
@@ -3713,14 +3714,7 @@ function renderGraftInventory() {
     .map((item) => graftInventoryChip("credential", item.id, item.name || item.id, itemTypeLabel(item.type)));
   const agentGroups = state.agentGroups
     .map((group) => graftInventoryChip("agentgroup", group.id, group.name, plural(group.agent_ids.length, "agent", "agents")));
-  const selectedGroupId = state.selectedEnvironment?.kind === "group" ? state.selectedEnvironment.id : null;
-  const policies = state.groups
-    .filter((group) => group.id !== selectedGroupId)
-    .map((group) => graftInventoryChip("graft", group.id, group.name, plural(group.agent_ids.length + group.item_ids.length, "member", "members")));
   host.append(
-    graftInventoryBox("Policies", "group", [
-      { title: "Other policies", entries: policies, kind: "graft" },
-    ]),
     graftInventoryBox("Agents", "agent", [
       { title: "Agent groups", entries: agentGroups, kind: "agentgroup" },
       { title: "Agents", entries: agents, kind: "agent" },
@@ -3747,6 +3741,12 @@ function graftDragPayload(event) {
     }
   }
   const raw = event.dataTransfer?.getData("text/plain") || "";
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.kind && parsed?.id) return parsed;
+  } catch {
+    // Fall through to the colon-delimited payload.
+  }
   if (raw.startsWith("focus:")) {
     const [, kind, ...rest] = raw.split(":");
     const id = rest.join(":");
@@ -4696,6 +4696,9 @@ async function removeFromGraftPolicy(li, kind, id, title) {
     });
     await api(`/api/groups/${group.id}/apply`, { method: "POST" }).catch(() => {});
     await loadManagement();
+    li.remove();
+    delete envFocusParents[focusNodeKey(kind, id)];
+    saveEnvFocusParents();
     const revoked = Number(result.revoked || 0) + cascade.revoked;
     message(`${title} removed as a branch of ${group.name}, including ${cascade.removed} nested member${cascade.removed === 1 ? "" : "s"}.${revoked ? ` ${revoked} access rule${revoked === 1 ? "" : "s"} revoked.` : ""} The policy itself is unchanged.`);
     return;
@@ -4703,6 +4706,11 @@ async function removeFromGraftPolicy(li, kind, id, title) {
   const cascade = await removeGraftDescendants(group, focusNodeKey(kind, id));
   const result = await removePolicyMember(group, kind, id);
   await loadManagement();
+  if (result.removed) {
+    li.remove();
+    delete envFocusParents[focusNodeKey(kind, id)];
+    saveEnvFocusParents();
+  }
   const revoked = Number(result.revoked || 0) + cascade.revoked;
   const nested = cascade.removed ? ` and ${cascade.removed} nested member${cascade.removed === 1 ? "" : "s"}` : "";
   message(result.removed
@@ -5653,32 +5661,6 @@ function focusEnvironmentGroupAll(group) {
     { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock, policyRoot: true },
   );
   const children = focusList(`focus:environment:group:${group.id}`);
-  const referencedGroups = (group.group_ref_ids || [])
-    .map((id) => groupById(id))
-    .filter(Boolean);
-  if (referencedGroups.length) {
-    const branch = focusNode(
-      "policies",
-      `group:${group.id}:policies`,
-      "Policies",
-      plural(referencedGroups.length, "referenced policy", "referenced policies"),
-      "",
-      { movable: false, selectKind: "group", selectId: group.id },
-    );
-    const list = focusList(`focus:environment:group:${group.id}:policies`);
-    for (const child of referencedGroups) {
-      list.append(focusNode(
-        "groupref",
-        child.id,
-        child.name,
-        "referenced policy",
-        "policy",
-        { movable: false, selectKind: "group", selectId: child.id },
-      ).li);
-    }
-    attachFocusChildren(branch.li, branch.node, list);
-    children.append(branch.li);
-  }
   const linkedAgentGroups = (group.agent_group_ids || [])
     .map((id) => agentGroupById(id))
     .filter(Boolean);
@@ -5686,15 +5668,6 @@ function focusEnvironmentGroupAll(group) {
     .map((id) => agentById(id))
     .filter(Boolean);
   if (agents.length) {
-    const branch = focusNode(
-      "agents",
-      `group:${group.id}:agents`,
-      "Agents",
-      plural(agents.length, "agent", "agents"),
-      "",
-      { movable: false },
-    );
-    const list = focusList(`focus:environment:group:${group.id}:agents`);
     for (const agentGroup of linkedAgentGroups) {
       const members = agentGroup.agent_ids
         .map((id) => agentById(id))
@@ -5717,9 +5690,9 @@ function focusEnvironmentGroupAll(group) {
         { unlockIcon: agentCanUnlock(agent.id) },
       ).li));
       if (memberList.children.length) attachFocusChildren(agentGroupNode.li, agentGroupNode.node, memberList);
-      list.append(agentGroupNode.li);
+      children.append(agentGroupNode.li);
     }
-    directAgents.forEach((agent) => list.append(focusNode(
+    directAgents.forEach((agent) => children.append(focusNode(
       "agent",
       agent.id,
       agent.name,
@@ -5727,8 +5700,6 @@ function focusEnvironmentGroupAll(group) {
       agent.status,
       { unlockIcon: agentCanUnlock(agent.id) },
     ).li));
-    attachFocusChildren(branch.li, branch.node, list);
-    children.append(branch.li);
   }
   appendEnvironmentAssetGroups(children, assets, `group:${group.id}`, group.asset_group_ids || []);
   appendEnvironmentCredentials(children, items, `group:${group.id}`, group.credential_group_ids || []);

@@ -4004,48 +4004,6 @@ impl Store {
                 params![id, asset_group_id],
             )?;
         }
-        for item_id in item_ids {
-            tx.execute(
-                "DELETE FROM graft_exclusions
-                 WHERE group_id = ?1 AND kind = 'credential' AND entity_id = ?2",
-                params![id, hex::encode(item_id.0)],
-            )?;
-        }
-        for credential_group_id in credential_group_ids {
-            tx.execute(
-                "DELETE FROM graft_exclusions
-                 WHERE group_id = ?1 AND kind = 'credentialgroup' AND entity_id = ?2",
-                params![id, credential_group_id],
-            )?;
-        }
-        for agent_id in agent_ids {
-            tx.execute(
-                "DELETE FROM graft_exclusions
-                 WHERE group_id = ?1 AND kind = 'agent' AND entity_id = ?2",
-                params![id, agent_id],
-            )?;
-        }
-        for agent_group_id in agent_group_ids {
-            tx.execute(
-                "DELETE FROM graft_exclusions
-                 WHERE group_id = ?1 AND kind = 'agentgroup' AND entity_id = ?2",
-                params![id, agent_group_id],
-            )?;
-        }
-        for asset_id in asset_ids {
-            tx.execute(
-                "DELETE FROM graft_exclusions
-                 WHERE group_id = ?1 AND kind = 'asset' AND entity_id = ?2",
-                params![id, asset_id],
-            )?;
-        }
-        for asset_group_id in asset_group_ids {
-            tx.execute(
-                "DELETE FROM graft_exclusions
-                 WHERE group_id = ?1 AND kind = 'assetgroup' AND entity_id = ?2",
-                params![id, asset_group_id],
-            )?;
-        }
         tx.commit()?;
 
         self.get_group(id)
