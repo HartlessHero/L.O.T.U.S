@@ -828,7 +828,7 @@ fn tools() -> Value {
         ),
         tool(
             "propose_change",
-            "Stage a change for the Bearer to review and approve in the Lotus GUI. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Credential proposals may include a write-only `secret` (aliases: password, token, api_key, private_key); it is encrypted at rest and never returned in the proposal diff or list.",
+            "Stage a change for the Bearer to review and approve in the Lotus GUI. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update, host_key.trust. Credential proposals may include a write-only `secret` (aliases: password, token, api_key, private_key); it is encrypted at rest and never returned in the proposal diff or list. host_key.trust stages a public SSH host key and fingerprint; approval adds it to Brokered SSH known_hosts. Unknown host-key failures from ssh_exec create this proposal automatically.",
             json!({
                 "type":"object",
                 "properties":{

@@ -45,8 +45,8 @@ pub use recovery::{RecoveryEnvelope, RecoveryKey};
 pub use secret::{ItemKey, RootKey, VaultKey};
 pub use store::{
     AgentEnrollment, AgentUnlockWrap, Asset, AssetGroup, AssetKind, Group, GroupAccessMode,
-    GroupLayoutEntry, GroupLayoutInput, GroupSeason, ItemId, ItemPayload, ItemSummary, ItemType,
-    Proposal, ProposalStatus, Season, SeasonMode, Store, StoreError, StoredItem, UseMode,
+    GroupLayoutEntry, GroupLayoutInput, GroupSeason, HostKey, ItemId, ItemPayload, ItemSummary,
+    ItemType, Proposal, ProposalStatus, Season, SeasonMode, Store, StoreError, StoredItem, UseMode,
 };
 pub use vault::{create_vault, unlock_vault, wrap_vault_key};
 

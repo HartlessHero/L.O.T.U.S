@@ -57,6 +57,10 @@
   credential can also carry an enable password; when present, the executor enters
   enable mode over the same interactive session and strips the exchange from the
   output.
+- **Host-key approval.** Brokered SSH never trusts a host on first use. An
+  unknown or changed host key is scanned without credentials and staged as a
+  `host_key.trust` proposal with its SHA-256 fingerprint; the Bearer compares it
+  with the host console and approves it in **Proposals** before the key is used.
 - **Brokered SNMPv3.** An SNMP credential is aligned to an asset. The agent asks
   for `get` or `walk` against numeric OIDs and receives typed varbinds; the
   executor holds the v3 auth and privacy passwords. SNMPv1 and v2c are not
@@ -213,7 +217,7 @@ The broker exposes eleven tools:
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
 | `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password |
 | `proxy_request` | Make an HTTP request without receiving the token. An explicit route is used when present; otherwise the broker builds an ephemeral route from the credential's effective asset alignment. |
-| `propose_change` | Stage a credential, target, asset-group, or environment change for the Bearer to review and approve. Credential proposals may include a write-only secret. |
+| `propose_change` | Stage a credential, target, asset-group, environment or host-key change for the Bearer to review and approve. Credential proposals may include a write-only secret; `host_key.trust` stages a public SSH host key and fingerprint. |
 | `list_proposals` | List this agent's staged proposals and their status. |
 | `get_proposal` | Read one proposal with the server-generated current-versus-proposed diff. |
 | `withdraw_proposal` | Withdraw a pending proposal owned by the calling agent. |

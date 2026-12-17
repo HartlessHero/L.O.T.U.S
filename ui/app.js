@@ -1097,13 +1097,16 @@ function renderProposalDetail() {
   const secretNote = proposal.secret_payload
     ? " This proposal includes a secret; it is encrypted and never displayed."
     : "";
+  const hostKeyNote = proposal.kind === "host_key.trust"
+    ? " Compare this fingerprint with the host console before approving."
+    : "";
   summary.textContent = proposal.target_error
     ? `Target issue: ${proposal.target_error}`
     : proposal.status === "pending"
-      ? `This change is waiting for your decision. Nothing has been applied.${secretNote}`
+      ? `This change is waiting for your decision. Nothing has been applied.${secretNote}${hostKeyNote}`
       : proposal.error
         ? `Last error: ${proposal.error}`
-        : `This proposal is no longer pending.${secretNote}`;
+        : `This proposal is no longer pending.${secretNote}${hostKeyNote}`;
   const rows = el("proposal-diff");
   rows.textContent = "";
   if (!proposal.changes || !proposal.changes.length) {

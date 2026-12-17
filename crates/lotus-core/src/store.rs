@@ -27,7 +27,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "19";
+const SCHEMA_VERSION: &str = "20";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -863,6 +863,25 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE INDEX IF NOT EXISTS proposals_status ON proposals(status, created_at);
 CREATE INDEX IF NOT EXISTS proposals_agent ON proposals(agent_id, created_at);
 
+-- Public SSH host keys the Bearer has approved. Host keys are public
+-- configuration, not secrets; the executor materializes the matching
+-- known_hosts lines for each Brokered SSH request.
+CREATE TABLE IF NOT EXISTS host_keys (
+    id          TEXT PRIMARY KEY,
+    host        TEXT NOT NULL,
+    port        INTEGER NOT NULL DEFAULT 22,
+    key_type    TEXT NOT NULL,
+    public_key  TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    asset_id    TEXT,
+    source_proposal_id TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE(host, port, key_type)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS host_keys_host ON host_keys(host, port);
+
 CREATE INDEX IF NOT EXISTS grants_agent ON grants(agent_id);
 "#;
 
@@ -1234,6 +1253,22 @@ pub struct Proposal {
     pub payload: Vec<u8>,
 }
 
+/// A public SSH host key approved by the Bearer. The key is clear metadata,
+/// like an asset address; it is not vault secret material.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostKey {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub asset_id: Option<String>,
+    pub source_proposal_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 type ProposalColumns = (
     String,
     String,
@@ -1247,6 +1282,21 @@ type ProposalColumns = (
     Option<String>,
     Vec<u8>,
 );
+
+fn host_key_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostKey> {
+    Ok(HostKey {
+        id: row.get(0)?,
+        host: row.get(1)?,
+        port: row.get(2)?,
+        key_type: row.get(3)?,
+        public_key: row.get(4)?,
+        fingerprint: row.get(5)?,
+        asset_id: row.get(6)?,
+        source_proposal_id: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
 
 fn proposal_from_row(vault: &VaultKey, row: ProposalColumns) -> Result<Proposal, StoreError> {
     let (
@@ -1321,12 +1371,15 @@ impl Store {
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
-            if version != "19" {
+            if version != "19" && version != "20" {
                 migrate_v19_agent_groups(&conn)?;
                 refresh_group_effective_agents_view(&conn)?;
             }
             match version {
-                "19" => {}
+                "20" => {}
+                "19" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "18" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -1772,6 +1825,123 @@ impl Store {
             });
         }
         Ok(items)
+    }
+
+    /// Insert or replace an approved public host key. Host keys are not secret;
+    /// replacing a key for the same host, port and algorithm is the explicit
+    /// key-rotation path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_host_key(
+        &mut self,
+        host: &str,
+        port: u16,
+        key_type: &str,
+        public_key: &str,
+        fingerprint: &str,
+        asset_id: Option<&str>,
+        source_proposal_id: Option<&str>,
+    ) -> Result<HostKey, StoreError> {
+        if host.trim().is_empty()
+            || host.len() > 253
+            || key_type.trim().is_empty()
+            || key_type.len() > 64
+            || public_key.trim().is_empty()
+            || public_key.len() > 8192
+            || fingerprint.trim().is_empty()
+            || fingerprint.len() > 128
+        {
+            return Err(StoreError::Corrupt("host key"));
+        }
+        let now = now_rfc3339()?;
+        let existing = self
+            .host_keys_for(host, port)?
+            .into_iter()
+            .find(|key| key.key_type == key_type);
+        let id = existing
+            .as_ref()
+            .map(|key| key.id.clone())
+            .unwrap_or_else(|| ItemId::random().map(|id| id.to_hex()).unwrap_or_default());
+        if id.is_empty() {
+            return Err(StoreError::Core(Error::Randomness));
+        }
+        self.conn.execute(
+            "INSERT INTO host_keys
+             (id, host, port, key_type, public_key, fingerprint, asset_id,
+              source_proposal_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(host, port, key_type) DO UPDATE SET
+                public_key = excluded.public_key,
+                fingerprint = excluded.fingerprint,
+                asset_id = COALESCE(excluded.asset_id, host_keys.asset_id),
+                source_proposal_id = COALESCE(excluded.source_proposal_id, host_keys.source_proposal_id),
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                host.trim(),
+                port,
+                key_type.trim(),
+                public_key.trim(),
+                fingerprint.trim(),
+                asset_id,
+                source_proposal_id,
+                now
+            ],
+        )?;
+        self.get_host_key(host, port, key_type)
+    }
+
+    pub fn get_host_key(
+        &self,
+        host: &str,
+        port: u16,
+        key_type: &str,
+    ) -> Result<HostKey, StoreError> {
+        let key = self
+            .conn
+            .query_row(
+                "SELECT id, host, port, key_type, public_key, fingerprint, asset_id,
+                        source_proposal_id, created_at, updated_at
+                 FROM host_keys
+                 WHERE host = ?1 AND port = ?2 AND key_type = ?3",
+                params![host.trim(), port, key_type.trim()],
+                host_key_from_row,
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        Ok(key)
+    }
+
+    pub fn host_keys_for(&self, host: &str, port: u16) -> Result<Vec<HostKey>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, host, port, key_type, public_key, fingerprint, asset_id,
+                    source_proposal_id, created_at, updated_at
+             FROM host_keys
+             WHERE host = ?1 AND port = ?2
+             ORDER BY key_type",
+        )?;
+        let rows = statement.query_map(params![host.trim(), port], host_key_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_host_keys(&self) -> Result<Vec<HostKey>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, host, port, key_type, public_key, fingerprint, asset_id,
+                    source_proposal_id, created_at, updated_at
+             FROM host_keys
+             ORDER BY host, port, key_type",
+        )?;
+        let rows = statement.query_map([], host_key_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_host_key(&self, id: &str) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM host_keys WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
     }
 
     /// Stage an encrypted change from an agent. The payload is sealed under the
@@ -7686,6 +7856,78 @@ mod tests {
             store.get_item(&vault, &id),
             Err(StoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn host_keys_are_public_metadata_and_replace_by_host_port_type() {
+        let (mut store, _vault) = initialized();
+        let first = store
+            .upsert_host_key(
+                "service.example",
+                22,
+                "ssh-ed25519",
+                "AAAAC3NzaC1lZDI1NTE5AAAAIFirst",
+                "SHA256:first",
+                None,
+                None,
+            )
+            .expect("first host key");
+        assert_eq!(first.host, "service.example");
+        assert_eq!(first.port, 22);
+
+        let replaced = store
+            .upsert_host_key(
+                "service.example",
+                22,
+                "ssh-ed25519",
+                "AAAAC3NzaC1lZDI1NTE5AAAAISecond",
+                "SHA256:second",
+                None,
+                None,
+            )
+            .expect("replace host key");
+        assert_eq!(replaced.id, first.id, "rotation keeps the same row");
+        assert_eq!(replaced.fingerprint, "SHA256:second");
+
+        let listed = store.host_keys_for("service.example", 22).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].public_key, "AAAAC3NzaC1lZDI1NTE5AAAAISecond");
+
+        store.delete_host_key(&replaced.id).expect("delete");
+        assert!(
+            store
+                .host_keys_for("service.example", 22)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn schema_19_migrates_to_host_keys_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let mut store = Store::open(&path).unwrap();
+        let _vault = store
+            .initialize(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .unwrap();
+        store.conn.execute("DROP TABLE host_keys", []).unwrap();
+        meta_insert(&store.conn, "schema_version", b"19").unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            meta_get(&store.conn, "schema_version").unwrap().as_deref(),
+            Some(SCHEMA_VERSION.as_bytes())
+        );
+        let table: String = store
+            .conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'host_keys'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, "host_keys");
     }
 
     #[test]

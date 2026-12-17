@@ -55,6 +55,9 @@ struct Request {
     timeout_s: u64,
     #[serde(default)]
     snmp: Option<SnmpRequest>,
+    /// Approved known_hosts lines supplied by the daemon for this request.
+    #[serde(default)]
+    known_hosts_lines: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +70,12 @@ struct SnmpRequest {
     priv_password: Option<String>,
     operation: String,
     oids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HostKey {
+    key_type: String,
+    public_key: String,
 }
 
 fn default_kind() -> String {
@@ -87,6 +96,8 @@ struct Response {
     stdout: String,
     stderr: String,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_keys: Option<Vec<HostKey>>,
 }
 
 impl Response {
@@ -96,6 +107,7 @@ impl Response {
             stdout: String::new(),
             stderr: String::new(),
             error: Some(message.into()),
+            host_keys: None,
         }
     }
 }
@@ -106,6 +118,7 @@ struct Config {
     allowed_user: String,
     data_dir: PathBuf,
     ssh: PathBuf,
+    ssh_keyscan: PathBuf,
 }
 
 fn main() {
@@ -167,6 +180,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     allowed_user: config.allowed_user.clone(),
                     data_dir: config.data_dir.clone(),
                     ssh: config.ssh.clone(),
+                    ssh_keyscan: config.ssh_keyscan.clone(),
                 };
                 thread::spawn(move || handle(stream, &config, allowed_uid));
             }
@@ -183,6 +197,7 @@ impl Config {
         let mut allowed_user = "lotus".to_owned();
         let mut data_dir = PathBuf::from("/var/lib/lotus-exec");
         let mut ssh = PathBuf::from("/usr/bin/ssh");
+        let mut ssh_keyscan = PathBuf::from("/usr/bin/ssh-keyscan");
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let value = |args: &mut std::iter::Skip<std::env::Args>| {
@@ -194,9 +209,10 @@ impl Config {
                 "--allowed-user" => allowed_user = value(&mut args)?,
                 "--data-dir" => data_dir = PathBuf::from(value(&mut args)?),
                 "--ssh" => ssh = PathBuf::from(value(&mut args)?),
+                "--ssh-keyscan" => ssh_keyscan = PathBuf::from(value(&mut args)?),
                 "--help" | "-h" => {
                     println!(
-                        "usage: lotus-exec [--socket PATH] [--known-hosts FILE] [--allowed-user NAME] [--data-dir DIR] [--ssh PATH]"
+                        "usage: lotus-exec [--socket PATH] [--known-hosts FILE] [--allowed-user NAME] [--data-dir DIR] [--ssh PATH] [--ssh-keyscan PATH]"
                     );
                     return Ok(None);
                 }
@@ -209,6 +225,7 @@ impl Config {
             allowed_user,
             data_dir,
             ssh,
+            ssh_keyscan,
         }))
     }
 }
@@ -239,6 +256,8 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
         Response::error(error)
     } else if request.kind == "snmp" {
         exec_snmp(&request)
+    } else if request.kind == "scan" {
+        scan_host_keys(config, &request.host, request.port, request.timeout_s)
     } else {
         exec_ssh(
             config,
@@ -251,6 +270,7 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
             request.auth.unwrap_or(AuthKind::Password),
             (!enable_password.is_empty()).then_some(enable_password.as_str()),
             request.timeout_s,
+            &request.known_hosts_lines,
         )
     };
     secret.zeroize();
@@ -302,6 +322,40 @@ fn valid_host(host: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
 }
 
+/// A known_hosts line supplied by the daemon. Keep this narrow: the executor
+/// writes the line into a temporary known_hosts file and must not accept
+/// comments, markers, multiple records or control characters.
+fn valid_known_hosts_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty()
+        || line.len() > 4096
+        || line.starts_with('@')
+        || line.starts_with('#')
+        || line.contains(['\n', '\r', '\0'])
+    {
+        return false;
+    }
+    let mut parts = line.split_whitespace();
+    let (Some(host), Some(key_type), Some(public_key), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 300
+        && !host.starts_with('-')
+        && !key_type.is_empty()
+        && key_type.len() <= 64
+        && key_type
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'@' | b'.' | b'_'))
+        && !public_key.is_empty()
+        && public_key.len() <= 8192
+        && public_key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
 fn valid_request(request: &Request) -> Result<(), String> {
     if !valid_host(&request.host) {
         return Err("invalid host".into());
@@ -333,6 +387,11 @@ fn valid_request(request: &Request) -> Result<(), String> {
             if request.auth.is_none() {
                 return Err("missing authentication kind".into());
             }
+            for line in &request.known_hosts_lines {
+                if !valid_known_hosts_line(line) {
+                    return Err("invalid known_hosts line".into());
+                }
+            }
             if let Some(password) = request.enable_password.as_deref() {
                 if password.len() > 256 || password.contains(['\n', '\r', '\0']) {
                     return Err("invalid enable password".into());
@@ -340,6 +399,11 @@ fn valid_request(request: &Request) -> Result<(), String> {
                 if request.auth != Some(AuthKind::Password) {
                     return Err("enable mode requires password authentication".into());
                 }
+            }
+        }
+        "scan" => {
+            if request.timeout_s > 15 {
+                return Err("invalid scan timeout".into());
             }
         }
         "snmp" => {
@@ -545,6 +609,7 @@ fn exec_snmp(request: &Request) -> Response {
         stdout: body.to_string(),
         stderr: String::new(),
         error: None,
+        host_keys: None,
     }
 }
 
@@ -585,6 +650,133 @@ fn snmp_varbind(oid: String, value: snmp2::Value<'_>) -> serde_json::Value {
     serde_json::json!({ "oid": oid, "type": kind, "value": value })
 }
 
+/// Scan a host for its public SSH keys without authenticating or sending a
+/// credential. This is used only to turn an unknown-host failure into a
+/// Bearer-approvable proposal.
+fn scan_host_keys(config: &Config, host: &str, port: u16, timeout_s: u64) -> Response {
+    if !config.ssh_keyscan.is_file() {
+        return Response::error("ssh-keyscan binary is missing");
+    }
+    let timeout = timeout_s.clamp(1, 10).to_string();
+    let port = port.to_string();
+    let mut child = match Command::new(&config.ssh_keyscan)
+        .arg("-T")
+        .arg(&timeout)
+        .arg("-p")
+        .arg(&port)
+        .arg("-t")
+        .arg("ed25519,ecdsa,rsa")
+        .arg(host)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &config.data_dir)
+        .env("LANG", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return Response::error(format!("could not start ssh-keyscan: {error}")),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = stdout.map(|stdout| thread::spawn(move || read_capped(stdout)));
+    let err_reader = stderr.map(|stderr| thread::spawn(move || read_capped(stderr)));
+    let started = Instant::now();
+    let deadline = Duration::from_secs(timeout_s.clamp(1, 10) + 2);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= deadline => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Response::error(format!("ssh-keyscan wait failed: {error}"));
+            }
+        }
+    };
+    let stdout = out_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if timed_out {
+        return Response::error("ssh-keyscan timed out");
+    }
+    let mut keys = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(_host), Some(key_type), Some(public_key), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !key_type.starts_with("ssh-") && !key_type.starts_with("ecdsa-sha2-") {
+            continue;
+        }
+        if public_key.is_empty()
+            || public_key.len() > 8192
+            || !public_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            continue;
+        }
+        if keys.iter().any(|key: &HostKey| key.key_type == key_type) {
+            continue;
+        }
+        keys.push(HostKey {
+            key_type: key_type.to_owned(),
+            public_key: public_key.to_owned(),
+        });
+    }
+    if keys.is_empty() {
+        let detail = stderr.trim();
+        return Response::error(if detail.is_empty() {
+            "ssh-keyscan returned no host keys".to_owned()
+        } else {
+            format!("ssh-keyscan returned no host keys: {detail}")
+        });
+    }
+    let _ = status;
+    Response {
+        status: Some(0),
+        stdout: String::new(),
+        stderr,
+        error: None,
+        host_keys: Some(keys),
+    }
+}
+
+fn stage_known_hosts(config: &Config, tag: &str, extra: &[String]) -> Result<PathBuf, String> {
+    let mut content = fs::read(&config.known_hosts)
+        .map_err(|error| format!("known_hosts read failed: {error}"))?;
+    if !content.is_empty() && !content.ends_with(b"\n") {
+        content.push(b'\n');
+    }
+    for line in extra {
+        content.extend_from_slice(line.trim().as_bytes());
+        content.push(b'\n');
+    }
+    let path = config.data_dir.join(format!("known-hosts-{tag}"));
+    write_private(&path, &content, 0o600)
+        .map_err(|error| format!("known_hosts write failed: {error}"))?;
+    Ok(path)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_ssh(
     config: &Config,
@@ -597,12 +789,23 @@ fn exec_ssh(
     auth: AuthKind,
     enable_password: Option<&str>,
     timeout_s: u64,
+    known_hosts_lines: &[String],
 ) -> Response {
     if let Some(enable) = enable_password
         && !enable.is_empty()
         && auth == AuthKind::Password
     {
-        return exec_ssh_enable(config, host, port, user, command, secret, enable, timeout_s);
+        return exec_ssh_enable(
+            config,
+            host,
+            port,
+            user,
+            command,
+            secret,
+            enable,
+            timeout_s,
+            known_hosts_lines,
+        );
     }
     if !config.ssh.is_file() {
         return Response::error("ssh binary is missing");
@@ -614,12 +817,17 @@ fn exec_ssh(
     let key_path = config.data_dir.join(format!("key-{tag}"));
     let password_path = config.data_dir.join(format!("password-{tag}"));
     let askpass_path = config.data_dir.join(format!("askpass-{tag}.sh"));
+    let known_hosts_path = match stage_known_hosts(config, &tag, known_hosts_lines) {
+        Ok(path) => path,
+        Err(error) => return Response::error(error),
+    };
     let is_key = auth == AuthKind::SshKey;
 
     let cleanup = || {
         let _ = fs::remove_file(&key_path);
         let _ = fs::remove_file(&password_path);
         let _ = fs::remove_file(&askpass_path);
+        let _ = fs::remove_file(&known_hosts_path);
     };
 
     let mut command_builder = Command::new(&config.ssh);
@@ -632,10 +840,7 @@ fn exec_ssh(
         .arg("-o")
         .arg("StrictHostKeyChecking=yes")
         .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            config.known_hosts.display()
-        ))
+        .arg(format!("UserKnownHostsFile={}", known_hosts_path.display()))
         .arg("-o")
         .arg("GlobalKnownHostsFile=/dev/null")
         .arg("-o")
@@ -755,6 +960,7 @@ fn exec_ssh(
             stdout,
             stderr,
             error: Some("SSH command timed out".into()),
+            host_keys: None,
         };
     }
     Response {
@@ -762,6 +968,7 @@ fn exec_ssh(
         stdout,
         stderr,
         error: None,
+        host_keys: None,
     }
 }
 
@@ -802,6 +1009,7 @@ fn exec_ssh_enable(
     secret: &str,
     enable_password: &str,
     timeout_s: u64,
+    known_hosts_lines: &[String],
 ) -> Response {
     if !config.ssh.is_file() {
         return Response::error("ssh binary is missing");
@@ -812,9 +1020,14 @@ fn exec_ssh_enable(
     };
     let password_path = config.data_dir.join(format!("password-{tag}"));
     let askpass_path = config.data_dir.join(format!("askpass-{tag}.sh"));
+    let known_hosts_path = match stage_known_hosts(config, &tag, known_hosts_lines) {
+        Ok(path) => path,
+        Err(error) => return Response::error(error),
+    };
     let cleanup = || {
         let _ = fs::remove_file(&password_path);
         let _ = fs::remove_file(&askpass_path);
+        let _ = fs::remove_file(&known_hosts_path);
     };
     if let Err(error) = write_private(&password_path, secret.as_bytes(), 0o600) {
         cleanup();
@@ -836,10 +1049,7 @@ fn exec_ssh_enable(
         .arg("-o")
         .arg("StrictHostKeyChecking=yes")
         .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            config.known_hosts.display()
-        ))
+        .arg(format!("UserKnownHostsFile={}", known_hosts_path.display()))
         .arg("-o")
         .arg("GlobalKnownHostsFile=/dev/null")
         .arg("-o")
@@ -993,6 +1203,7 @@ fn exec_ssh_enable(
             stdout: filter_enable_output(&String::from_utf8_lossy(&output)),
             stderr,
             error: Some("SSH command timed out".into()),
+            host_keys: None,
         };
     }
     if denied {
@@ -1001,6 +1212,7 @@ fn exec_ssh_enable(
             stdout: String::new(),
             stderr,
             error: Some("enable mode was refused".into()),
+            host_keys: None,
         };
     }
     Response {
@@ -1008,6 +1220,7 @@ fn exec_ssh_enable(
         stdout: filter_enable_output(&String::from_utf8_lossy(&output)),
         stderr,
         error: None,
+        host_keys: None,
     }
 }
 
@@ -1104,6 +1317,7 @@ mod tests {
             enable_password: None,
             timeout_s: 30,
             snmp: None,
+            known_hosts_lines: Vec::new(),
         }
     }
 
@@ -1139,6 +1353,25 @@ mod tests {
     }
 
     #[test]
+    fn known_hosts_lines_reject_multiple_records_and_injection() {
+        assert!(valid_known_hosts_line(
+            "service.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+        ));
+        assert!(valid_known_hosts_line(
+            "[service.example]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+        ));
+        assert!(!valid_known_hosts_line(
+            "service.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey extra"
+        ));
+        assert!(!valid_known_hosts_line(
+            "@cert-authority *.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey"
+        ));
+        assert!(!valid_known_hosts_line(
+            "service.example ssh-ed25519 AAAA\nother.example ssh-rsa AAAA"
+        ));
+    }
+
+    #[test]
     fn remote_flags_reach_ssh_argv() {
         let args_file =
             std::env::temp_dir().join(format!("lotus-exec-flags-{}", random_tag().expect("tag")));
@@ -1165,6 +1398,7 @@ mod tests {
             request.auth.unwrap_or(AuthKind::Password),
             None,
             request.timeout_s.max(30),
+            &[],
         );
         assert_eq!(
             response.status,
@@ -1215,6 +1449,7 @@ mod tests {
                 allowed_user: "nobody".into(),
                 data_dir: dir.join("data"),
                 ssh,
+                ssh_keyscan: dir.join("ssh-keyscan-fake"),
             },
             dir,
         )
@@ -1243,6 +1478,7 @@ mod tests {
             AuthKind::Password,
             None,
             5,
+            &[],
         );
         assert_eq!(response.status, Some(0));
         let args = fs::read_to_string(&args_file).expect("args");
@@ -1260,6 +1496,7 @@ mod tests {
             AuthKind::SshKey,
             None,
             5,
+            &[],
         );
         assert_eq!(response.status, Some(0));
         let args = fs::read_to_string(&args_file).expect("args");
@@ -1302,6 +1539,7 @@ mod tests {
             AuthKind::Password,
             None,
             1,
+            &[],
         );
         assert!(
             response
@@ -1408,6 +1646,7 @@ mod tests {
             AuthKind::Password,
             Some("enable-secret"),
             10,
+            &[],
         );
         assert_eq!(response.status, Some(0), "error: {:?}", response.error);
         assert!(

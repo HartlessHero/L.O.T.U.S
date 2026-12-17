@@ -6127,6 +6127,24 @@ async fn approve_proposal(
         .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
     proposals::validate(&document.change)
         .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    if let proposals::ProposalChange::HostKeyTrust { public_key, .. } = &document.change {
+        let fingerprint = proposals::host_key_fingerprint(public_key)
+            .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+        let audit_ref: String = Sha256::digest(fingerprint.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            .chars()
+            .take(32)
+            .collect();
+        audit_optional(
+            inner,
+            "host_key.trust",
+            Decision::Allow,
+            Some("human:bearer"),
+            Some(format!("hostkey:{audit_ref}")),
+        )?;
+    }
     audit_optional(
         inner,
         "proposal.approve",
@@ -6304,7 +6322,7 @@ fn mcp_tools() -> Value {
         mcp_tool("my_events", "List this agent's own audit events.", false),
         json!({
             "name": "propose_change",
-            "description": "Stage a change for the Bearer to review and approve. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update. Credential proposals may include a write-only secret and a `fields` map for SNMP or Cisco settings; secrets are encrypted at rest and never returned in a diff or list.",
+            "description": "Stage a change for the Bearer to review and approve. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update, host_key.trust. Credential proposals may include a write-only secret and a `fields` map for SNMP or Cisco settings; secrets are encrypted at rest and never returned in a diff or list. host_key.trust stages a public SSH host key and fingerprint; approval adds it to Brokered SSH known_hosts. Unknown host-key failures from ssh_exec create this proposal automatically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6901,6 +6919,16 @@ struct ExecutorRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     enable_password: Option<&'a str>,
     timeout_s: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    known_hosts_lines: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct ScanExecutorRequest<'a> {
+    kind: &'static str,
+    host: &'a str,
+    port: u16,
+    timeout_s: u64,
 }
 
 /// The executor must not guess key versus password from the secret bytes. The
@@ -6919,6 +6947,14 @@ struct ExecutorResponse {
     stdout: String,
     stderr: String,
     error: Option<String>,
+    #[serde(default)]
+    host_keys: Option<Vec<ScannedHostKey>>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+struct ScannedHostKey {
+    key_type: String,
+    public_key: String,
 }
 
 struct PreparedExec {
@@ -6936,6 +6972,7 @@ struct PreparedExec {
     enable_password: Option<String>,
     timeout_s: u64,
     grant_id: String,
+    known_hosts_lines: Vec<String>,
 }
 
 #[axum::debug_handler]
@@ -6997,19 +7034,176 @@ async fn agent_exec(
         auth: prepared.auth,
         enable_password: prepared.enable_password.as_deref(),
         timeout_s: prepared.timeout_s,
+        known_hosts_lines: prepared.known_hosts_lines.clone(),
     };
     let response =
         call_executor(&prepared.exec_socket, &executor_request, prepared.timeout_s).await?;
     if let Some(error) = response.error {
         return Err(internal(&format!("executor: {error}")));
     }
-    Ok(Json(json!({
+    let mut body = json!({
         "grant_id": prepared.grant_id,
         "status": response.status,
         "stdout": response.stdout,
         "stderr": response.stderr,
-    }))
-    .into_response())
+    });
+    if response.status == Some(255) && host_key_verification_failed(&response.stderr) {
+        let scan_host = prepared
+            .host_key_alias
+            .clone()
+            .unwrap_or_else(|| prepared.host.clone());
+        body["host_key_unknown"] = json!(true);
+        match scan_executor_host_keys(&prepared.exec_socket, &scan_host, prepared.port).await {
+            Ok(keys) => {
+                if let Some(key) = preferred_host_key(&keys) {
+                    let fingerprint =
+                        proposals::host_key_fingerprint(&key.public_key).unwrap_or_default();
+                    body["host_key"] = json!({
+                        "host": scan_host,
+                        "port": prepared.port,
+                        "key_type": key.key_type,
+                        "fingerprint": fingerprint,
+                    });
+                    match stage_host_key_proposal(
+                        &state,
+                        &prepared.agent_id,
+                        &scan_host,
+                        prepared.port,
+                        key,
+                        &prepared.asset_id,
+                    ) {
+                        Ok(proposal_id) => {
+                            body["proposal_id"] = json!(proposal_id);
+                            body["next_step"] = json!(
+                                "Ask the Bearer to approve the host-key proposal in the Proposals tab, then retry ssh_exec."
+                            );
+                        }
+                        Err(error) => {
+                            body["proposal_error"] = json!(error);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                body["host_key_scan_error"] = json!(error);
+            }
+        }
+    }
+    Ok(Json(body).into_response())
+}
+
+fn host_key_verification_failed(stderr: &str) -> bool {
+    stderr.contains("Host key verification failed")
+        || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        || (stderr.contains("host key is known") && stderr.contains("No "))
+}
+
+fn preferred_host_key(keys: &[ScannedHostKey]) -> Option<&ScannedHostKey> {
+    const PREFERENCE: [&str; 3] = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"];
+    for preferred in PREFERENCE {
+        if let Some(key) = keys.iter().find(|key| key.key_type == preferred) {
+            return Some(key);
+        }
+    }
+    keys.first()
+}
+
+async fn scan_executor_host_keys(
+    socket: &Path,
+    host: &str,
+    port: u16,
+) -> Result<Vec<ScannedHostKey>, String> {
+    let request = ScanExecutorRequest {
+        kind: "scan",
+        host,
+        port,
+        timeout_s: 10,
+    };
+    let response = call_executor(socket, &request, 12)
+        .await
+        .map_err(|_| "executor unavailable".to_owned())?;
+    if let Some(error) = response.error {
+        return Err(format!("executor: {error}"));
+    }
+    response
+        .host_keys
+        .filter(|keys| !keys.is_empty())
+        .ok_or_else(|| "no host keys returned".to_owned())
+}
+
+fn stage_host_key_proposal(
+    state: &AppState,
+    agent_id: &str,
+    host: &str,
+    port: u16,
+    key: &ScannedHostKey,
+    asset_id: &str,
+) -> Result<String, String> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    if inner.vault.is_none() {
+        return Err("vault is locked".into());
+    }
+    let change = proposals::ProposalChange::HostKeyTrust {
+        host: host.to_owned(),
+        port,
+        key_type: key.key_type.clone(),
+        public_key: key.public_key.clone(),
+        asset_id: Some(asset_id.to_owned()),
+    };
+    proposals::validate(&change)?;
+    let document = proposals::ProposalDocument {
+        title: format!("Trust SSH host key for {host}:{port}"),
+        change,
+    };
+    let payload = proposals::encode_document(&document)?;
+    let proposal_id = {
+        let vault = inner
+            .vault
+            .as_ref()
+            .ok_or_else(|| "vault is locked".to_owned())?;
+        let pending = inner
+            .store
+            .list_proposals(vault, Some(agent_id), Some(ProposalStatus::Pending))
+            .map_err(|error| format!("proposal list: {error}"))?;
+        let existing = pending.into_iter().find_map(|proposal| {
+            let document = proposals::parse_document(&proposal).ok()?;
+            match document.change {
+                proposals::ProposalChange::HostKeyTrust {
+                    host: existing_host,
+                    port: existing_port,
+                    key_type,
+                    public_key,
+                    ..
+                } if existing_host.eq_ignore_ascii_case(host)
+                    && existing_port == port
+                    && key_type == key.key_type
+                    && public_key == key.public_key =>
+                {
+                    Some(proposal.id)
+                }
+                _ => None,
+            }
+        });
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let proposal = inner
+            .store
+            .create_proposal(vault, agent_id, "host_key.trust", &payload)
+            .map_err(|error| format!("proposal create: {error}"))?;
+        proposal.id
+    };
+    audit_agent(
+        &mut inner,
+        agent_id,
+        "proposal.create",
+        Decision::Allow,
+        Some("agent"),
+        Some(format!("proposal:{proposal_id}")),
+    )
+    .map_err(|_| "audit failed".to_owned())?;
+    Ok(proposal_id)
 }
 
 #[derive(serde::Serialize)]
@@ -7902,6 +8096,23 @@ fn prepare_agent_exec(
     } else {
         None
     };
+    let known_host_key_lines = {
+        let key_host = host_key_alias.as_deref().unwrap_or(&target);
+        inner
+            .store
+            .host_keys_for(key_host, port)
+            .map_err(|error| internal(&error))?
+            .iter()
+            .map(|key| {
+                format!(
+                    "{} {} {}",
+                    known_hosts_host(&key.host, key.port),
+                    key.key_type,
+                    key.public_key
+                )
+            })
+            .collect()
+    };
     Ok(PreparedExec {
         exec_socket: state.exec_socket.as_ref().clone(),
         agent_id,
@@ -7917,7 +8128,17 @@ fn prepare_agent_exec(
         enable_password,
         timeout_s: request.timeout_s,
         grant_id: grant.id,
+        known_hosts_lines: known_host_key_lines,
     })
+}
+
+/// OpenSSH uses `[host]:port` for a non-default port, and a bare host for 22.
+fn known_hosts_host(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    }
 }
 
 async fn call_executor<T: serde::Serialize>(

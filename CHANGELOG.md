@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.32.0 — 2026-12-17
+
+- Brokered SSH host keys are now Bearer-approved and persisted as public metadata.
+- An unknown or changed host key is scanned without credentials, staged as a `host_key.trust` proposal with its SHA-256 fingerprint, and never silently trusted.
+- Approving a host key audits `host_key.trust` and adds it to the request-scoped `known_hosts` file; the old key is replaced only after approval.
+- Schema 20 adds `host_keys`; all existing keys in `/etc/lotus-bearer/known_hosts` continue to work as a base trust file.
+- The MCP `propose_change` tool documents `host_key.trust`; `ssh_exec` returns `host_key_unknown` and a pending proposal id instead of a bare 255.
+
 ## 0.31.81 — 2026-12-17
 
 - Backup pruning is audited before any bundle is removed.

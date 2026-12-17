@@ -6,12 +6,14 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine;
 use lotus_core::{
-    Asset, AssetGroup, AssetKind, Group, GroupAccessMode, ItemId, ItemPayload, ItemType, Proposal,
-    Store, VaultKey,
+    Asset, AssetGroup, AssetKind, Group, GroupAccessMode, HostKey, ItemId, ItemPayload, ItemType,
+    Proposal, Store, VaultKey,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::Digest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposalDocument {
@@ -74,6 +76,62 @@ pub enum ProposalChange {
         group_id: String,
         changes: EnvironmentPatch,
     },
+    #[serde(rename = "host_key.trust")]
+    HostKeyTrust {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        key_type: String,
+        public_key: String,
+        #[serde(default)]
+        asset_id: Option<String>,
+    },
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn valid_host_key_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return !host.starts_with('-') && !host.contains('%') && host.len() <= 64;
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+fn valid_host_key_type(key_type: &str) -> bool {
+    matches!(
+        key_type,
+        "ssh-ed25519"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "ssh-rsa"
+    )
+}
+
+/// OpenSSH SHA-256 fingerprint over the decoded public-key blob. The public
+/// key is public configuration; the fingerprint is what the Bearer compares
+/// against the host console before approving.
+pub fn host_key_fingerprint(public_key: &str) -> Result<String, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(public_key.trim().as_bytes())
+        .map_err(|_| "public_key is not valid base64".to_owned())?;
+    if bytes.is_empty() || bytes.len() > 8192 {
+        return Err("public_key is out of range".into());
+    }
+    let digest = sha2::Sha256::digest(&bytes);
+    Ok(format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+    ))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -245,6 +303,7 @@ pub fn change_kind(change: &ProposalChange) -> &'static str {
         ProposalChange::AssetGroupUpdate { .. } => "asset_group.update",
         ProposalChange::EnvironmentCreate { .. } => "environment.create",
         ProposalChange::EnvironmentUpdate { .. } => "environment.update",
+        ProposalChange::HostKeyTrust { .. } => "host_key.trust",
     }
 }
 
@@ -260,6 +319,7 @@ pub fn change_category(change: &ProposalChange) -> &'static str {
         ProposalChange::EnvironmentCreate { .. } | ProposalChange::EnvironmentUpdate { .. } => {
             "environment"
         }
+        ProposalChange::HostKeyTrust { .. } => "host_key",
     }
 }
 
@@ -441,6 +501,27 @@ pub fn validate(change: &ProposalChange) -> Result<(), String> {
                 }
             }
         }
+        ProposalChange::HostKeyTrust {
+            host,
+            port,
+            key_type,
+            public_key,
+            asset_id,
+        } => {
+            if !valid_host_key_host(host) {
+                return Err("invalid host".into());
+            }
+            if *port == 0 {
+                return Err("port must be 1..65535".into());
+            }
+            if !valid_host_key_type(key_type) {
+                return Err("unsupported host key type".into());
+            }
+            host_key_fingerprint(public_key)?;
+            if let Some(asset_id) = asset_id {
+                non_empty(asset_id, "asset_id", 32)?;
+            }
+        }
     }
     Ok(())
 }
@@ -533,6 +614,15 @@ fn environment_snapshot(group: &Group) -> Value {
         "agent_ids": group.agent_ids,
         "asset_ids": group.asset_ids,
         "asset_group_ids": group.asset_group_ids,
+    })
+}
+
+fn host_key_snapshot(key: &HostKey) -> Value {
+    json!({
+        "host": key.host,
+        "port": key.port,
+        "key_type": key.key_type,
+        "fingerprint": key.fingerprint,
     })
 }
 
@@ -692,6 +782,26 @@ pub fn current_and_proposed(
             if let Some(value) = &changes.asset_group_ids {
                 object.insert("asset_group_ids".into(), json!(value));
             }
+            Ok((current, proposed))
+        }
+        ProposalChange::HostKeyTrust {
+            host,
+            port,
+            key_type,
+            public_key,
+            ..
+        } => {
+            let current = store
+                .get_host_key(host, *port, key_type)
+                .map(|key| host_key_snapshot(&key))
+                .unwrap_or(Value::Null);
+            let fingerprint = host_key_fingerprint(public_key)?;
+            let proposed = json!({
+                "host": host,
+                "port": port,
+                "key_type": key_type,
+                "fingerprint": fingerprint,
+            });
             Ok((current, proposed))
         }
     }
@@ -952,6 +1062,36 @@ pub fn apply(
                 detail: json!({ "group_id": group.id }),
             })
         }
+        ProposalChange::HostKeyTrust {
+            host,
+            port,
+            key_type,
+            public_key,
+            asset_id,
+        } => {
+            let fingerprint = host_key_fingerprint(public_key)?;
+            let key = store
+                .upsert_host_key(
+                    host,
+                    *port,
+                    key_type,
+                    public_key,
+                    &fingerprint,
+                    asset_id.as_deref(),
+                    None,
+                )
+                .map_err(|error| format!("apply host key: {error}"))?;
+            Ok(Applied {
+                target_id: key.id.clone(),
+                target_label: format!("{}:{}", key.host, key.port),
+                detail: json!({
+                    "host": key.host,
+                    "port": key.port,
+                    "key_type": key.key_type,
+                    "fingerprint": key.fingerprint,
+                }),
+            })
+        }
     }
 }
 
@@ -1008,5 +1148,35 @@ mod tests {
         assert_eq!(masked["snmp_priv_password"], "set");
         assert_eq!(masked["snmp_auth_protocol"], "md5");
         assert!(!masked.to_string().contains("auth-secret"));
+    }
+
+    #[test]
+    fn host_key_proposals_validate_and_fingerprint_public_keys() {
+        // A public Ed25519 key blob; the fingerprint is computed from the
+        // decoded key, exactly as OpenSSH displays it.
+        let public_key = "AAAAC3NzaC1lZDI1NTE5AAAAIKq0H0j5k3xJ9w3x7v5f5r5w5n5m5b5c5d5e5f5g5h5i";
+        let change = ProposalChange::HostKeyTrust {
+            host: "service.example".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            public_key: public_key.into(),
+            asset_id: None,
+        };
+        validate(&change).expect("valid host key");
+        let fingerprint = host_key_fingerprint(public_key).expect("fingerprint");
+        assert!(fingerprint.starts_with("SHA256:"));
+        assert!(!fingerprint.ends_with('='));
+
+        let mut bad = change.clone();
+        if let ProposalChange::HostKeyTrust { host, .. } = &mut bad {
+            *host = "-oProxyCommand=evil".into();
+        }
+        assert!(validate(&bad).is_err());
+
+        let mut bad = change;
+        if let ProposalChange::HostKeyTrust { key_type, .. } = &mut bad {
+            *key_type = "ssh-dss".into();
+        }
+        assert!(validate(&bad).is_err());
     }
 }

@@ -246,10 +246,12 @@ only while unlocked; a locked vault evaluates nothing.
 M2 creates `meta` and `items`. The agent, policy and grant tables arrive with M5. Schema version 10
 adds `assets`, `asset_groups`, `asset_group_assets`, `credential_assets`,
 `credential_asset_groups`, `group_assets` and `group_asset_groups`; v9 added direct per-agent
-unlock wraps and group access schedules; the earlier v6/v7 migration adds the KEM, enrollment,
-unlock and access-mode columns and tables. Opening an older database adds the missing columns and
-tables and rewrites the version. Existing agents and groups migrate to `inherit` so their policy
-behavior is preserved.
+unlock wraps and group access schedules; v11 adds proposals; v19 adds agent groups and effective
+views; v20 adds `host_keys`, the Bearer-approved public SSH host identities used to build each
+Brokered SSH request's `known_hosts` file. The earlier v6/v7/v14/v15/v16 migrations add the KEM,
+enrollment, unlock, private-target and certificate columns and tables. Opening an older database
+adds the missing columns and tables and rewrites the version. Existing agents and groups migrate
+to `inherit` so their policy behavior is preserved.
 
 Audit lives in files, not SQLite:
 

@@ -321,6 +321,12 @@ broker is not a command-control system. `lotus-exec` runs the command with pinne
 no local shell, a capped output and a timeout that kills the local process group. A timed-out
 remote command may continue on the target; the executor cannot reliably terminate it.
 
+Unknown or changed host keys fail closed. The executor scans the presented key without
+authenticating, the daemon stages a `host_key.trust` proposal with the SHA-256 fingerprint, and
+the Bearer approves it before the key is used. Approved public keys live in the clear `host_keys`
+table and are supplied to the executor per request; the operator-maintained base
+`/etc/lotus-bearer/known_hosts` remains supported. No agent path can auto-trust a host key.
+
 For HTTP, a proxy policy names an IP/subnet or domain asset instead of a host/path allowlist. An
 IP/subnet allows any IP and port inside its CIDR; a domain allows that name (or wildcard) on any
 port. Legacy URL assets keep their scheme, host, port and path boundary. All require environment
