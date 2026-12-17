@@ -86,6 +86,7 @@ pub struct Group {
     pub agent_ids: Vec<String>,
     pub direct_agent_ids: Vec<String>,
     pub agent_group_ids: Vec<String>,
+    pub group_ref_ids: Vec<String>,
     pub asset_ids: Vec<String>,
     pub asset_group_ids: Vec<String>,
     pub created_at: String,
@@ -471,6 +472,26 @@ CREATE TABLE IF NOT EXISTS groups (
     updated_at TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS group_refs (
+    parent_group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    child_group_id  TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY(parent_group_id, child_group_id),
+    CHECK (parent_group_id <> child_group_id)
+) STRICT;
+
+-- Every policy plus every policy it references, recursively. A Graft can use
+-- another Graft as a branch without copying its inventory.
+CREATE VIEW IF NOT EXISTS group_closure AS
+WITH RECURSIVE closure(group_id, member_group_id) AS (
+    SELECT id, id FROM groups
+    UNION
+    SELECT closure.group_id, group_refs.child_group_id
+    FROM closure
+    JOIN group_refs ON group_refs.parent_group_id = closure.member_group_id
+)
+SELECT group_id, member_group_id FROM closure;
+
 CREATE TABLE IF NOT EXISTS group_items (
     group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     item_id  BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -507,10 +528,13 @@ CREATE TABLE IF NOT EXISTS group_agent_groups (
 -- each linked inventory agent group. The view keeps Graft live when an agent
 -- group changes on the Agents page.
 CREATE VIEW IF NOT EXISTS group_effective_agents AS
-SELECT group_id, agent_id FROM group_agents
+SELECT closure.group_id, ga.agent_id
+FROM group_closure closure
+JOIN group_agents ga ON ga.group_id = closure.member_group_id
 UNION
-SELECT gag.group_id, aga.agent_id
-FROM group_agent_groups gag
+SELECT closure.group_id, aga.agent_id
+FROM group_closure closure
+JOIN group_agent_groups gag ON gag.group_id = closure.member_group_id
 JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id;
 
 CREATE TABLE IF NOT EXISTS assets (
@@ -617,11 +641,23 @@ CREATE TABLE IF NOT EXISTS graft_order (
 -- plus every credential currently inside each linked credential group. The
 -- view keeps access groups live when a credential group changes.
 CREATE VIEW IF NOT EXISTS group_effective_items AS
-SELECT group_id, item_id FROM group_items
+SELECT closure.group_id, gi.item_id
+FROM group_closure closure
+JOIN group_items gi ON gi.group_id = closure.member_group_id
 UNION
-SELECT gcg.group_id, cgi.item_id
-FROM group_credential_groups gcg
-JOIN credential_group_items cgi ON cgi.credential_group_id = gcg.credential_group_id;
+SELECT closure.group_id, cgi.item_id
+FROM group_closure closure
+JOIN group_credential_groups gcg ON gcg.group_id = closure.member_group_id
+JOIN credential_group_items cgi ON cgi.credential_group_id = gcg.credential_group_id
+UNION
+SELECT base.group_id, sibling.item_id
+FROM (
+    SELECT closure.group_id, gi.item_id
+    FROM group_closure closure
+    JOIN group_items gi ON gi.group_id = closure.member_group_id
+) base
+JOIN credential_group_items own ON own.item_id = base.item_id
+JOIN credential_group_items sibling ON sibling.credential_group_id = own.credential_group_id;
 
 CREATE TABLE IF NOT EXISTS credential_assets (
     item_id  BLOB NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -783,15 +819,22 @@ CREATE INDEX IF NOT EXISTS grants_agent ON grants(agent_id);
 const GROUP_EFFECTIVE_ITEMS_VIEW: &str = r#"
 DROP VIEW IF EXISTS group_effective_items;
 CREATE VIEW group_effective_items AS
-SELECT group_id, item_id FROM group_items
+SELECT closure.group_id, gi.item_id
+FROM group_closure closure
+JOIN group_items gi ON gi.group_id = closure.member_group_id
 UNION
-SELECT gcg.group_id, cgi.item_id
-FROM group_credential_groups gcg
+SELECT closure.group_id, cgi.item_id
+FROM group_closure closure
+JOIN group_credential_groups gcg ON gcg.group_id = closure.member_group_id
 JOIN credential_group_items cgi ON cgi.credential_group_id = gcg.credential_group_id
 UNION
-SELECT gi.group_id, sibling.item_id
-FROM group_items gi
-JOIN credential_group_items own ON own.item_id = gi.item_id
+SELECT base.group_id, sibling.item_id
+FROM (
+    SELECT closure.group_id, gi.item_id
+    FROM group_closure closure
+    JOIN group_items gi ON gi.group_id = closure.member_group_id
+) base
+JOIN credential_group_items own ON own.item_id = base.item_id
 JOIN credential_group_items sibling ON sibling.credential_group_id = own.credential_group_id;
 "#;
 
@@ -805,10 +848,13 @@ fn refresh_group_effective_items_view(conn: &Connection) -> Result<(), rusqlite:
 const GROUP_EFFECTIVE_AGENTS_VIEW: &str = r#"
 DROP VIEW IF EXISTS group_effective_agents;
 CREATE VIEW group_effective_agents AS
-SELECT group_id, agent_id FROM group_agents
+SELECT closure.group_id, ga.agent_id
+FROM group_closure closure
+JOIN group_agents ga ON ga.group_id = closure.member_group_id
 UNION
-SELECT gag.group_id, aga.agent_id
-FROM group_agent_groups gag
+SELECT closure.group_id, aga.agent_id
+FROM group_closure closure
+JOIN group_agent_groups gag ON gag.group_id = closure.member_group_id
 JOIN agent_group_agents aga ON aga.agent_group_id = gag.agent_group_id;
 "#;
 
@@ -3242,18 +3288,22 @@ impl Store {
                  JOIN group_effective_agents ga ON ga.group_id = g.id AND ga.agent_id = ?1
                  JOIN group_effective_items gi ON gi.group_id = g.id AND gi.item_id = ?2
                  WHERE EXISTS (
-                     SELECT 1 FROM group_assets ga2
-                     WHERE ga2.group_id = g.id AND ga2.asset_id = ?3
+                     SELECT 1 FROM group_closure gc
+                     JOIN group_assets ga2 ON ga2.group_id = gc.member_group_id
+                     WHERE gc.group_id = g.id AND ga2.asset_id = ?3
                      UNION ALL
-                     SELECT 1 FROM group_asset_groups gag
+                     SELECT 1 FROM group_closure gc
+                     JOIN group_asset_groups gag ON gag.group_id = gc.member_group_id
                      JOIN asset_group_assets aga ON aga.asset_group_id = gag.asset_group_id
-                     WHERE gag.group_id = g.id AND aga.asset_id = ?3
+                     WHERE gc.group_id = g.id AND aga.asset_id = ?3
                  )
                  AND (
                      ?4 = 1
                      OR EXISTS (
                          SELECT 1 FROM graft_scopes gs
-                         WHERE gs.group_id = g.id AND gs.item_id = ?2
+                         WHERE gs.group_id IN (
+                             SELECT member_group_id FROM group_closure WHERE group_id = g.id
+                         ) AND gs.item_id = ?2
                            AND (
                                (gs.target_kind = 'asset' AND gs.target_id = ?3)
                                OR (
@@ -3267,7 +3317,9 @@ impl Store {
                      )
                      OR EXISTS (
                          SELECT 1 FROM graft_agent_scopes gas
-                         WHERE gas.group_id = g.id AND gas.item_id = ?2 AND gas.agent_id = ?1
+                         WHERE gas.group_id IN (
+                             SELECT member_group_id FROM group_closure WHERE group_id = g.id
+                         ) AND gas.item_id = ?2 AND gas.agent_id = ?1
                            AND (
                                (gas.target_kind = 'asset' AND gas.target_id = ?3)
                                OR (
@@ -3283,7 +3335,9 @@ impl Store {
                          SELECT 1 FROM graft_agent_group_scopes gags
                          JOIN agent_group_agents aga
                            ON aga.agent_group_id = gags.agent_group_id AND aga.agent_id = ?1
-                         WHERE gags.group_id = g.id AND gags.item_id = ?2
+                         WHERE gags.group_id IN (
+                             SELECT member_group_id FROM group_closure WHERE group_id = g.id
+                         ) AND gags.item_id = ?2
                            AND (
                                (gags.target_kind = 'asset' AND gags.target_id = ?3)
                                OR (
@@ -3514,9 +3568,12 @@ impl Store {
     }
 
     pub fn group_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT asset_id FROM group_assets WHERE group_id = ?1 ORDER BY asset_id")?;
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT ga.asset_id
+             FROM group_closure closure
+             JOIN group_assets ga ON ga.group_id = closure.member_group_id
+             WHERE closure.group_id = ?1 ORDER BY ga.asset_id",
+        )?;
         let rows = statement.query_map(params![id], |row| row.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
@@ -3524,8 +3581,10 @@ impl Store {
 
     pub fn group_asset_group_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT asset_group_id FROM group_asset_groups WHERE group_id = ?1
-             ORDER BY asset_group_id",
+            "SELECT DISTINCT gag.asset_group_id
+             FROM group_closure closure
+             JOIN group_asset_groups gag ON gag.group_id = closure.member_group_id
+             WHERE closure.group_id = ?1 ORDER BY gag.asset_group_id",
         )?;
         let rows = statement.query_map(params![id], |row| row.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -4407,6 +4466,7 @@ impl Store {
                 agent_ids: self.group_agent_ids(&id)?,
                 direct_agent_ids: self.group_direct_agent_ids(&id)?,
                 agent_group_ids: self.group_agent_group_ids(&id)?,
+                group_ref_ids: self.group_ref_ids(&id)?,
                 asset_ids: self.group_asset_ids(&id)?,
                 asset_group_ids: self.group_asset_group_ids(&id)?,
                 id,
@@ -4449,6 +4509,7 @@ impl Store {
             agent_ids: self.group_agent_ids(&id)?,
             direct_agent_ids: self.group_direct_agent_ids(&id)?,
             agent_group_ids: self.group_agent_group_ids(&id)?,
+            group_ref_ids: self.group_ref_ids(&id)?,
             asset_ids: self.group_asset_ids(&id)?,
             asset_group_ids: self.group_asset_group_ids(&id)?,
             id,
@@ -4985,6 +5046,66 @@ impl Store {
             ids.push(row?);
         }
         Ok(ids)
+    }
+
+    pub fn group_ref_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT child_group_id FROM group_refs WHERE parent_group_id = ?1
+             ORDER BY child_group_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    pub fn add_group_ref(
+        &self,
+        parent_group_id: &str,
+        child_group_id: &str,
+    ) -> Result<(), StoreError> {
+        self.get_group(parent_group_id)?;
+        self.get_group(child_group_id)?;
+        if parent_group_id == child_group_id {
+            return Err(StoreError::Conflict);
+        }
+        let cycle: Option<i64> = self
+            .conn
+            .query_row(
+                "WITH RECURSIVE reach(id) AS (
+                    SELECT child_group_id FROM group_refs WHERE parent_group_id = ?1
+                    UNION
+                    SELECT group_refs.child_group_id
+                    FROM group_refs JOIN reach ON group_refs.parent_group_id = reach.id
+                 )
+                 SELECT 1 FROM reach WHERE id = ?2 LIMIT 1",
+                params![child_group_id, parent_group_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if cycle.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO group_refs (parent_group_id, child_group_id, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![parent_group_id, child_group_id, now_rfc3339()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_group_ref(
+        &self,
+        parent_group_id: &str,
+        child_group_id: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM group_refs WHERE parent_group_id = ?1 AND child_group_id = ?2",
+            params![parent_group_id, child_group_id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Set or replace one agent/item policy. The mode is duplicated in the
@@ -6248,6 +6369,84 @@ mod tests {
             store
                 .access_asset_allows(&second.id, &item, &asset.id)
                 .expect("non-member after global")
+        );
+    }
+
+    #[test]
+    fn nested_policy_reference_flows_members_and_targets() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let asset = store
+            .create_asset("nested", AssetKind::Host, "nested.example", 22, None)
+            .expect("asset");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("nested-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let child = store
+            .create_group(
+                "Child policy",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                &[],
+                std::slice::from_ref(&agent.id),
+                std::slice::from_ref(&asset.id),
+                &[],
+            )
+            .expect("child");
+        let parent = store
+            .create_group(
+                "Parent policy",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .expect("parent");
+        store
+            .add_group_ref(&parent.id, &child.id)
+            .expect("nested reference");
+        store
+            .add_graft_scope(&child.id, &item, "asset", &asset.id, None, None)
+            .expect("child scope");
+        let loaded = store.get_group(&parent.id).expect("parent");
+        assert_eq!(loaded.group_ref_ids, vec![child.id.clone()]);
+        assert_eq!(
+            loaded.item_ids,
+            vec![
+                item.0
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ]
+        );
+        assert_eq!(loaded.agent_ids, vec![agent.id.clone()]);
+        assert_eq!(loaded.asset_ids, vec![asset.id.clone()]);
+        assert!(
+            store
+                .access_asset_allows(&agent.id, &item, &asset.id)
+                .expect("nested access")
+        );
+        assert!(store.add_group_ref(&child.id, &parent.id).is_err());
+        assert!(
+            store
+                .remove_group_ref(&parent.id, &child.id)
+                .expect("remove reference")
+        );
+        assert!(
+            store
+                .get_group(&parent.id)
+                .expect("parent after remove")
+                .item_ids
+                .is_empty()
         );
     }
 

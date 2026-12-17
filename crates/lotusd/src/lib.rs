@@ -582,6 +582,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/groups/{id}/unlink", post(unlink_group_member))
         .route("/api/groups/{id}/scopes", post(add_graft_scope))
         .route("/api/groups/{id}/layout", post(set_group_layout))
+        .route("/api/groups/{id}/refs", post(add_group_ref))
+        .route("/api/groups/{id}/refs/delete", post(remove_group_ref))
         .route("/api/layouts", get(list_graft_layouts))
         .route("/api/groups/{id}/apply", post(apply_group))
         .route("/api/groups/{id}/season", post(set_group_season))
@@ -2485,6 +2487,11 @@ struct GroupLayoutRequest {
 }
 
 #[derive(Deserialize)]
+struct GroupRefRequest {
+    child_group_id: String,
+}
+
+#[derive(Deserialize)]
 struct GroupRequest {
     name: String,
     #[serde(default)]
@@ -4008,6 +4015,57 @@ async fn set_group_layout(
         Some(format!("group:{}:nodes:{}", id, request.entries.len())),
     )?;
     Ok(Json(json!({"saved": true})).into_response())
+}
+
+async fn add_group_ref(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<GroupRefRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .add_group_ref(&id, &request.child_group_id)
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "group.ref",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("group:{id}:child:{}", request.child_group_id)),
+    )?;
+    Ok(Json(json!({"added": true})).into_response())
+}
+
+async fn remove_group_ref(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<GroupRefRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let removed = inner
+        .store
+        .remove_group_ref(&id, &request.child_group_id)
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "group.ref",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!(
+            "group:{id}:remove-child:{}",
+            request.child_group_id
+        )),
+    )?;
+    Ok(Json(json!({"removed": removed})).into_response())
 }
 
 async fn create_group(

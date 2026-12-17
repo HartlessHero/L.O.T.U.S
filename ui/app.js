@@ -3706,7 +3706,14 @@ function renderGraftInventory() {
     .map((item) => graftInventoryChip("credential", item.id, item.name || item.id, itemTypeLabel(item.type)));
   const agentGroups = state.agentGroups
     .map((group) => graftInventoryChip("agentgroup", group.id, group.name, plural(group.agent_ids.length, "agent", "agents")));
+  const selectedGroupId = state.selectedEnvironment?.kind === "group" ? state.selectedEnvironment.id : null;
+  const policies = state.groups
+    .filter((group) => group.id !== selectedGroupId)
+    .map((group) => graftInventoryChip("graft", group.id, group.name, plural(group.agent_ids.length + group.item_ids.length, "member", "members")));
   host.append(
+    graftInventoryBox("Policies", "group", [
+      { title: "Other policies", entries: policies, kind: "graft" },
+    ]),
     graftInventoryBox("Agents", "agent", [
       { title: "Agent groups", entries: agentGroups, kind: "agentgroup" },
       { title: "Agents", entries: agents, kind: "agent" },
@@ -3901,6 +3908,29 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId, t
 
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
   try {
+    if (kind === "graft") {
+      const rootId = graftPolicyRootId(parentKind, parentId, targetLi);
+      if (!rootId) {
+        message("Could not find a policy for that placement.", "error");
+        return;
+      }
+      if (rootId === id) {
+        message("A policy cannot contain itself.", "error");
+        return;
+      }
+      await api(`/api/groups/${rootId}/refs`, {
+        method: "POST",
+        body: JSON.stringify({ child_group_id: id }),
+      });
+      try {
+        await api(`/api/groups/${rootId}/apply`, { method: "POST" });
+      } catch {
+        // The reference is saved; applying can wait for the next save.
+      }
+      await loadManagement();
+      message(`${groupById(id)?.name || "Policy"} added as a branch of ${groupById(rootId)?.name || "the policy"}.`);
+      return;
+    }
     if (["agents", "assets", "credentials"].includes(parentKind)) {
       const prefix = `${parentKind}:`;
       const branchGroupId = parentId.startsWith("group:")
@@ -4579,6 +4609,16 @@ async function removeFromGraftPolicy(li, kind, id, title) {
     message(`${title} removed from this Graft layout. The group itself is unchanged.`);
     return;
   }
+  if (kind === "groupref") {
+    await api(`/api/groups/${group.id}/refs/delete`, {
+      method: "POST",
+      body: JSON.stringify({ child_group_id: id }),
+    });
+    await api(`/api/groups/${group.id}/apply`, { method: "POST" }).catch(() => {});
+    await loadManagement();
+    message(`${title} removed as a branch of ${group.name}. The policy itself is unchanged.`);
+    return;
+  }
   if (!graftDirectMembership(group, kind, id)) {
     message(`${title} comes from a group reference. Remove that group from this policy instead.`, "error");
     return;
@@ -4713,7 +4753,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     down.addEventListener("click", (event) => moveFocusNode(event, li, 1));
     tools.append(up, down);
   }
-  const inventoryKinds = ["group", "agentgroup", "agent", "credential", "credentialgroup", "asset", "assetgroup"];
+  const inventoryKinds = ["group", "groupref", "agentgroup", "agent", "credential", "credentialgroup", "asset", "assetgroup"];
   if (!renderingGraft && inventoryKinds.includes(kind)) {
     const remove = focusToolButton(
       "delete-inventory-item",
@@ -4961,6 +5001,31 @@ function focusGroupItem(group) {
     { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock },
   );
   const children = focusList(`focus:group:${group.id}`);
+  const referenced = (group.group_ref_ids || []).map((id) => groupById(id)).filter(Boolean);
+  if (referenced.length) {
+    const policiesBranch = focusNode(
+      "policies",
+      `policies:${group.id}`,
+      "Policies",
+      plural(referenced.length, "referenced policy", "referenced policies"),
+      "",
+      { movable: false, selectKind: "group", selectId: group.id },
+    );
+    const inner = focusList(`focus:group:${group.id}:policies`);
+    for (const child of referenced) {
+      const childNode = focusNode(
+        "groupref",
+        child.id,
+        child.name,
+        "referenced policy",
+        "policy",
+        { movable: false, selectKind: "group", selectId: child.id },
+      );
+      inner.append(childNode.li);
+    }
+    attachFocusChildren(policiesBranch.li, policiesBranch.node, inner);
+    children.append(policiesBranch.li);
+  }
   if (agents.length) {
     const agentsBranch = focusNode(
       "agents",
@@ -5481,6 +5546,32 @@ function focusEnvironmentGroupAll(group) {
     { badgeClass: group.can_unlock ? "lock" : "", unlockIcon: group.can_unlock, policyRoot: true },
   );
   const children = focusList(`focus:environment:group:${group.id}`);
+  const referencedGroups = (group.group_ref_ids || [])
+    .map((id) => groupById(id))
+    .filter(Boolean);
+  if (referencedGroups.length) {
+    const branch = focusNode(
+      "policies",
+      `group:${group.id}:policies`,
+      "Policies",
+      plural(referencedGroups.length, "referenced policy", "referenced policies"),
+      "",
+      { movable: false, selectKind: "group", selectId: group.id },
+    );
+    const list = focusList(`focus:environment:group:${group.id}:policies`);
+    for (const child of referencedGroups) {
+      list.append(focusNode(
+        "groupref",
+        child.id,
+        child.name,
+        "referenced policy",
+        "policy",
+        { movable: false, selectKind: "group", selectId: child.id },
+      ).li);
+    }
+    attachFocusChildren(branch.li, branch.node, list);
+    children.append(branch.li);
+  }
   const linkedAgentGroups = (group.agent_group_ids || [])
     .map((id) => agentGroupById(id))
     .filter(Boolean);
@@ -5787,7 +5878,7 @@ function renderEnvironmentFocus() {
       button.remove();
       continue;
     }
-    if (li.dataset.kind !== "group" && !graftDirectMembership(group, li.dataset.kind, li.dataset.nodeId)) {
+    if (!["group", "groupref"].includes(li.dataset.kind) && !graftDirectMembership(group, li.dataset.kind, li.dataset.nodeId)) {
       button.remove();
     }
   }

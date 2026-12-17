@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.59 — 2026-12-16
+
+- A Graft can reference another Graft as a branch. `group_refs` stores the edge; `group_closure` makes effective agents, credentials, and targets flow through it.
+- Nested references inherit target scopes and apply access for the parent; cycles and self-references are rejected.
+- The Graft inventory has a Policies box. A referenced policy renders under a Policies branch with its own X to remove the branch without deleting either policy.
+
 ## 0.31.58 — 2026-12-16
 
 - Graft target scopes can be agent-group-specific. An asset or asset group nested under an agent group scopes every member of that group; a root target still applies to every agent in the policy.
