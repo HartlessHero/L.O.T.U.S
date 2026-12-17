@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.60 — 2026-12-16
+
+- Removing a nested policy reference now revokes any grant that has no remaining group path, and the response reports the revoked count.
+- The referenced branch X uses that count in its message.
+
 ## 0.31.59 — 2026-12-16
 
 - A Graft can reference another Graft as a branch. `group_refs` stores the edge; `group_closure` makes effective agents, credentials, and targets flow through it.

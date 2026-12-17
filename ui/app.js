@@ -4610,13 +4610,14 @@ async function removeFromGraftPolicy(li, kind, id, title) {
     return;
   }
   if (kind === "groupref") {
-    await api(`/api/groups/${group.id}/refs/delete`, {
+    const result = await api(`/api/groups/${group.id}/refs/delete`, {
       method: "POST",
       body: JSON.stringify({ child_group_id: id }),
     });
     await api(`/api/groups/${group.id}/apply`, { method: "POST" }).catch(() => {});
     await loadManagement();
-    message(`${title} removed as a branch of ${group.name}. The policy itself is unchanged.`);
+    const revoked = Number(result.revoked || 0);
+    message(`${title} removed as a branch of ${group.name}.${revoked ? ` ${revoked} access rule${revoked === 1 ? "" : "s"} revoked.` : ""} The policy itself is unchanged.`);
     return;
   }
   if (!graftDirectMembership(group, kind, id)) {

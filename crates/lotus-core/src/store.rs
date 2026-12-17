@@ -5100,12 +5100,34 @@ impl Store {
         &self,
         parent_group_id: &str,
         child_group_id: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(bool, u32), StoreError> {
+        let parent = self.get_group(parent_group_id)?;
+        let affected_agents = parent.agent_ids;
+        let affected_items: Vec<ItemId> = parent
+            .item_ids
+            .iter()
+            .filter_map(|hex| ItemId::from_hex(hex).ok())
+            .collect();
         let changed = self.conn.execute(
             "DELETE FROM group_refs WHERE parent_group_id = ?1 AND child_group_id = ?2",
             params![parent_group_id, child_group_id],
         )?;
-        Ok(changed > 0)
+        let mut revoked = 0u32;
+        if changed > 0 {
+            for agent_id in &affected_agents {
+                for item in &affected_items {
+                    if self.agent_group_item_allowed(agent_id, item)? {
+                        continue;
+                    }
+                    revoked += self.conn.execute(
+                        "DELETE FROM policies
+                         WHERE agent_id = ?1 AND item_id = ?2 AND mode = 'grant'",
+                        params![agent_id, &item.0[..]],
+                    )? as u32;
+                }
+            }
+        }
+        Ok((changed > 0, revoked))
     }
 
     /// Set or replace one agent/item policy. The mode is duplicated in the
@@ -6436,11 +6458,10 @@ mod tests {
                 .expect("nested access")
         );
         assert!(store.add_group_ref(&child.id, &parent.id).is_err());
-        assert!(
-            store
-                .remove_group_ref(&parent.id, &child.id)
-                .expect("remove reference")
-        );
+        let (removed, _) = store
+            .remove_group_ref(&parent.id, &child.id)
+            .expect("remove reference");
+        assert!(removed);
         assert!(
             store
                 .get_group(&parent.id)

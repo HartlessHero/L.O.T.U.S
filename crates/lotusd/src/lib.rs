@@ -4051,7 +4051,7 @@ async fn remove_group_ref(
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, false)?;
     inner.last_activity = Instant::now();
-    let removed = inner
+    let (removed, revoked) = inner
         .store
         .remove_group_ref(&id, &request.child_group_id)
         .map_err(group_store_error)?;
@@ -4065,7 +4065,7 @@ async fn remove_group_ref(
             request.child_group_id
         )),
     )?;
-    Ok(Json(json!({"removed": removed})).into_response())
+    Ok(Json(json!({"removed": removed, "revoked": revoked})).into_response())
 }
 
 async fn create_group(
