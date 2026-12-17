@@ -2014,6 +2014,18 @@ impl Store {
         Ok(proposals)
     }
 
+    /// Count proposals in one lifecycle state. Status is clear metadata and the
+    /// `proposals_status` index covers the query, so counting never decrypts a
+    /// payload.
+    pub fn count_proposals(&self, status: ProposalStatus) -> Result<u64, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM proposals WHERE status = ?1",
+            params![status.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
     pub fn get_proposal(&self, vault: &VaultKey, id: &str) -> Result<Proposal, StoreError> {
         let row = self
             .conn
@@ -7753,6 +7765,12 @@ mod tests {
                 .expect("other")
                 .is_empty()
         );
+        assert_eq!(
+            store
+                .count_proposals(ProposalStatus::Pending)
+                .expect("count pending"),
+            1
+        );
         let raw: Vec<u8> = store
             .conn
             .query_row(
@@ -7771,6 +7789,18 @@ mod tests {
             .withdraw_proposal(&vault, &proposal.id, &agent.id)
             .expect("withdraw");
         assert_eq!(withdrawn.status, ProposalStatus::Withdrawn);
+        assert_eq!(
+            store
+                .count_proposals(ProposalStatus::Pending)
+                .expect("count pending after withdraw"),
+            0
+        );
+        assert_eq!(
+            store
+                .count_proposals(ProposalStatus::Withdrawn)
+                .expect("count withdrawn"),
+            1
+        );
     }
 
     #[test]

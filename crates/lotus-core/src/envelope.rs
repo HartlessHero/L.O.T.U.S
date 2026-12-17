@@ -30,8 +30,9 @@ pub struct AeadEnvelope {
     pub ciphertext: Vec<u8>,
 }
 
-/// An agent envelope. The KEM fields are parsed and preserved now; the hybrid
-/// operation is implemented with the agent layer.
+/// A reserved hybrid agent envelope. The `v2` format is parsed and preserved
+/// so the parser stays strict and ready; nothing produces it yet and the
+/// current agent unlock path uses `kem::encapsulate` directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridEnvelope {
     pub ephemeral_key: Vec<u8>,

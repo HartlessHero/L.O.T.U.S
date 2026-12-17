@@ -160,7 +160,8 @@ main { max-width: 1440px; margin: 0 auto; padding: 1rem 1.2rem 2rem; }
 .sidebar-collapsed .sidebar { padding: 0.55rem; }
 .sidebar-collapsed .sidebar-head { justify-content: center; }
 .sidebar-collapsed .sidebar-heading,
-.sidebar-collapsed .nav-label { display: none; }
+.sidebar-collapsed .nav-label,
+.sidebar-collapsed .nav-badge { display: none; }
 .sidebar-collapsed .sidebar-nav .tab { justify-content: center; padding-left: 0.35rem; padding-right: 0.35rem; }
 .sidebar-collapsed .sidebar-footer { flex-direction: column; }
 .sidebar-collapsed .sidebar-footer button { width: 100%; }

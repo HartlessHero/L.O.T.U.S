@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.32.2 — 2026-12-17
+
+- CI adds a reproducible-build job: the musl workspace is built twice in isolated target directories and every release binary is compared.
+- The agent TLS listener logs a warning when a connection negotiates a classical key exchange instead of a post-quantum group.
+- The open-proposal count reads the indexed status column instead of decrypting every proposal payload.
+- The collapsed sidebar hides the proposal badge so navigation stays icon-only.
+- The security architecture and build docs describe the implemented ML-KEM-768 group unlock wrap, mark the v2 hybrid envelope as reserved, and match the actual CI jobs.
+
 ## 0.32.1 — 2026-12-17
 
 - The Proposals navigation item shows a live count of open proposals and hides the badge when none are open.

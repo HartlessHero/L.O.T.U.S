@@ -392,7 +392,7 @@ denials raise an alert. Authentication failures return one uniform body and are 
 | INV-9 reviewed crypto | dependency review | `cargo-deny`, `cargo-audit` |
 | INV-10 signer state | open: no stateful signer in v1 | — |
 | INV-11 offline verify | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` | `lotus-verify` bundle test with audit key |
-| INV-12 reproducible release | open: no CI reproducible-build job | — |
+| INV-12 reproducible release | CI `reproducible` job (`scripts/reproducible-build.sh`) | musl target, two isolated builds compared |
 | INV-13 locked serves nothing | `locked_daemon_refuses_item_paths` | integration with a locked daemon |
 | INV-14 restore monotonic | `restore_refuses_an_older_audit_head` | backup/restore drill |
 | INV-15 uniform auth failure | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` | integration |
@@ -401,12 +401,14 @@ denials raise an alert. Authentication failures return one uniform body and are 
 
 Rows marked **open** are known gaps, not passing guarantees.
 
-CI stages, in order: `fmt` → `clippy -D warnings` → unit → integration → `cargo-deny` →
-`cargo-audit` → SBOM. A push also runs four `cargo-fuzz` targets for two minutes each
-(`envelope_parse`, `recovery_phrase`, `audit_event_line`, `signed_agent_requests`); mutation testing
-runs weekly and on demand. Every release: kill -9 during append and during item write, then a
-restore drill (`docs/backup-restore-drill.md`). A reproducible-build job and a signed-release
-process are not yet implemented.
+CI jobs: `test` (`fmt`, `clippy -D warnings`, the workspace test suite), `deny` (`cargo-deny`),
+`audit` (RustSec advisories) and `reproducible` (`scripts/reproducible-build.sh`, building the
+musl target twice in isolated target directories and comparing every binary). A push also runs
+four `cargo-fuzz` targets for two minutes each (`envelope_parse`, `recovery_phrase`,
+`audit_event_line`, `signed_agent_requests`); mutation testing runs weekly and on demand. Every
+release: kill -9 during append and during item write, then a restore drill
+(`docs/backup-restore-drill.md`). Signed releases remain deferred; `scripts/release.sh` writes
+the SBOMs and signs the binaries when a release is cut.
 
 ### Fuzzing and mutation testing
 
@@ -564,7 +566,7 @@ Every v1 invariant has a passing test in CI. INV-10 is the exception and is not 
 stateful signer ships in v1, only the `Signer` trait. The restore drill refuses rollback. The
 release is reproducible and signed, with an SBOM. Signed releases are intentionally deferred
 until the operator says otherwise; this section describes the intended v1 bar, not the current
-0.19.0 build. `lotus-verify` validates an exported bundle
+source build. `lotus-verify` validates an exported bundle
 without the daemon. The threat model has had an external review, and the GUI and agent API have
 had a penetration test. The user guide, agent integration guide and audit verification guide are
 written.

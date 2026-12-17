@@ -1792,6 +1792,18 @@ where
         let inner = self.inner.clone();
         Box::pin(async move {
             let (tls, service) = inner.accept(stream, service).await?;
+            {
+                let connection = tls.get_ref().1;
+                if let Some(group) = connection.negotiated_key_exchange_group() {
+                    let negotiated = format!("{:?}", group.name());
+                    if !negotiated.contains("MLKEM") {
+                        eprintln!(
+                            "agent TLS: post-quantum key exchange not negotiated; peer used {negotiated} ({:?})",
+                            connection.protocol_version()
+                        );
+                    }
+                }
+            }
             let certificate = tls
                 .get_ref()
                 .1
@@ -6101,12 +6113,10 @@ async fn pending_proposal_count(
     if inner.vault.is_none() {
         return Err(api_error(StatusCode::LOCKED, "locked"));
     }
-    let vault = inner.vault.as_ref().expect("checked");
     let pending = inner
         .store
-        .list_proposals(vault, None, Some(ProposalStatus::Pending))
-        .map_err(|error| internal(&error))?
-        .len();
+        .count_proposals(ProposalStatus::Pending)
+        .map_err(|error| internal(&error))?;
     Ok(Json(json!({ "pending": pending })).into_response())
 }
 
@@ -11679,8 +11689,8 @@ mod tests {
             .method(Method::POST)
             .uri("/api/unlock")
             .header(header::HOST, "localhost:8710")
-            .header("x-forwarded-host", "lotus.home:8710")
-            .header(header::ORIGIN, "https://lotus.home:8710")
+            .header("x-forwarded-host", "vault.example:8710")
+            .header(header::ORIGIN, "https://vault.example:8710")
             .header(CSRF_HEADER, &login_csrf)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"passphrase":"whatever"}"#))

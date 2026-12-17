@@ -86,7 +86,7 @@ named test is missing; an open row is a known gap, not a passing guarantee.
 | INV-9 | Only audited crypto libraries are linked; no hand-rolled primitives. | dependency review + `cargo-deny` |
 | INV-10 | A stateful signer persists its counter before releasing a signature and refuses to sign when state is uncertain. | open: no stateful signer in v1 |
 | INV-11 | An exported audit log verifies offline with the audit key derived from the bundle vault, without the running daemon. | `bundle_verifies_offline`, `ten_thousand_events_verify_offline` |
-| INV-12 | Reproducible, signed releases are a goal, not a current guarantee. | open: no CI reproducible-build job |
+| INV-12 | Reproducible, signed releases are a goal, not a current guarantee. | CI `reproducible` job (`scripts/reproducible-build.sh`); signed release deferred |
 | INV-13 | A locked vault serves no secret and holds no key material. | `locked_daemon_refuses_item_paths` |
 | INV-14 | Backup and restore cannot roll back the signing counter or the audit head. | `restore_refuses_an_older_audit_head` |
 | INV-15 | Every authentication failure is logged, rate-limited, and indistinguishable to the caller. | `unlock_failures_are_rate_limited_and_logged_before_first_unlock` |
@@ -118,9 +118,9 @@ audit key ──XChaCha20-Poly1305(AAD=segment||seq)──► audit record
 
 - Transport: TLS 1.3 with `X25519MLKEM768` (RFC 10024). Classical fallback only for clients that
   cannot negotiate it, and the downgrade is logged.
-- Agent delivery: when a secret must reach an agent process, it is encrypted to that agent's
-  ML-KEM-768 public key, hybrid with X25519, HKDF-derived into XChaCha20-Poly1305. A
-  TLS-terminating proxy cannot read it.
+- Agent unlock: a group unlock key is wrapped to each active member's ML-KEM-768 public key —
+  ML-KEM encapsulation, then XChaCha20-Poly1305 under the shared secret. Agents never receive
+  vault secrets; brokered use stays in the daemon and executor.
 - Audit signatures: ML-DSA-65 (FIPS 204). Checkpoints every 1,000 events or 24 hours.
 - Release signing: SLH-DSA (FIPS 205), where size does not matter and hash-only assumptions do.
 - HQC is tracked, not used. The KEM interface takes a suite id so it can be added when the
@@ -136,7 +136,8 @@ v2:hybrid-x25519-mlkem768:<ephemeral pk>:<kem ct>:<nonce>:<ciphertext>
 ```
 
 Parsers reject unknown versions rather than guessing. New suites are additive; old data is
-re-encrypted lazily, item by item, with progress tracked in the audit log.
+re-encrypted lazily, item by item, with progress tracked in the audit log. The `v2` hybrid
+envelope is reserved and parse-only in this release; no stored record uses it yet.
 
 ### What PQC does not fix
 
