@@ -198,7 +198,12 @@ mod tests {
             .split_whitespace()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        bad[23] = "abandon".to_owned();
+        let replacement = if bad[23] == "abandon" {
+            "ability"
+        } else {
+            "abandon"
+        };
+        bad[23] = replacement.to_owned();
         assert!(matches!(
             RecoveryKey::from_phrase(&bad.join(" ")),
             Err(Error::InvalidRecoveryPhrase)
