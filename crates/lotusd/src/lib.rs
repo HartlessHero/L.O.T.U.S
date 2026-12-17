@@ -4140,7 +4140,7 @@ async fn list_graft_layouts(
 ) -> Result<Json<Value>, ApiError> {
     let mut inner = state.lock_inner();
     maybe_autolock(&mut inner);
-    check_session(&inner, &headers, &state, true)?;
+    check_session(&inner, &headers, &state, false)?;
     let entries = inner
         .store
         .list_graft_layouts()
@@ -11718,6 +11718,23 @@ mod tests {
         let no_csrf = add_header(request(Method::POST, "/api/lock", None), "cookie", &cookie);
         let response = app.oneshot(no_csrf).await.expect("csrf");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn layout_list_is_a_read_and_does_not_require_csrf() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let app = router(state);
+        let (cookie, _csrf) = login_tokens(&app).await;
+        let response = app
+            .clone()
+            .oneshot(add_header(
+                request(Method::GET, "/api/layouts", None),
+                "cookie",
+                &cookie,
+            ))
+            .await
+            .expect("layouts");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

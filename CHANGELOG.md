@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.32.3 — 2026-12-17
+
+- The Graft layout list is a read endpoint: a browser GET no longer fails the CSRF/origin check and the "Some data did not load: origin rejected" banner is gone.
+
 ## 0.32.2 — 2026-12-17
 
 - CI adds a reproducible-build job: the musl workspace is built twice in isolated target directories and every release binary is compared.
