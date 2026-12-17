@@ -4,14 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Core cryptography, envelope, storage, policy, and audit for Lotus Bearer"
 
 [dependencies]
 argon2 = "0.6.0"
 base64 = "0.23.1"
 chacha20poly1305 = "0.11.0"
-chrono = "0.4.42"
-chrono-tz = "0.10.4"
 getrandom = "0.4.4"
 hex = "0.4.3"
 hkdf = "0.13.0"
@@ -27,6 +26,7 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
+time-tz = "4.1.1"
 zeroize = "1.9.2"
 
 [lints]

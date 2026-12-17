@@ -26,11 +26,11 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use chrono::{DateTime, Datelike, Days, TimeZone, Utc};
-use chrono_tz::Tz;
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use ipnet::IpNet;
 use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,7 +39,11 @@ use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use std::future::Future;
 use std::pin::Pin;
 use subtle::ConstantTimeEq;
-use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    Duration as TimeDuration, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset,
+    format_description::well_known::Rfc3339,
+};
+use time_tz::{OffsetError, PrimitiveDateTimeExt, ToTimezone, timezones};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::{TcpListener, UnixStream, lookup_host};
@@ -333,8 +337,8 @@ struct Inner {
     seen_nonces: HashMap<String, Instant>,
     canary_alerts: u64,
     tls_bind: Option<SocketAddr>,
-    tls_handle: Option<axum_server::Handle>,
-    gui_network_handle: Option<axum_server::Handle>,
+    tls_handle: Option<axum_server::Handle<std::net::SocketAddr>>,
+    gui_network_handle: Option<axum_server::Handle<std::net::SocketAddr>>,
     backup_running: bool,
 }
 
@@ -1094,7 +1098,8 @@ async fn get_backups(
             .unwrap_or_default()
             .cmp(left["name"].as_str().unwrap_or_default())
     });
-    let next_run = next_backup_run(&config.schedule, Utc::now()).map(|value| value.to_rfc3339());
+    let next_run = next_backup_run(&config.schedule, OffsetDateTime::now_utc())
+        .and_then(|value| value.format(&Rfc3339).ok());
     let disk = backup_target::disk_usage(&inner.data_dir).map(|usage| {
         json!({
             "total_bytes": usage.total_bytes,
@@ -1345,7 +1350,7 @@ fn validate_backup_config(config: &mut BackupConfig) -> Result<(), ApiError> {
             "weekday must be 1 through 7",
         ));
     }
-    if config.schedule.timezone.parse::<Tz>().is_err() {
+    if timezones::get_by_name(&config.schedule.timezone).is_none() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "unknown backup timezone",
@@ -1375,32 +1380,32 @@ fn parse_backup_time(value: &str) -> Result<(u32, u32), ApiError> {
 
 fn next_backup_run(
     schedule: &lotus_core::BackupSchedule,
-    after: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    after: OffsetDateTime,
+) -> Option<OffsetDateTime> {
     if matches!(schedule.frequency, BackupFrequency::Off) {
         return None;
     }
-    let timezone = schedule.timezone.parse::<Tz>().ok()?;
+    let timezone = timezones::get_by_name(&schedule.timezone)?;
     let (hour, minute) = parse_backup_time(&schedule.time).ok()?;
-    let local_after = after.with_timezone(&timezone);
+    let local_after = after.to_timezone(timezone);
     for offset in 0..8 {
-        let date = local_after.date_naive() + Days::new(offset);
+        let date = local_after.date() + TimeDuration::days(offset);
         if matches!(schedule.frequency, BackupFrequency::Weekly)
-            && date.weekday().number_from_monday() != u32::from(schedule.weekday)
+            && date.weekday().number_from_monday() != schedule.weekday
         {
             continue;
         }
-        let Some(naive) = date.and_hms_opt(hour, minute, 0) else {
-            continue;
-        };
-        let Some(local) = timezone
-            .from_local_datetime(&naive)
-            .single()
-            .or_else(|| timezone.from_local_datetime(&naive).earliest())
+        let Ok(time) = Time::from_hms(u8::try_from(hour).ok()?, u8::try_from(minute).ok()?, 0)
         else {
             continue;
         };
-        let utc = local.with_timezone(&Utc);
+        let local = PrimitiveDateTime::new(date, time);
+        let local = match local.assume_timezone(timezone) {
+            Ok(value) => value,
+            Err(OffsetError::Ambiguous(first, _)) => first,
+            Err(OffsetError::Undefined) => continue,
+        };
+        let utc = local.to_offset(UtcOffset::UTC);
         if utc > after {
             return Some(utc);
         }
@@ -1431,13 +1436,12 @@ fn maybe_schedule_backup(state: &AppState) {
     let after = status
         .last_run
         .as_deref()
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc))
-        .unwrap_or_else(|| Utc::now() - Days::new(8));
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+        .unwrap_or_else(|| OffsetDateTime::now_utc() - TimeDuration::days(8));
     let Some(next) = next_backup_run(&config.schedule, after) else {
         return;
     };
-    if Utc::now() < next {
+    if OffsetDateTime::now_utc() < next {
         return;
     }
     let state = state.clone();
@@ -1707,7 +1711,7 @@ async fn update_gui(
 async fn start_network_gui(
     state: &AppState,
     bind: SocketAddr,
-) -> Result<axum_server::Handle, String> {
+) -> Result<axum_server::Handle<SocketAddr>, String> {
     if bind.ip().is_loopback() || bind.ip().is_unspecified() {
         return Err("network GUI requires a concrete, non-loopback address".to_owned());
     }
@@ -1725,6 +1729,7 @@ async fn start_network_gui(
         .map_err(|error| format!("GUI listener: {error}"))?;
     let handle = axum_server::Handle::new();
     let server = axum_server::from_tcp_rustls(listener, tls)
+        .map_err(|error| format!("GUI listener: {error}"))?
         .handle(handle.clone())
         .serve(router(state.clone()).into_make_service_with_connect_info::<SocketAddr>());
     tokio::spawn(async move {
@@ -1806,7 +1811,7 @@ where
 fn client_ca_roots(path: &Path) -> Result<RootCertStore, String> {
     let pem = fs::read(path).map_err(|error| format!("read client CA: {error}"))?;
     let mut roots = RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
+    for certificate in CertificateDer::pem_slice_iter(&pem) {
         let certificate = certificate.map_err(|error| format!("client CA: {error}"))?;
         roots
             .add(certificate)
@@ -1827,12 +1832,11 @@ async fn mtls_config(cert: &Path, key: &Path, ca: &Path) -> Result<RustlsConfig,
         .map_err(|error| format!("client verifier: {error}"))?;
     let cert_pem = fs::read(cert).map_err(|error| format!("read TLS certificate: {error}"))?;
     let key_pem = fs::read(key).map_err(|error| format!("read TLS key: {error}"))?;
-    let certificates: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice())
+    let certificates: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<_, _>>()
         .map_err(|error| format!("TLS certificate: {error}"))?;
-    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
-        .map_err(|error| format!("TLS key: {error}"))?
-        .ok_or_else(|| "TLS key is missing".to_owned())?;
+    let key =
+        PrivateKeyDer::from_pem_slice(&key_pem).map_err(|error| format!("TLS key: {error}"))?;
     let config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(certificates, key)
@@ -1890,7 +1894,8 @@ async fn start_tls_listener(
     } else {
         agent_router(state.clone())
     };
-    let server = axum_server::Server::from_tcp(listener)
+    let server = axum_server::from_tcp(listener)
+        .map_err(|error| internal(&format!("TLS listener: {error}")))?
         .acceptor(acceptor)
         .handle(handle.clone())
         .serve(app.into_make_service());
@@ -9652,8 +9657,7 @@ mod tests {
 
     #[test]
     fn backup_schedule_uses_its_timezone() {
-        use chrono::TimeZone;
-        let after = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let after = OffsetDateTime::parse("2026-12-01T12:00:00Z", &Rfc3339).unwrap();
         let daily = lotus_core::BackupSchedule {
             frequency: BackupFrequency::Daily,
             time: "02:00".into(),
@@ -9661,8 +9665,8 @@ mod tests {
             timezone: "America/Chicago".into(),
         };
         assert_eq!(
-            next_backup_run(&daily, after).expect("daily").to_rfc3339(),
-            "2026-12-02T08:00:00+00:00"
+            next_backup_run(&daily, after).expect("daily"),
+            OffsetDateTime::parse("2026-12-02T08:00:00Z", &Rfc3339).unwrap()
         );
         let weekly = lotus_core::BackupSchedule {
             frequency: BackupFrequency::Weekly,
@@ -9671,10 +9675,8 @@ mod tests {
             timezone: "America/Chicago".into(),
         };
         assert_eq!(
-            next_backup_run(&weekly, after)
-                .expect("weekly")
-                .to_rfc3339(),
-            "2026-12-07T09:00:00+00:00"
+            next_backup_run(&weekly, after).expect("weekly"),
+            OffsetDateTime::parse("2026-12-07T09:00:00Z", &Rfc3339).unwrap()
         );
     }
 

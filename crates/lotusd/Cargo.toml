@@ -4,14 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Lotus Bearer daemon: GUI and agent listeners"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["macros"] }
-axum-server = { version = "0.7.2", features = ["tls-rustls"] }
+axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 base64 = "0.23.1"
-chrono = "0.4.42"
-chrono-tz = "0.10.4"
 getrandom = "0.4.4"
 get_if_addrs = "0.5.3"
 hex = "0.4.3"
@@ -22,7 +21,6 @@ nix = { version = "0.32.0", features = ["mman", "resource", "process", "fs"] }
 rcgen = { version = "0.13.2", features = ["pem", "x509-parser"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "form"] }
 rustls = "0.23"
-rustls-pemfile = "2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -30,6 +28,7 @@ smb2 = "0.44.0"
 ssh-key = { version = "0.7.0", features = ["ed25519"] }
 subtle = "2.6.1"
 time = { version = "0.3.55", features = ["formatting"] }
+time-tz = "4.1.1"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util"] }
 tokio-rustls = "0.26"
 hyper = { version = "1", features = ["http1"] }

@@ -3,14 +3,13 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
 use ipnet::IpNet;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time_tz::{ToTimezone, timezones};
 use url::Url;
 
 use crate::aead;
@@ -306,7 +305,7 @@ pub struct Season {
 }
 
 impl Season {
-    pub fn allows(&self, now: DateTime<Utc>) -> bool {
+    pub fn allows(&self, now: OffsetDateTime) -> bool {
         schedule_allows(
             self.mode,
             self.days,
@@ -320,11 +319,11 @@ impl Season {
     }
 
     pub fn allows_now(&self) -> bool {
-        self.allows(Utc::now())
+        self.allows(OffsetDateTime::now_utc())
     }
 
     pub fn valid_timezone(value: &str) -> bool {
-        value.parse::<Tz>().is_ok()
+        timezones::get_by_name(value).is_some()
     }
 }
 
@@ -344,7 +343,7 @@ pub struct GroupSeason {
 }
 
 impl GroupSeason {
-    pub fn allows(&self, now: DateTime<Utc>) -> bool {
+    pub fn allows(&self, now: OffsetDateTime) -> bool {
         schedule_allows(
             self.mode,
             self.days,
@@ -358,11 +357,11 @@ impl GroupSeason {
     }
 
     pub fn allows_now(&self) -> bool {
-        self.allows(Utc::now())
+        self.allows(OffsetDateTime::now_utc())
     }
 
     pub fn valid_timezone(value: &str) -> bool {
-        value.parse::<Tz>().is_ok()
+        timezones::get_by_name(value).is_some()
     }
 }
 
@@ -375,37 +374,36 @@ fn schedule_allows(
     timezone: &str,
     expires_at: Option<&str>,
     auto_delete_at: Option<&str>,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> bool {
     if let Some(value) = expires_at {
-        let Ok(expires) = DateTime::parse_from_rfc3339(value) else {
+        let Ok(expires) = OffsetDateTime::parse(value, &Rfc3339) else {
             return false;
         };
-        if now >= expires.with_timezone(&Utc) {
+        if now >= expires {
             return false;
         }
     }
     if let Some(value) = auto_delete_at {
-        let Ok(delete_at) = DateTime::parse_from_rfc3339(value) else {
+        let Ok(delete_at) = OffsetDateTime::parse(value, &Rfc3339) else {
             return false;
         };
-        if now >= delete_at.with_timezone(&Utc) {
+        if now >= delete_at {
             return false;
         }
     }
     if mode == SeasonMode::Always {
         return true;
     }
-    let Ok(tz) = timezone.parse::<Tz>() else {
+    let Some(tz) = timezones::get_by_name(timezone) else {
         return false;
     };
-    let local = now.with_timezone(&tz);
-    let weekday = local.format("%u").to_string().parse::<u8>().unwrap_or(0);
-    if weekday == 0 || days & (1 << (weekday - 1)) == 0 {
+    let local = now.to_timezone(tz);
+    let weekday = local.weekday().number_from_monday();
+    if days & (1 << (weekday - 1)) == 0 {
         return false;
     }
-    let minute = local.format("%H").to_string().parse::<u32>().unwrap_or(0) * 60
-        + local.format("%M").to_string().parse::<u32>().unwrap_or(0);
+    let minute = u32::from(local.hour()) * 60 + u32::from(local.minute());
     if start_minute <= end_minute {
         minute >= start_minute && minute <= end_minute
     } else {
@@ -2334,7 +2332,8 @@ impl Store {
         }
         let id = random_id_hex()?;
         let now = now_rfc3339()?;
-        let expires_at = (Utc::now() + chrono::Duration::seconds(ttl_seconds)).to_rfc3339();
+        let expires_at =
+            format_rfc3339(OffsetDateTime::now_utc() + time::Duration::seconds(ttl_seconds))?;
         self.conn.execute(
             "INSERT INTO agent_enrollments
              (id, name, public_key, kem_public_key, nonce, code, csr_pem, status, agent_id, created_at, expires_at, decided_at)
@@ -8006,7 +8005,6 @@ mod tests {
 
     #[test]
     fn season_window_uses_its_timezone_and_days() {
-        use chrono::TimeZone;
         let season = Season {
             agent_id: "agent".into(),
             mode: SeasonMode::Window,
@@ -8018,22 +8016,13 @@ mod tests {
             auto_delete_at: None,
             updated_at: "2026-12-14T00:00:00Z".into(),
         };
-        let monday_10 = chrono_tz::America::New_York
-            .with_ymd_and_hms(2026, 12, 14, 10, 0, 0)
-            .unwrap()
-            .with_timezone(&Utc);
-        let monday_18 = chrono_tz::America::New_York
-            .with_ymd_and_hms(2026, 12, 14, 18, 0, 0)
-            .unwrap()
-            .with_timezone(&Utc);
-        let sunday_10 = chrono_tz::America::New_York
-            .with_ymd_and_hms(2026, 12, 20, 10, 0, 0)
-            .unwrap()
-            .with_timezone(&Utc);
+        let monday_10 = OffsetDateTime::parse("2026-12-14T15:00:00Z", &Rfc3339).unwrap();
+        let monday_18 = OffsetDateTime::parse("2026-12-14T23:00:00Z", &Rfc3339).unwrap();
+        let sunday_10 = OffsetDateTime::parse("2026-12-20T15:00:00Z", &Rfc3339).unwrap();
         assert!(season.allows(monday_10));
         assert!(!season.allows(monday_18));
         assert!(!season.allows(sunday_10));
-        assert!(!season.allows(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap()));
+        assert!(!season.allows(OffsetDateTime::parse("2027-01-01T00:00:00Z", &Rfc3339).unwrap()));
     }
 
     #[test]
