@@ -27,6 +27,7 @@ const state = {
   selectedEnvironment: null,
   selectedAgentTree: null,
   selectedAsset: null,
+  graftLayouts: {},
   expandedGraftGroups: new Set(),
   pendingGraftMember: null,
   status: null,
@@ -58,6 +59,9 @@ const ENV_FOCUS_INDENT_KEY = "lotus.environment.indent.v1";
 let envFocusIndent = loadEnvFocusIndent();
 const ENV_FOCUS_PARENT_KEY = "lotus.environment.parent.v1";
 let envFocusParents = loadEnvFocusParents();
+let graftLayoutGroup = null;
+let graftLayoutsLoaded = false;
+let graftLayoutSaveTimer = null;
 let graftUndoStack = [];
 let graftRedoStack = [];
 let envFocusDragging = null;
@@ -130,6 +134,48 @@ function saveEnvFocusParents() {
   } catch {
     // Storage can be disabled; hierarchy still works for this session.
   }
+  queueGraftLayoutSave();
+}
+
+function graftLayoutPayload() {
+  return Object.entries(envFocusParents).map(([key, parentKey], position) => {
+    const separator = key.indexOf(":");
+    const parentSeparator = parentKey.indexOf(":");
+    return {
+      node_kind: key.slice(0, separator),
+      node_id: key.slice(separator + 1),
+      parent_kind: parentKey.slice(0, parentSeparator),
+      parent_id: parentKey.slice(parentSeparator + 1),
+      position,
+    };
+  });
+}
+
+function applyGraftLayout(groupId) {
+  if (!groupId || graftLayoutGroup === groupId) return;
+  if (!graftLayoutsLoaded) return;
+  graftLayoutGroup = groupId;
+  envFocusParents = {};
+  for (const entry of state.graftLayouts?.[groupId] || []) {
+    envFocusParents[focusNodeKey(entry.node_kind, entry.node_id)] =
+      focusNodeKey(entry.parent_kind, entry.parent_id);
+  }
+}
+
+function queueGraftLayoutSave() {
+  const groupId = state.selectedEnvironment?.kind === "group"
+    ? state.selectedEnvironment.id
+    : graftLayoutGroup;
+  if (!groupId) return;
+  const entries = graftLayoutPayload();
+  state.graftLayouts[groupId] = entries;
+  clearTimeout(graftLayoutSaveTimer);
+  graftLayoutSaveTimer = setTimeout(() => {
+    api(`/api/groups/${groupId}/layout`, {
+      method: "POST",
+      body: JSON.stringify({ entries }),
+    }).catch((error) => message(error.message, "error"));
+  }, 250);
 }
 
 function snapshotFocusParents() {
@@ -897,7 +943,10 @@ function renderItems() {
 }
 
 async function loadManagement() {
-  const [agents, policies, grants, groups, agentGroups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals] =
+  const layoutRequest = graftLayoutsLoaded
+    ? Promise.resolve({ layouts: state.graftLayouts })
+    : api("/api/layouts");
+  const [agents, policies, grants, groups, agentGroups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals, layouts] =
     await Promise.all([
       api("/api/agents"),
       api("/api/policies"),
@@ -913,6 +962,7 @@ async function loadManagement() {
       api("/api/credential-groups"),
       api("/api/items"),
       api("/api/proposals"),
+      layoutRequest,
     ]);
   state.agents = agents.agents || [];
   state.policies = policies.policies || [];
@@ -928,6 +978,10 @@ async function loadManagement() {
   state.credentialGroups = credentialGroups.credential_groups || [];
   state.items = items.items || [];
   state.proposals = proposals.proposals || [];
+  if (!graftLayoutsLoaded) {
+    state.graftLayouts = layouts.layouts || {};
+    graftLayoutsLoaded = true;
+  }
   renderAgents();
   renderProposals();
   renderPolicies();
@@ -5689,6 +5743,11 @@ function renderEnvironmentFocus() {
   if (!validForLens) {
     state.selectedEnvironment = environmentSelectionForLens(environmentLens);
   }
+
+  const selectedGroupId = state.selectedEnvironment?.kind === "group"
+    ? state.selectedEnvironment.id
+    : null;
+  if (selectedGroupId) applyGraftLayout(selectedGroupId);
 
   const lensRoot = environmentLensRoot();
   const top = focusList(lensRoot.scope);

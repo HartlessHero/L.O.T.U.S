@@ -92,6 +92,29 @@ pub struct Group {
     pub updated_at: String,
 }
 
+/// One visual placement inside a Graft. The layout is presentation only; the
+/// policy is still derived from the group reference tables.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupLayoutEntry {
+    pub group_id: String,
+    pub node_kind: String,
+    pub node_id: String,
+    pub parent_kind: String,
+    pub parent_id: String,
+    #[serde(default)]
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupLayoutInput {
+    pub node_kind: String,
+    pub node_id: String,
+    pub parent_kind: String,
+    pub parent_id: String,
+    #[serde(default)]
+    pub position: i64,
+}
+
 /// An inventory folder of agents, owned by the Agents page. A Graft references
 /// one or more agent groups; membership changes here flow to every Graft.
 #[derive(Debug, Clone, Serialize)]
@@ -558,6 +581,18 @@ CREATE TABLE IF NOT EXISTS graft_agent_scopes (
     target_id   TEXT NOT NULL,
     created_at  TEXT NOT NULL,
     PRIMARY KEY(group_id, item_id, agent_id, target_kind, target_id)
+) STRICT;
+
+-- Visual tree placement for one Graft. Presentation only.
+CREATE TABLE IF NOT EXISTS graft_layout (
+    group_id    TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    node_kind   TEXT NOT NULL,
+    node_id     TEXT NOT NULL,
+    parent_kind TEXT NOT NULL,
+    parent_id   TEXT NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY(group_id, node_kind, node_id)
 ) STRICT;
 
 -- Effective credential membership for an access group: direct credentials
@@ -4346,6 +4381,83 @@ impl Store {
         })
     }
 
+    pub fn list_graft_layouts(&self) -> Result<Vec<GroupLayoutEntry>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT group_id, node_kind, node_id, parent_kind, parent_id, position
+             FROM graft_layout ORDER BY group_id, position, node_kind, node_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(GroupLayoutEntry {
+                group_id: row.get(0)?,
+                node_kind: row.get(1)?,
+                node_id: row.get(2)?,
+                parent_kind: row.get(3)?,
+                parent_id: row.get(4)?,
+                position: row.get(5)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    pub fn get_graft_layout(&self, group_id: &str) -> Result<Vec<GroupLayoutEntry>, StoreError> {
+        self.get_group(group_id)?;
+        let mut statement = self.conn.prepare(
+            "SELECT group_id, node_kind, node_id, parent_kind, parent_id, position
+             FROM graft_layout WHERE group_id = ?1 ORDER BY position, node_kind, node_id",
+        )?;
+        let rows = statement.query_map(params![group_id], |row| {
+            Ok(GroupLayoutEntry {
+                group_id: row.get(0)?,
+                node_kind: row.get(1)?,
+                node_id: row.get(2)?,
+                parent_kind: row.get(3)?,
+                parent_id: row.get(4)?,
+                position: row.get(5)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    pub fn set_graft_layout(
+        &self,
+        group_id: &str,
+        entries: &[GroupLayoutInput],
+    ) -> Result<(), StoreError> {
+        self.get_group(group_id)?;
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
+            "DELETE FROM graft_layout WHERE group_id = ?1",
+            params![group_id],
+        )?;
+        let now = now_rfc3339()?;
+        for entry in entries {
+            transaction.execute(
+                "INSERT OR REPLACE INTO graft_layout
+                 (group_id, node_kind, node_id, parent_kind, parent_id, position, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    group_id,
+                    entry.node_kind,
+                    entry.node_id,
+                    entry.parent_kind,
+                    entry.parent_id,
+                    entry.position,
+                    now
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn delete_group(&self, id: &str) -> Result<(), StoreError> {
         let group = self.get_group(id)?;
         let agent_ids = group.agent_ids.clone();
@@ -5909,6 +6021,48 @@ mod tests {
             store
                 .access_asset_allows(&second.id, &item, &asset.id)
                 .expect("second agent after global scope")
+        );
+    }
+
+    #[test]
+    fn graft_layout_round_trips() {
+        let (store, _vault) = initialized();
+        let group = store
+            .create_group(
+                "Layout policy",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .expect("group");
+        let entries = vec![GroupLayoutInput {
+            node_kind: "credential".into(),
+            node_id: "0123456789abcdef0123456789abcdef".into(),
+            parent_kind: "agent".into(),
+            parent_id: "agent-one".into(),
+            position: 0,
+        }];
+        store
+            .set_graft_layout(&group.id, &entries)
+            .expect("save layout");
+        let stored = store.get_graft_layout(&group.id).expect("load layout");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].node_kind, "credential");
+        assert_eq!(stored[0].parent_id, "agent-one");
+        assert_eq!(store.list_graft_layouts().expect("all layouts").len(), 1);
+        store
+            .set_graft_layout(&group.id, &[])
+            .expect("clear layout");
+        assert!(
+            store
+                .get_graft_layout(&group.id)
+                .expect("empty layout")
+                .is_empty()
         );
     }
 

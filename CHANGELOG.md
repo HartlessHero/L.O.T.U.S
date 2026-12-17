@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.55 — 2026-12-16
+
+- Graft layout is stored per policy in `graft_layout`; switching policies restores that tree.
+- `GET /api/layouts` loads every saved layout and `POST /api/groups/{id}/layout` replaces one policy's layout.
+- The browser-local parent map remains the fallback and the undo source; the vault layout wins once loaded.
+
 ## 0.31.54 — 2026-12-16
 
 - Graft target scopes can be agent-specific. An asset or asset group nested under an agent scopes only that agent; the same target at the policy root applies to every agent.

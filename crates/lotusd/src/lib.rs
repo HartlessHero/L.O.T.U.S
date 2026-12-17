@@ -49,11 +49,11 @@ use tower::ServiceExt;
 use lotus_core::{
     ActorType, AgentAccessMode, AgentAuthProof, AgentKey, AgentStatus, AgentUnlockMode, AssetKind,
     AuditLog, BackupConfig, BackupFrequency, BackupStatus, Decision, EventInput, FormLogin, Grant,
-    GrantMode, GrantStatus, GroupAccessMode, GroupSeason, ItemId, ItemPayload, ItemType, KdfParams,
-    ProposalStatus, ProxyAuth, ProxyPolicy, Season, SeasonMode, SignedAgentRequest,
-    SignedCertificateRequest, SignedExecRequest, SignedProposalRequest, SignedProxyRequest,
-    SignedSnmpRequest, SnmpOperation, Store, StoreError, Surface, UseMode, VaultKey, create_bundle,
-    verify_agent_signature, verify_bundle_with_key,
+    GrantMode, GrantStatus, GroupAccessMode, GroupLayoutInput, GroupSeason, ItemId, ItemPayload,
+    ItemType, KdfParams, ProposalStatus, ProxyAuth, ProxyPolicy, Season, SeasonMode,
+    SignedAgentRequest, SignedCertificateRequest, SignedExecRequest, SignedProposalRequest,
+    SignedProxyRequest, SignedSnmpRequest, SnmpOperation, Store, StoreError, Surface, UseMode,
+    VaultKey, create_bundle, verify_agent_signature, verify_bundle_with_key,
 };
 
 const CSRF_HEADER: &str = "x-lotus-csrf";
@@ -581,6 +581,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/groups/{id}/delete", post(delete_group))
         .route("/api/groups/{id}/unlink", post(unlink_group_member))
         .route("/api/groups/{id}/scopes", post(add_graft_scope))
+        .route("/api/groups/{id}/layout", post(set_group_layout))
+        .route("/api/layouts", get(list_graft_layouts))
         .route("/api/groups/{id}/apply", post(apply_group))
         .route("/api/groups/{id}/season", post(set_group_season))
         .route("/api/groups/{id}/season/delete", post(delete_group_season))
@@ -2473,6 +2475,12 @@ struct GraftScopeRequest {
 }
 
 #[derive(Deserialize)]
+struct GroupLayoutRequest {
+    #[serde(default)]
+    entries: Vec<GroupLayoutInput>,
+}
+
+#[derive(Deserialize)]
 struct GroupRequest {
     name: String,
     #[serde(default)]
@@ -3938,6 +3946,52 @@ async fn add_graft_scope(
         )),
     )?;
     Ok(Json(json!({"scoped": true})).into_response())
+}
+
+async fn list_graft_layouts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    let entries = inner
+        .store
+        .list_graft_layouts()
+        .map_err(group_store_error)?;
+    let mut layouts: std::collections::BTreeMap<String, Vec<lotus_core::GroupLayoutEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in entries {
+        layouts
+            .entry(entry.group_id.clone())
+            .or_default()
+            .push(entry);
+    }
+    Ok(Json(json!({"layouts": layouts})))
+}
+
+async fn set_group_layout(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<GroupLayoutRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    inner
+        .store
+        .set_graft_layout(&id, &request.entries)
+        .map_err(group_store_error)?;
+    audit_optional(
+        &mut inner,
+        "group.layout",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("group:{}:nodes:{}", id, request.entries.len())),
+    )?;
+    Ok(Json(json!({"saved": true})).into_response())
 }
 
 async fn create_group(
