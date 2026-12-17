@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.52 — 2026-12-16
+
+- Any inventory item can be placed on any Graft row. When the target has no more specific meaning, the item is added to the enclosing policy instead of the placement doing nothing.
+- Dropping a credential or credential group on an agent group grants it to every agent in that group.
+- Dropping a credential on an asset now also adds the credential to the policy when it was not already there, so the placement produces access instead of alignment alone.
+- Tree-node nesting remains free-form; sibling reorder is unchanged.
+
 ## 0.31.51 — 2026-12-16
 
 - Fixed drag and click placement into a Graft so inherited group members are not written back as direct members. The policy keeps only direct items; group members stay represented by their group.

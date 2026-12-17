@@ -3796,6 +3796,34 @@ async function linkCredentialToAsset(payload, targetKind, targetId) {
     : "Those credentials are already linked.");
 }
 
+function graftPolicyRootId(kind, id, targetLi = null) {
+  if (kind === "group") return groupById(id) ? id : null;
+  if (["agents", "assets", "credentials"].includes(kind)) {
+    const raw = id.startsWith("group:") ? id.slice("group:".length) : id;
+    const root = raw.split(":")[0];
+    return groupById(root) ? root : null;
+  }
+  const node = targetLi || document.querySelector(
+    `#env-focus-tree li.env-focus-item[data-kind="${CSS.escape(kind)}"][data-node-id="${CSS.escape(id)}"]`,
+  );
+  return node?.closest('li.env-focus-group[data-kind="group"]')?.dataset.nodeId || null;
+}
+
+async function addPolicyRootMember(groupId, kind, id, label = "") {
+  const group = groupById(groupId);
+  if (!group) return;
+  const overrides = {};
+  if (kind === "agent") overrides.agent_ids = [...new Set([...(group.direct_agent_ids || []), id])];
+  if (kind === "agentgroup") overrides.agent_group_ids = [...new Set([...(group.agent_group_ids || []), id])];
+  if (kind === "asset") overrides.asset_ids = [...new Set([...(group.asset_ids || []), id])];
+  if (kind === "assetgroup") overrides.asset_group_ids = [...new Set([...(group.asset_group_ids || []), id])];
+  if (kind === "credential") overrides.item_ids = [...new Set([...groupDirectItemIds(group), id])];
+  if (kind === "credentialgroup") overrides.credential_group_ids = [...new Set([...(group.credential_group_ids || []), id])];
+  if (!Object.keys(overrides).length) return;
+  await saveGroupPayload(group, overrides);
+  message(`${label || "Item"} added to ${group.name}.`);
+}
+
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
   try {
     if (["agents", "assets", "credentials"].includes(parentKind)) {
@@ -3811,6 +3839,22 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
       }
     }
     if (["asset", "assetgroup"].includes(parentKind) && ["credential", "credentialgroup"].includes(kind)) {
+      const rootId = graftPolicyRootId(parentKind, parentId, targetLi);
+      if (rootId) {
+        const group = groupById(rootId);
+        if (group && parentKind === "asset" && !assetsForGroup(group).some((asset) => asset.id === parentId)) {
+          await addPolicyRootMember(rootId, "asset", parentId);
+        }
+        if (group && parentKind === "assetgroup" && !(group.asset_group_ids || []).includes(parentId)) {
+          await addPolicyRootMember(rootId, "assetgroup", parentId);
+        }
+        if (group && kind === "credential" && !group.item_ids.includes(id)) {
+          await addPolicyRootMember(rootId, "credential", id);
+        }
+        if (group && kind === "credentialgroup" && !(group.credential_group_ids || []).includes(id)) {
+          await addPolicyRootMember(rootId, "credentialgroup", id);
+        }
+      }
       await linkCredentialToAsset({ kind, id }, parentKind, parentId);
       return;
     }
@@ -3861,6 +3905,34 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
       if (kind === "credentialgroup") overrides.credential_group_ids = [...new Set([...group.credential_group_ids, id])];
       await saveGroupPayload(group, overrides);
       message("Nested item added to the access group.");
+      return;
+    }
+    if (parentKind === "agentgroup" && ["credential", "credentialgroup"].includes(kind)) {
+      const group = agentGroupById(parentId);
+      const itemIds = kind === "credentialgroup" ? (credentialGroupById(id)?.item_ids || []) : [id];
+      const agentIds = group?.agent_ids || [];
+      for (const agentId of agentIds) {
+        for (const itemId of itemIds) {
+          await api("/api/policies", {
+            method: "POST",
+            body: JSON.stringify({
+              agent_id: agentId,
+              item_id: itemId,
+              mode: "grant",
+              high_risk: false,
+            }),
+          });
+        }
+      }
+      await loadManagement();
+      message(`Granted ${plural(itemIds.length, "credential", "credentials")} to ${plural(agentIds.length, "agent", "agents")} in ${group?.name || "the group"}.`);
+      return;
+    }
+    const rootId = graftPolicyRootId(parentKind, parentId, targetLi);
+    if (rootId) {
+      await addPolicyRootMember(rootId, kind, id);
+    } else {
+      message("Could not find a policy for that placement.", "error");
     }
   } catch (error) {
     message(error.message, "error");
