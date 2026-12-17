@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.58 — 2026-12-16
+
+- Graft target scopes can be agent-group-specific. An asset or asset group nested under an agent group scopes every member of that group; a root target still applies to every agent in the policy.
+- Agent-group scoped rows live in `graft_agent_group_scopes`; the access check joins effective agent-group membership.
+- Unlinking an agent group removes its target scopes.
+
 ## 0.31.57 — 2026-12-16
 
 - Graft sibling order is stored per policy in `graft_order`; switching policies restores its order.

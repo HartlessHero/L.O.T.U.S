@@ -3874,6 +3874,9 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId, t
     : [payload.id];
   if (!itemIds.length) return;
   const agentId = targetLi?.closest?.('li.env-focus-item[data-kind="agent"]')?.dataset.nodeId || null;
+  const agentGroupId = agentId
+    ? null
+    : targetLi?.closest?.('li.env-focus-item[data-kind="agentgroup"]')?.dataset.nodeId || null;
   for (const itemId of itemIds) {
     await api(`/api/groups/${groupId}/scopes`, {
       method: "POST",
@@ -3882,12 +3885,18 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId, t
         target_kind: targetKind,
         target_id: targetId,
         ...(agentId ? { agent_id: agentId } : {}),
+        ...(agentGroupId ? { agent_group_id: agentGroupId } : {}),
       }),
     });
   }
   await loadManagement();
   const target = targetKind === "asset" ? assetById(targetId)?.name : assetGroupById(targetId)?.name;
-  message(`Scoped ${plural(itemIds.length, "credential", "credentials")} to ${target || "that target"}${agentId ? ` for ${agentById(agentId)?.name || "one agent"}` : ""} in this policy.`);
+  const scopeOwner = agentId
+    ? agentById(agentId)?.name || "one agent"
+    : agentGroupId
+      ? agentGroupById(agentGroupId)?.name || "one agent group"
+      : null;
+  message(`Scoped ${plural(itemIds.length, "credential", "credentials")} to ${target || "that target"}${scopeOwner ? ` for ${scopeOwner}` : ""} in this policy.`);
 }
 
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {

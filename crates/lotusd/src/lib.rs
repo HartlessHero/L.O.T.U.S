@@ -2472,6 +2472,8 @@ struct GraftScopeRequest {
     target_id: String,
     #[serde(default)]
     agent_id: Option<String>,
+    #[serde(default)]
+    agent_group_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3933,6 +3935,10 @@ async fn add_graft_scope(
             &request.target_id,
             request
                 .agent_id
+                .as_deref()
+                .filter(|value| !value.is_empty()),
+            request
+                .agent_group_id
                 .as_deref()
                 .filter(|value| !value.is_empty()),
         )
