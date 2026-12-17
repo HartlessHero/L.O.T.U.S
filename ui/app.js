@@ -3731,11 +3731,11 @@ function makeLikeItemDropTarget(node, kind, id) {
   });
   node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
   node.addEventListener("drop", (event) => {
+    const payload = graftDragPayload(event);
+    if (!payload || payload.kind !== kind || payload.id === id) return;
     event.preventDefault();
     event.stopPropagation();
     node.classList.remove("drop-over");
-    const payload = graftDragPayload(event);
-    if (!payload || payload.kind !== kind || payload.id === id) return;
     createLikeItemGroup(kind, id, payload.id)
       .catch((error) => message(error.message, "error"));
   });
@@ -3810,6 +3810,10 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
         parentId = branchGroupId;
       }
     }
+    if (["asset", "assetgroup"].includes(parentKind) && ["credential", "credentialgroup"].includes(kind)) {
+      await linkCredentialToAsset({ kind, id }, parentKind, parentId);
+      return;
+    }
     if (["assetgroup", "credentialgroup"].includes(parentKind)) {
       const targetNode = targetLi || document.querySelector(
         `#env-focus-tree li.env-focus-item[data-kind="${CSS.escape(parentKind)}"][data-node-id="${CSS.escape(parentId)}"]`,
@@ -3822,8 +3826,21 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
       parentKind = "group";
       parentId = graftLi.dataset.nodeId;
     }
-    if (["asset", "assetgroup"].includes(parentKind) && ["credential", "credentialgroup"].includes(kind)) {
-      await linkCredentialToAsset({ kind, id }, parentKind, parentId);
+    if (parentKind === "agent" && ["credential", "credentialgroup"].includes(kind)) {
+      const itemIds = kind === "credentialgroup" ? (credentialGroupById(id)?.item_ids || []) : [id];
+      for (const itemId of itemIds) {
+        await api("/api/policies", {
+          method: "POST",
+          body: JSON.stringify({
+            agent_id: parentId,
+            item_id: itemId,
+            mode: "grant",
+            high_risk: false,
+          }),
+        });
+      }
+      await loadManagement();
+      message(`Granted ${plural(itemIds.length, "credential", "credentials")} to ${agentById(parentId)?.name || "the agent"}.`);
       return;
     }
     if (parentKind === "group" && kind === "group") {
@@ -3839,7 +3856,7 @@ async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = 
       if (kind === "agent") overrides.agent_ids = [...new Set([...group.direct_agent_ids, id])];
       if (kind === "agentgroup") overrides.agent_group_ids = [...new Set([...group.agent_group_ids, id])];
       if (kind === "asset") overrides.asset_ids = [...new Set([...group.asset_ids, id])];
-      if (kind === "credential") overrides.item_ids = [...new Set([...group.item_ids, id])];
+      if (kind === "credential") overrides.item_ids = [...new Set([...groupDirectItemIds(group), id])];
       if (kind === "assetgroup") overrides.asset_group_ids = [...new Set([...group.asset_group_ids, id])];
       if (kind === "credentialgroup") overrides.credential_group_ids = [...new Set([...group.credential_group_ids, id])];
       await saveGroupPayload(group, overrides);
@@ -3940,32 +3957,6 @@ function makeNestDropTarget(node, targetKind, targetId) {
   });
 }
 
-function makeGraftDropTarget(node, groupId) {
-  node.classList.add("graft-drop-target");
-  node.addEventListener("dragover", (event) => {
-    if (!event.dataTransfer.types.includes("application/x-lotus-graft-member") && !event.dataTransfer.types.includes("text/plain")) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
-    node.classList.add("drop-over");
-  });
-  node.addEventListener("dragleave", () => node.classList.remove("drop-over"));
-  node.addEventListener("drop", (event) => {
-    event.preventDefault();
-    node.classList.remove("drop-over");
-    const raw = event.dataTransfer.getData("application/x-lotus-graft-member")
-      || event.dataTransfer.getData("text/plain");
-    let payload = null;
-    try {
-      payload = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (payload?.kind && payload?.id) {
-      addGroupMember(groupId, payload.kind, payload.id, payload.label).catch((error) => message(error.message, "error"));
-    }
-  });
-}
-
 function groupDirectItemIds(group) {
   const grouped = new Set(
     (group.credential_group_ids || [])
@@ -3998,37 +3989,6 @@ async function saveGroupPayload(group, overrides = {}) {
   const applied = await api(`/api/groups/${group.id}/apply`, { method: "POST" });
   await loadManagement();
   return applied;
-}
-
-async function addGroupMember(groupId, kind, id, label = "") {
-  const group = groupById(groupId);
-  if (!group) return;
-  const name = label || (kind === "agent" ? agentById(id)?.name : kind === "agentgroup" ? agentGroupById(id)?.name : kind === "asset" ? assetById(id)?.name : kind === "credential" ? itemById(id)?.name : kind === "assetgroup" ? assetGroupById(id)?.name : kind === "credentialgroup" ? credentialGroupById(id)?.name : "");
-  const overrides = {};
-  if (kind === "agent") {
-    if ((group.direct_agent_ids || []).includes(id)) return message(`${name || "Agent"} is already in ${group.name}.`);
-    overrides.agent_ids = [...(group.direct_agent_ids || []), id];
-  } else if (kind === "agentgroup") {
-    if ((group.agent_group_ids || []).includes(id)) return message(`${name || "Agent group"} is already in ${group.name}.`);
-    overrides.agent_group_ids = [...(group.agent_group_ids || []), id];
-  } else if (kind === "asset") {
-    if ((group.asset_ids || []).includes(id)) return message(`${name || "Asset"} is already in ${group.name}.`);
-    overrides.asset_ids = [...(group.asset_ids || []), id];
-  } else if (kind === "credential") {
-    if (group.item_ids.includes(id)) return message(`${name || "Credential"} is already in ${group.name}.`);
-    overrides.item_ids = [...groupDirectItemIds(group), id];
-  } else if (kind === "assetgroup") {
-    if ((group.asset_group_ids || []).includes(id)) return message(`${name || "Asset group"} is already in ${group.name}.`);
-    overrides.asset_group_ids = [...(group.asset_group_ids || []), id];
-  } else if (kind === "credentialgroup") {
-    if ((group.credential_group_ids || []).includes(id)) return message(`${name || "Credential group"} is already in ${group.name}.`);
-    overrides.credential_group_ids = [...(group.credential_group_ids || []), id];
-  } else {
-    return;
-  }
-  const applied = await saveGroupPayload(group, overrides);
-  const created = applied?.created || 0;
-  message(`${name || "Item"} added to ${group.name}.${created ? ` ${created} policy${created === 1 ? "" : "ies"} generated.` : " Policy already matched."}`);
 }
 
 function envCard(kind, id, title, meta, hint, risk = false) {
@@ -4644,6 +4604,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   node.append(caret, mark, main, tools);
   if (renderingGraft) {
     makeLikeItemDropTarget(node, kind, id);
+    makeCredentialAssetDropTarget(node, kind, id);
     makeNestDropTarget(li, kind, id);
   }
   const select = options.selection === "agent"
@@ -4657,7 +4618,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
       document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
       event.preventDefault();
       event.stopPropagation();
-      if (["assetgroup", "credentialgroup"].includes(kind)) {
+      if (kind === "credentialgroup") {
         const graftLi = li.closest('li.env-focus-group[data-kind="group"]');
         if (graftLi) {
           applyNestedMembership(pending.kind, pending.id, "group", graftLi.dataset.nodeId);

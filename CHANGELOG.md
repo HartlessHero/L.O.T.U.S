@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.51 — 2026-12-16
+
+- Fixed drag and click placement into a Graft so inherited group members are not written back as direct members. The policy keeps only direct items; group members stay represented by their group.
+- Credential drag onto an asset or asset group now works. The handler existed but was never wired, and the like-item handler was swallowing the drop.
+- Clicking a credential onto an asset group now aligns it, matching drag behavior.
+- Dropping a credential or credential group onto an agent now grants direct access to that agent.
+- Dragging one asset, agent, or credential onto another still creates the matching inventory group.
+
 ## 0.31.50 — 2026-12-16
 
 - Removing an asset group from a Graft now removes its assets and the credentials aligned to them from that policy, including direct duplicates.
