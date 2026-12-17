@@ -124,10 +124,32 @@ function saveEnvFocusIndent() {
 function loadEnvFocusParents() {
   try {
     const parsed = JSON.parse(localStorage.getItem(ENV_FOCUS_PARENT_KEY) || "{}");
-    return parsed && typeof parsed === "object" ? parsed : {};
+    return sanitizeEnvFocusParents(parsed && typeof parsed === "object" ? parsed : {});
   } catch {
     return {};
   }
+}
+
+function sanitizeEnvFocusParents(entries) {
+  const clean = {};
+  for (const [key, parentKey] of Object.entries(entries || {})) {
+    if (typeof key !== "string" || typeof parentKey !== "string" || !key.includes(":") || !parentKey.includes(":")) continue;
+    if (key === parentKey) continue;
+    clean[key] = parentKey;
+  }
+  for (const key of Object.keys(clean)) {
+    const seen = new Set();
+    let cursor = key;
+    while (clean[cursor]) {
+      if (seen.has(cursor)) {
+        delete clean[key];
+        break;
+      }
+      seen.add(cursor);
+      cursor = clean[cursor];
+    }
+  }
+  return clean;
 }
 
 function saveEnvFocusParents() {
@@ -171,6 +193,7 @@ function applyGraftLayout(groupId) {
     envFocusParents[focusNodeKey(entry.node_kind, entry.node_id)] =
       focusNodeKey(entry.parent_kind, entry.parent_id);
   }
+  envFocusParents = sanitizeEnvFocusParents(envFocusParents);
   envFocusOrder = state.graftOrders?.[groupId] || {};
 }
 
@@ -265,6 +288,10 @@ function ensureFocusChildList(li) {
 function setFocusIndent(li, kind, id, delta) {
   const key = focusNodeKey(kind, id);
   const before = snapshotFocusParents();
+  if (li.dataset.policyRoot === "1") {
+    message("Policy roots stay at the top level.", "error");
+    return;
+  }
   if (delta > 0) {
     let parentLi = li.previousElementSibling;
     while (parentLi && !parentLi.classList.contains("env-focus-item")) parentLi = parentLi.previousElementSibling;
@@ -274,8 +301,13 @@ function setFocusIndent(li, kind, id, delta) {
     }
     const parentKey = focusNodeKey(parentLi.dataset.kind, parentLi.dataset.nodeId);
     if (parentKey === key || parentLi.contains(li) || li.contains(parentLi)) return;
+    if (focusDescendantKeys(key).includes(parentKey)) {
+      message("That row is already inside this branch.", "error");
+      return;
+    }
     const childList = ensureFocusChildList(parentLi);
     childList.hidden = false;
+    state.expandedGraftGroups.add(parentKey);
     if (focusBranchStartsClosed(parentLi)) state.expandedGraftGroups.add(parentKey);
     const caret = parentLi.querySelector(":scope > .env-focus-node > .env-focus-caret");
     if (caret) {
@@ -3605,6 +3637,27 @@ function graftTypeIcon(kind, className = "graft-type-icon") {
   return icon;
 }
 
+function chooseGraftInventory(kind, id, label, chip) {
+  if (state.pendingGraftMember?.kind === kind && state.pendingGraftMember?.id === id) {
+    state.pendingGraftMember = null;
+    chip?.classList.remove("pending");
+    message("Selection cleared.");
+    return;
+  }
+  state.pendingGraftMember = { kind, id, label };
+  document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
+  chip?.classList.add("pending");
+  message(`Selected ${label}. Click an access group to add it.`);
+}
+
+document.addEventListener("click", (event) => {
+  const chip = event.target.closest(".graft-inventory-chip");
+  if (!chip || event.target.closest("button, a, input, select, textarea")) return;
+  event.preventDefault();
+  event.stopPropagation();
+  chooseGraftInventory(chip.dataset.kind, chip.dataset.id, chip.dataset.label || chip.textContent.trim(), chip);
+}, true);
+
 function graftInventoryChip(kind, id, label, meta) {
   const chip = document.createElement("div");
   chip.className = `graft-inventory-chip ${kind}`;
@@ -3613,6 +3666,7 @@ function graftInventoryChip(kind, id, label, meta) {
   chip.draggable = true;
   chip.dataset.kind = kind;
   chip.dataset.id = id;
+  chip.dataset.label = label;
   chip.title = `Drag ${label} onto an access group, or click to select it`;
   chip.append(graftTypeIcon(kind));
   const name = document.createElement("span");
@@ -4135,9 +4189,11 @@ function makeNestDropTarget(node, targetKind, targetId) {
     node.classList.remove("drop-over");
     const targetLi = node.closest("li.env-focus-item");
     if (!targetLi) return;
+    const before = snapshotFocusParents();
     if (["agents", "assets", "credentials"].includes(targetKind)) {
       placeFocusNode(payload.kind, payload.id, targetKind, targetId);
       applyNestedMembership(payload.kind, payload.id, targetKind, targetId);
+      recordFocusHistory(before);
       return;
     }
     if (["assetgroup", "credentialgroup"].includes(targetKind)) {
@@ -4145,12 +4201,12 @@ function makeNestDropTarget(node, targetKind, targetId) {
       if (graftLi) {
         placeFocusNode(payload.kind, payload.id, targetKind, targetId);
         applyNestedMembership(payload.kind, payload.id, "group", graftLi.dataset.nodeId);
+        recordFocusHistory(before);
       } else {
         message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
       }
       return;
     }
-    const before = snapshotFocusParents();
     const targetKey = focusNodeKey(targetLi.dataset.kind, targetLi.dataset.nodeId);
     const source = document.querySelector(
       `#env-focus-tree li.env-focus-item[data-kind="${CSS.escape(payload.kind)}"][data-node-id="${CSS.escape(payload.id)}"]`,
@@ -4634,10 +4690,12 @@ function placeFocusNode(kind, id, targetKind, targetId) {
 function focusDescendantKeys(key) {
   const descendants = [];
   const pending = [key];
+  const seen = new Set([key]);
   while (pending.length) {
     const parent = pending.pop();
     for (const [child, childParent] of Object.entries(envFocusParents)) {
-      if (childParent !== parent) continue;
+      if (childParent !== parent || seen.has(child)) continue;
+      seen.add(child);
       descendants.push(child);
       pending.push(child);
     }
@@ -4831,6 +4889,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
   li.dataset.kind = kind;
   li.dataset.nodeId = id;
   li.dataset.label = title;
+  if (options.policyRoot) li.dataset.policyRoot = "1";
   li.style.setProperty("--env-indent", "0");
 
   const node = document.createElement("div");
@@ -4979,11 +5038,13 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
       document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
       event.preventDefault();
       event.stopPropagation();
+      const before = snapshotFocusParents();
       if (kind === "credentialgroup") {
         const graftLi = li.closest('li.env-focus-group[data-kind="group"]');
         if (graftLi) {
           placeFocusNode(pending.kind, pending.id, kind, id);
           applyNestedMembership(pending.kind, pending.id, "group", graftLi.dataset.nodeId);
+          recordFocusHistory(before);
         } else {
           message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
         }
@@ -4991,6 +5052,7 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
       }
       placeFocusNode(pending.kind, pending.id, kind, id);
       applyNestedMembership(pending.kind, pending.id, kind, id, li);
+      recordFocusHistory(before);
       return;
     }
     select(options.selectKind || kind, options.selectId || id);
@@ -5313,6 +5375,39 @@ function moveFocusNode(event, li, direction) {
   setEnvironmentSelection(li.dataset.kind, li.dataset.nodeId);
   message("Branch reordered in this browser.");
 }
+
+function pendingPlacementTarget(event) {
+  if (!state.pendingGraftMember) return null;
+  if (event.target.closest("button, a, input, select, textarea")) return null;
+  return event.target.closest("#env-focus-tree .env-focus-node");
+}
+
+document.addEventListener("click", (event) => {
+  const target = pendingPlacementTarget(event);
+  if (!target) return;
+  const li = target.closest("li.env-focus-item");
+  if (!li) return;
+  const pending = state.pendingGraftMember;
+  state.pendingGraftMember = null;
+  document.querySelectorAll(".graft-inventory-chip.pending").forEach((entry) => entry.classList.remove("pending"));
+  event.preventDefault();
+  event.stopPropagation();
+  const before = snapshotFocusParents();
+  if (li.dataset.kind === "credentialgroup") {
+    const graftLi = li.closest('li.env-focus-group[data-kind="group"]');
+    if (graftLi) {
+      placeFocusNode(pending.kind, pending.id, li.dataset.kind, li.dataset.nodeId);
+      applyNestedMembership(pending.kind, pending.id, "group", graftLi.dataset.nodeId);
+      recordFocusHistory(before);
+    } else {
+      message("Group membership is managed on the inventory page; Graft only builds policy.", "error");
+    }
+    return;
+  }
+  placeFocusNode(pending.kind, pending.id, li.dataset.kind, li.dataset.nodeId);
+  applyNestedMembership(pending.kind, pending.id, li.dataset.kind, li.dataset.nodeId, li);
+  recordFocusHistory(before);
+}, true);
 
 function focusAgentLensItem(agent) {
   const groups = groupsForAgent(agent.id);

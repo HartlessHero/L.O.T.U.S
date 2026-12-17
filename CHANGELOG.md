@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.31.76 — 2026-12-16
+
+- Inventory chip selection is handled at the document level so a re-render cannot orphan the click.
+- Clicking a tree row after selecting a chip places the item through the same fallback.
+- Expanding a row with the tab controls keeps the parent branch open so nested rows do not vanish.
+
+## 0.31.75 — 2026-12-16
+
+- Click placement now works even when the row-level handler misses the click; a document-level fallback handles the selected inventory item.
+- Undo and redo now record click and drop placements as well as tab moves.
+- Policy roots cannot be tabbed under another row and disappear from the tree.
+
+## 0.31.74 — 2026-12-16
+
+- Hierarchy state is cycle-checked on load and after server layout sync, preventing a stale parent loop from blocking click and drop placement.
+
 ## 0.31.73 — 2026-12-16
 
 - Every editable Graft row now has the rename pencil: policies, agent groups, agents, credentials, credential groups, assets, and asset groups.
