@@ -960,23 +960,30 @@ async function loadManagement() {
     ? Promise.resolve({ layouts: state.graftLayouts })
     : api("/api/layouts");
   const [agents, policies, grants, groups, agentGroups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals, layouts] =
-    await Promise.all([
-      api("/api/agents"),
-      api("/api/policies"),
-      api("/api/grants"),
-      api("/api/groups"),
-      api("/api/agent-groups"),
-      api("/api/seasons"),
-      api("/api/group-seasons"),
-      api("/api/backups"),
-      api("/api/enrollments"),
-      api("/api/assets"),
-      api("/api/asset-groups"),
-      api("/api/credential-groups"),
-      api("/api/items"),
-      api("/api/proposals"),
-      layoutRequest,
-    ]);
+    await Promise.all(
+      [
+        api("/api/agents"),
+        api("/api/policies"),
+        api("/api/grants"),
+        api("/api/groups"),
+        api("/api/agent-groups"),
+        api("/api/seasons"),
+        api("/api/group-seasons"),
+        api("/api/backups"),
+        api("/api/enrollments"),
+        api("/api/assets"),
+        api("/api/asset-groups"),
+        api("/api/credential-groups"),
+        api("/api/items"),
+        api("/api/proposals"),
+        layoutRequest,
+      ].map((request) => request.catch((error) => ({ __loadError: error }))),
+    );
+  const failed = [agents, policies, grants, groups, agentGroups, seasons, groupSeasons, backups, enrollments, assets, assetGroups, credentialGroups, items, proposals, layouts]
+    .find((entry) => entry && entry.__loadError);
+  if (failed) {
+    message(`Some data did not load: ${failed.__loadError.message || "request failed"}`, "error");
+  }
   state.agents = agents.agents || [];
   state.policies = policies.policies || [];
   state.grants = grants.grants || [];

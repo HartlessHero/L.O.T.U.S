@@ -8753,12 +8753,22 @@ fn origin_allowed(headers: &HeaderMap, state: &AppState, required: bool) -> bool
     else {
         return !required;
     };
-    if state
+    let allowed = state
         .allowed_origins
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .any(|allowed| allowed == origin)
+        .clone();
+    if allowed.iter().any(|entry| entry == origin) {
+        return true;
+    }
+    // A reverse proxy may terminate TLS on 443 or expose a different port
+    // while forwarding to this listener. The host is still the vault host, so
+    // accept a known host regardless of the public port.
+    if let Some(origin_name) = origin_host(origin)
+        && allowed
+            .iter()
+            .filter_map(|entry| origin_host(entry))
+            .any(|known| known.eq_ignore_ascii_case(origin_name))
     {
         return true;
     }
@@ -8781,14 +8791,42 @@ fn origin_allowed(headers: &HeaderMap, state: &AppState, required: bool) -> bool
     let Some(authority) = authority else {
         return false;
     };
-    let Some(origin_authority) = origin
+    let origin_authority = origin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"))
-        .map(|rest| rest.trim_end_matches('/'))
-    else {
+        .map(|rest| rest.trim_end_matches('/'));
+    let Some(origin_authority) = origin_authority else {
         return false;
     };
-    origin_authority.eq_ignore_ascii_case(authority)
+    if origin_authority.eq_ignore_ascii_case(authority) {
+        return true;
+    }
+    eprintln!(
+        "origin rejected: origin={origin} host={:?} forwarded={:?}",
+        headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok()),
+        headers
+            .get("x-forwarded-host")
+            .and_then(|value| value.to_str().ok())
+    );
+    false
+}
+
+fn origin_host(origin: &str) -> Option<&str> {
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?
+        .split('/')
+        .next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(&authority[..end + 2]);
+    }
+    Some(authority.split(':').next().unwrap_or(authority))
 }
 
 fn cookie_token(headers: &HeaderMap) -> Option<String> {
@@ -11269,6 +11307,18 @@ mod tests {
             .oneshot(forwarded_origin)
             .await
             .expect("forwarded origin");
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
+
+        let port_origin = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/unlock")
+            .header(header::HOST, "localhost:8710")
+            .header(header::ORIGIN, "https://localhost:9443")
+            .header(CSRF_HEADER, &login_csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"passphrase":"whatever"}"#))
+            .expect("request");
+        let response = app.clone().oneshot(port_origin).await.expect("port origin");
         assert_ne!(response.status(), StatusCode::FORBIDDEN);
 
         let (cookie, _csrf) = login_tokens(&app).await;

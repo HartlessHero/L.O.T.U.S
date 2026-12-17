@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.62 — 2026-12-16
+
+- Origin checks accept a known vault host on a different public port, covering TLS terminators that forward 443 to the local listener.
+- Rejected origins are logged with the request host and forwarded host so the next failure is diagnosable.
+- Management loading uses per-request results, so one failing endpoint no longer blanks every page; the failing request is surfaced instead.
+
 ## 0.31.61 — 2026-12-16
 
 - Origin checks now accept the authority the browser addressed, including `X-Forwarded-Host`, so reverse-proxy and DNS aliases stop returning `origin rejected` while cross-site origins stay blocked.
