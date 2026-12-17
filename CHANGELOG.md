@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.66 — 2026-12-16
+
+- Policy exclusions are returned with each group and applied to the Graft tree, so an item removed with X disappears from that policy while inventory pages still show it.
+- Placing a credential under an asset or asset group in Graft now creates the credential alignment as part of the placement, then applies the branch scope.
+- Removed the stale pre-release status paragraph from README.md.
+
 ## 0.31.65 — 2026-12-16
 
 - Dropping an item on a section tab (Agents, Assets, Credentials) now nests it under that tab instead of leaving it at the policy root.

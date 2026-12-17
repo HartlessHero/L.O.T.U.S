@@ -22,11 +22,6 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-**Status: v0.31.42, pre-release.** The suite contains 199 tests; formatting and
-clippy are clean. This is a source build. Signed releases are intentionally
-deferred until the operator says otherwise. There has been no external security
-audit, and the off-host audit anchor is still an open design decision.
-
 ## What it gives you
 
 - **Generated credentials.** Ed25519 SSH keys can be generated in the credential

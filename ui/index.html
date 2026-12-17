@@ -1229,7 +1229,6 @@
       <p id="asset-group-aligned-groups-empty" class="empty-state" hidden>No credential groups aligned.</p>
       <div class="button-row">
         <button id="asset-group-align-group" type="button">Align credential group</button>
-        <button id="asset-group-align-credentials" type="button" class="quiet">Align credentials</button>
       </div>
       <p class="field-hint">Aligning a folder links every current member to this asset group. Graft still authorizes the credential for each agent.</p>
     </div>
@@ -1298,24 +1297,6 @@
     </div>
     <div class="sheet-actions">
       <button id="alignment-save" type="button">Save alignments</button>
-    </div>
-  </aside>
-
-  <aside id="bulk-align-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="bulk-align-title" hidden>
-    <div class="sheet-head">
-      <div>
-        <h2 id="bulk-align-title">Align credentials</h2>
-        <p id="bulk-align-target" class="muted"></p>
-      </div>
-      <button id="bulk-align-close" type="button" class="quiet sheet-close" aria-label="Close bulk alignment">Close</button>
-    </div>
-    <div class="create-form sheet-form">
-      <label>Credentials</label>
-      <div id="bulk-align-items" class="check-list"></div>
-      <p class="field-hint">Selected credentials are linked to this asset group. Each keeps its existing asset alignments.</p>
-    </div>
-    <div class="sheet-actions">
-      <button id="bulk-align-save" type="button">Align selected</button>
     </div>
   </aside>
 

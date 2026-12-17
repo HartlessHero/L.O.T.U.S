@@ -89,8 +89,17 @@ pub struct Group {
     pub group_ref_ids: Vec<String>,
     pub asset_ids: Vec<String>,
     pub asset_group_ids: Vec<String>,
+    pub exclusions: Vec<GraftExclusion>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A policy-local removal. Inventory membership is unchanged; the item is
+/// hidden and unauthorized only inside this Graft.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraftExclusion {
+    pub kind: String,
+    pub entity_id: String,
 }
 
 /// One visual placement inside a Graft. The layout is presentation only; the
@@ -4701,6 +4710,7 @@ impl Store {
                 group_ref_ids: self.group_ref_ids(&id)?,
                 asset_ids: self.group_asset_ids(&id)?,
                 asset_group_ids: self.group_asset_group_ids(&id)?,
+                exclusions: self.group_exclusions(&id)?,
                 id,
                 name,
                 high_risk: high_risk != 0,
@@ -4744,6 +4754,7 @@ impl Store {
             group_ref_ids: self.group_ref_ids(&id)?,
             asset_ids: self.group_asset_ids(&id)?,
             asset_group_ids: self.group_asset_group_ids(&id)?,
+            exclusions: self.group_exclusions(&id)?,
             id,
             name,
             high_risk: high_risk != 0,
@@ -5298,6 +5309,21 @@ impl Store {
             ids.push(row?);
         }
         Ok(ids)
+    }
+
+    pub fn group_exclusions(&self, id: &str) -> Result<Vec<GraftExclusion>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT kind, entity_id FROM graft_exclusions
+             WHERE group_id = ?1 ORDER BY kind, entity_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| {
+            Ok(GraftExclusion {
+                kind: row.get(0)?,
+                entity_id: row.get(1)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn add_group_ref(

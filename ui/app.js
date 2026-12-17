@@ -2064,80 +2064,6 @@ function closeCredentialGroupAlignSheet() {
   credentialGroupAlignSelection = new Set();
 }
 
-let bulkAlignTarget = null;
-let bulkAlignSelection = new Set();
-let bulkAlignReturnFocus = null;
-
-function openBulkAlignSheet(targetId, opener = null) {
-  const target = assetGroupById(targetId);
-  if (!target) return;
-  bulkAlignTarget = { kind: "assetgroup", id: targetId };
-  bulkAlignSelection = new Set();
-  bulkAlignReturnFocus = opener || document.activeElement;
-  closeAlignmentSheet();
-  closeCredentialGroupAlignSheet();
-  closeAssetGroupSheet();
-  el("bulk-align-target").textContent =
-    `${target.name} · ${plural(target.asset_ids.length, "asset", "assets")}`;
-  checkList(
-    el("bulk-align-items"),
-    state.items.map((item) => ({ value: item.id, label: item.name || item.id })),
-    bulkAlignSelection,
-    "bulk-align",
-  );
-  el("sheet-scrim").hidden = false;
-  el("bulk-align-sheet").hidden = false;
-  document.body.classList.add("sheet-open");
-  el("bulk-align-items").querySelector("input")?.focus();
-}
-
-function closeBulkAlignSheet() {
-  if (!el("bulk-align-sheet") || el("bulk-align-sheet").hidden) return;
-  el("bulk-align-sheet").hidden = true;
-  closeSheetScrim();
-  if (bulkAlignReturnFocus && !bulkAlignReturnFocus.hidden) bulkAlignReturnFocus.focus();
-  bulkAlignReturnFocus = null;
-  bulkAlignTarget = null;
-  bulkAlignSelection = new Set();
-}
-
-async function saveBulkAlign() {
-  const target = bulkAlignTarget;
-  if (!target) return;
-  const itemIds = [...bulkAlignSelection];
-  if (!itemIds.length) {
-    message("Choose at least one credential.", "error");
-    return;
-  }
-  const button = el("bulk-align-save");
-  button.disabled = true;
-  let linked = 0;
-  try {
-    for (const itemId of itemIds) {
-      const links = await api(`/api/items/${itemId}/assets`);
-      const assetIds = new Set(links.asset_ids || []);
-      const assetGroupIds = new Set(links.asset_group_ids || []);
-      if (assetGroupIds.has(target.id)) continue;
-      assetGroupIds.add(target.id);
-      await api(`/api/items/${itemId}/assets`, {
-        method: "POST",
-        body: JSON.stringify({
-          asset_ids: [...assetIds],
-          asset_group_ids: [...assetGroupIds],
-        }),
-      });
-      linked += 1;
-    }
-    await loadManagement();
-    closeBulkAlignSheet();
-    message(`${plural(linked, "credential", "credentials")} aligned to ${assetGroupById(target.id)?.name || "the asset group"}.`);
-  } catch (error) {
-    message(error.message, "error");
-  } finally {
-    button.disabled = false;
-  }
-}
-
 function resetAssetForm() {
   editingAsset = null;
   el("asset-form").reset();
@@ -3966,6 +3892,21 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId, t
     ? null
     : targetLi?.closest?.('li.env-focus-item[data-kind="agentgroup"]')?.dataset.nodeId || null;
   for (const itemId of itemIds) {
+    // Alignment is part of the Graft placement: putting a credential under an
+    // asset or asset group makes it usable there, then the scope narrows the
+    // authorization to that branch.
+    const links = await api(`/api/items/${itemId}/assets`);
+    const assetIds = new Set(links.asset_ids || []);
+    const assetGroupIds = new Set(links.asset_group_ids || []);
+    if (targetKind === "asset") assetIds.add(targetId);
+    if (targetKind === "assetgroup") assetGroupIds.add(targetId);
+    await api(`/api/items/${itemId}/assets`, {
+      method: "POST",
+      body: JSON.stringify({
+        asset_ids: [...assetIds],
+        asset_group_ids: [...assetGroupIds],
+      }),
+    });
     await api(`/api/groups/${groupId}/scopes`, {
       method: "POST",
       body: JSON.stringify({
@@ -3984,7 +3925,7 @@ async function scopeCredentialToTarget(groupId, payload, targetKind, targetId, t
     : agentGroupId
       ? agentGroupById(agentGroupId)?.name || "one agent group"
       : null;
-  message(`Scoped ${plural(itemIds.length, "credential", "credentials")} to ${target || "that target"}${scopeOwner ? ` for ${scopeOwner}` : ""} in this policy.`);
+  message(`Aligned and scoped ${plural(itemIds.length, "credential", "credentials")} to ${target || "that target"}${scopeOwner ? ` for ${scopeOwner}` : ""} in this policy.`);
 }
 
 async function applyNestedMembership(kind, id, parentKind, parentId, targetLi = null) {
@@ -5479,9 +5420,34 @@ function focusDirectScope(scope) {
   return { li, node };
 }
 
-function graftVisible() {
-  // Nothing in inventory is ever hidden from Graft. Removing a node drops the
-  // policy reference only; the object stays visible in inventory.
+function graftVisible(kind, id) {
+  const selected = state.selectedEnvironment;
+  const group = selected?.kind === "group" ? groupById(selected.id) : null;
+  const exclusions = Array.isArray(group?.exclusions) ? group.exclusions : [];
+  if (!exclusions.length) return true;
+  const hidden = new Set(exclusions.map((entry) => `${entry.kind}:${entry.entity_id}`));
+  if (hidden.has(`${kind}:${id}`)) return false;
+  if (kind === "credential") {
+    return !state.credentialGroups.some(
+      (credentialGroup) =>
+        credentialGroup.item_ids.includes(id) &&
+        hidden.has(`credentialgroup:${credentialGroup.id}`),
+    );
+  }
+  if (kind === "agent") {
+    return !state.agentGroups.some(
+      (agentGroup) =>
+        agentGroup.agent_ids.includes(id) &&
+        hidden.has(`agentgroup:${agentGroup.id}`),
+    );
+  }
+  if (kind === "asset") {
+    return !state.assetGroups.some(
+      (assetGroup) =>
+        assetGroup.asset_ids.includes(id) &&
+        hidden.has(`assetgroup:${assetGroup.id}`),
+    );
+  }
   return true;
 }
 
@@ -8260,21 +8226,6 @@ el("asset-group-align-group").addEventListener("click", () => {
   if (!editingAssetGroup) return;
   openCredentialGroupAlignSheet(editingAssetGroup, "assetgroup", el("asset-group-align-group"));
 });
-
-el("asset-group-align-credentials").addEventListener("click", () => {
-  if (!editingAssetGroup) return;
-  openBulkAlignSheet(editingAssetGroup, el("asset-group-align-credentials"));
-});
-
-el("bulk-align-items").addEventListener("change", (event) => {
-  const input = event.target.closest("input[type=checkbox]");
-  if (!input) return;
-  if (input.checked) bulkAlignSelection.add(input.value);
-  else bulkAlignSelection.delete(input.value);
-});
-
-el("bulk-align-close").addEventListener("click", closeBulkAlignSheet);
-el("bulk-align-save").addEventListener("click", saveBulkAlign);
 
 el("asset-group-form").addEventListener("submit", async (event) => {
   event.preventDefault();
