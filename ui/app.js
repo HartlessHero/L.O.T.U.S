@@ -5420,9 +5420,11 @@ function focusDirectScope(scope) {
   return { li, node };
 }
 
+let graftPolicyContext = null;
+
 function graftVisible(kind, id) {
   const selected = state.selectedEnvironment;
-  const group = selected?.kind === "group" ? groupById(selected.id) : null;
+  const group = graftPolicyContext || (selected?.kind === "group" ? groupById(selected.id) : null);
   const exclusions = Array.isArray(group?.exclusions) ? group.exclusions : [];
   if (!exclusions.length) return true;
   const hidden = new Set(exclusions.map((entry) => `${entry.kind}:${entry.entity_id}`));
@@ -5637,6 +5639,8 @@ function assetsForGroup(group) {
 
 function focusEnvironmentGroupAll(group) {
   if (!graftVisible("group", group.id)) return null;
+  const previousPolicyContext = graftPolicyContext;
+  graftPolicyContext = group;
   const agents = group.agent_ids.map((id) => agentById(id)).filter((agent) => agent && graftVisible("agent", agent.id));
   const assets = assetsForGroup(group);
   const items = state.items.filter((item) => group.item_ids.includes(item.id) && graftVisible("credential", item.id));
@@ -5735,6 +5739,7 @@ function focusEnvironmentGroupAll(group) {
     children.prepend(caption);
     attachFocusChildren(li, node, children);
   }
+  graftPolicyContext = previousPolicyContext;
   return { li, node };
 }
 
@@ -5866,16 +5871,6 @@ function environmentLensRoot() {
     const entries = state.groups
       .map((group) => ({ id: group.id, node: focusEnvironmentGroupAll(group)?.li }))
       .filter((entry) => entry.node);
-    const assignedAssetGroups = new Set(state.groups.flatMap((group) => group.asset_group_ids || []));
-    for (const assetGroup of state.assetGroups.filter((group) => !assignedAssetGroups.has(group.id))) {
-      const node = focusEnvironmentAssetGroup(assetGroup)?.li;
-      if (node) entries.push({ id: `assetgroup:${assetGroup.id}`, node });
-    }
-    const assignedCredentialGroups = new Set(state.groups.flatMap((group) => group.credential_group_ids || []));
-    for (const credentialGroup of state.credentialGroups.filter((group) => !assignedCredentialGroups.has(group.id))) {
-      const node = focusEnvironmentCredentialGroup(credentialGroup)?.li;
-      if (node) entries.push({ id: `credentialgroup:${credentialGroup.id}`, node });
-    }
     return { entries, scope: "focus:environment:all" };
   }
   if (environmentLens === "agents") {
@@ -5973,6 +5968,14 @@ function renderEnvironmentFocus() {
   container.textContent = "";
   if (top.children.length) container.append(top);
   applyFocusHierarchy(container);
+  for (const button of container.querySelectorAll(".remove-from-policy")) {
+    const li = button.closest("li.env-focus-item");
+    const group = li ? graftParentPolicy(li) : null;
+    if (!group) {
+      if (li?.dataset.kind === "group" && groupById(li.dataset.nodeId)) continue;
+      button.remove();
+    }
+  }
   expandFocusTree(container);
   } finally {
     renderingGraft = false;

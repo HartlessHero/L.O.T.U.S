@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.67 — 2026-12-16
+
+- Graft rendering now pins exclusions to the policy being rendered, so X removes a credential or group even when another node is selected.
+- X is only shown on rows that belong to a policy; unassigned inventory stays in the right-hand inventory panel.
+- The Graft tree no longer lists unassigned inventory groups as if they were policy roots.
+
 ## 0.31.66 — 2026-12-16
 
 - Policy exclusions are returned with each group and applied to the Graft tree, so an item removed with X disappears from that policy while inventory pages still show it.
