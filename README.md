@@ -117,20 +117,23 @@ model and the invariant-to-test map.
 
 ## Quick start
 
-Requirements: Rust 1.100.1 or newer, a Linux host, and enough `RLIMIT_MEMLOCK`
-for the daemon to lock its key pages. For a full deployment, use the provided
-systemd unit rather than running the daemon as your login user.
+Requirements: Rust 1.100.1 or newer and a Linux host. Release builds refuse to
+start unless `mlockall` succeeds; local development uses the debug build, which
+only warns when the default `RLIMIT_MEMLOCK` is too small. For a full deployment,
+use the provided systemd units and their `LimitMEMLOCK=infinity` setting rather
+than running the daemon as your login user.
 
 ```sh
 git clone https://github.com/hodlhart/lotusbearer.git
 cd lotusbearer
 
-cargo build --release
+# Local development build (tolerates the usual 8 MiB memlock limit).
+cargo build -p lotusd
 
 # Local development data directory and GUI on loopback.
 mkdir -p ./data
 chmod 700 ./data
-./target/release/lotusd --data-dir ./data
+./target/debug/lotusd --data-dir ./data
 ```
 
 Open <http://127.0.0.1:8710>, create the vault, and save the 24-word recovery
@@ -164,14 +167,15 @@ a forward opened in a service container binds a port the browser cannot see.
 This SSH path is for administration. It is separate from the optional network
 GUI listener and from the agent TLS listener.
 
-For a systemd deployment, copy `deploy/config.toml` and
-`deploy/lotusd.service` into place, create the `lotus` and `lotus-agents`
-accounts and directories described in [`docs/build.md`](docs/build.md), install
-the `lotusd`, `lotus`, and `lotus-mcp` binaries, then:
+For a systemd deployment, copy `deploy/config.toml`, `deploy/lotusd.service` and
+`deploy/lotus-exec.service` into place, create the `lotus`, `lotusexec` and
+`lotus-agents` accounts and directories described in [`docs/build.md`](docs/build.md),
+seed `/etc/lotus-bearer/known_hosts` for the executor, install the `lotusd`,
+`lotus`, `lotus-mcp` and `lotus-exec` binaries, then:
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl enable --now lotusd
+sudo systemctl enable --now lotusd lotus-exec
 ```
 
 ## MCP for agents
@@ -206,7 +210,7 @@ mcp_servers:
     connect_timeout: 20
 ```
 
-The broker exposes eleven tools:
+The broker exposes twelve tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -216,6 +220,7 @@ The broker exposes eleven tools:
 | `list_credentials` | List metadata for credentials this agent may request |
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
 | `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password |
+| `snmp_request` | Use an SNMPv3 credential against an authorized asset without receiving its auth or privacy passwords |
 | `proxy_request` | Make an HTTP request without receiving the token. An explicit route is used when present; otherwise the broker builds an ephemeral route from the credential's effective asset alignment. |
 | `propose_change` | Stage a credential, target, asset-group, environment or host-key change for the Bearer to review and approve. Credential proposals may include a write-only secret; `host_key.trust` stages a public SSH host key and fingerprint. |
 | `list_proposals` | List this agent's staged proposals and their status. |
@@ -270,7 +275,8 @@ request only.
 - Brokered SSH and HTTP run through the daemon or executor; the agent receives
   output or the response, not the secret. Access is limited by the assets
   authorized for the agent and credential. Automatic proxy routes are derived
-  per request and never stored; `known_hosts` is pinned.
+  per request and never stored; SSH host keys require Bearer approval and pinned
+  `known_hosts`.
 - Domain destinations are resolved once at use and pinned. Loopback, link-local,
   multicast and broadcast answers are refused, and private/ULA answers require the
   asset's **Allow private network addresses** flag, so a rebinding DNS answer cannot
