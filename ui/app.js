@@ -4450,6 +4450,18 @@ function graftDirectMembership(group, kind, id) {
 async function removeFromGraftPolicy(li, kind, id, title) {
   const group = graftParentPolicy(li);
   if (!group) {
+    const policy = kind === "group" ? groupById(id) : null;
+    if (policy) {
+      if (!window.confirm(`Delete policy ${policy.name}? This removes the policy and everything in it. Inventory is untouched.`)) return;
+      try {
+        await api(`/api/groups/${id}/delete`, { method: "POST" });
+        await loadManagement();
+        message("Policy deleted.");
+      } catch (error) {
+        message(error.message, "error");
+      }
+      return;
+    }
     message(`${title} is inventory, not a member of a Graft policy.`, "error");
     return;
   }
@@ -4799,7 +4811,7 @@ function appendGroupCredentialGroups(group, items, parent, key) {
   for (const { credentialGroup, members } of entries) {
     const node = focusNode(
       "credentialgroup",
-      `${key}:credentialgroup:${credentialGroup.id}`,
+      credentialGroup.id,
       credentialGroup.name,
       `${plural(members.length, "credential", "credentials")} · credential group`,
       "credential group",
@@ -5653,6 +5665,7 @@ function renderEnvironmentFocus() {
     const li = button.closest("li.env-focus-item");
     const group = li ? graftParentPolicy(li) : null;
     if (!group) {
+      if (li?.dataset.kind === "group" && groupById(li.dataset.nodeId)) continue;
       button.remove();
       continue;
     }

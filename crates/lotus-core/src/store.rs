@@ -3756,19 +3756,51 @@ impl Store {
                 "DELETE FROM group_assets WHERE group_id = ?1 AND asset_id = ?2",
                 params![group_id, entity_id],
             )?,
-            "assetgroup" => self.conn.execute(
-                "DELETE FROM group_asset_groups WHERE group_id = ?1 AND asset_group_id = ?2",
-                params![group_id, entity_id],
-            )?,
-            "agentgroup" => self.conn.execute(
-                "DELETE FROM group_agent_groups WHERE group_id = ?1 AND agent_group_id = ?2",
-                params![group_id, entity_id],
-            )?,
-            "credentialgroup" => self.conn.execute(
-                "DELETE FROM group_credential_groups
-                 WHERE group_id = ?1 AND credential_group_id = ?2",
-                params![group_id, entity_id],
-            )?,
+            "assetgroup" => {
+                let direct = self.conn.execute(
+                    "DELETE FROM group_assets
+                     WHERE group_id = ?1 AND asset_id IN (
+                       SELECT asset_id FROM asset_group_assets WHERE asset_group_id = ?2
+                     )",
+                    params![group_id, entity_id],
+                )?;
+                let link = self.conn.execute(
+                    "DELETE FROM group_asset_groups
+                     WHERE group_id = ?1 AND asset_group_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+                direct + link
+            }
+            "agentgroup" => {
+                let direct = self.conn.execute(
+                    "DELETE FROM group_agents
+                     WHERE group_id = ?1 AND agent_id IN (
+                       SELECT agent_id FROM agent_group_agents WHERE agent_group_id = ?2
+                     )",
+                    params![group_id, entity_id],
+                )?;
+                let link = self.conn.execute(
+                    "DELETE FROM group_agent_groups
+                     WHERE group_id = ?1 AND agent_group_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+                direct + link
+            }
+            "credentialgroup" => {
+                let direct = self.conn.execute(
+                    "DELETE FROM group_items
+                     WHERE group_id = ?1 AND item_id IN (
+                       SELECT item_id FROM credential_group_items WHERE credential_group_id = ?2
+                     )",
+                    params![group_id, entity_id],
+                )?;
+                let link = self.conn.execute(
+                    "DELETE FROM group_credential_groups
+                     WHERE group_id = ?1 AND credential_group_id = ?2",
+                    params![group_id, entity_id],
+                )?;
+                direct + link
+            }
             "credential" => {
                 let item = ItemId::from_hex(entity_id).map_err(|_| StoreError::NotFound)?;
                 self.conn.execute(
@@ -4073,11 +4105,30 @@ impl Store {
     }
 
     pub fn delete_group(&self, id: &str) -> Result<(), StoreError> {
+        let group = self.get_group(id)?;
+        let agent_ids = group.agent_ids.clone();
+        let item_ids: Vec<ItemId> = group
+            .item_ids
+            .iter()
+            .filter_map(|hex| ItemId::from_hex(hex).ok())
+            .collect();
         let changed = self
             .conn
             .execute("DELETE FROM groups WHERE id = ?1", params![id])?;
         if changed == 0 {
             return Err(StoreError::NotFound);
+        }
+        for agent_id in &agent_ids {
+            for item in &item_ids {
+                if self.agent_group_item_allowed(agent_id, item)? {
+                    continue;
+                }
+                self.conn.execute(
+                    "DELETE FROM policies
+                     WHERE agent_id = ?1 AND item_id = ?2 AND mode = 'grant'",
+                    params![agent_id, &item.0[..]],
+                )?;
+            }
         }
         Ok(())
     }
@@ -5378,6 +5429,81 @@ mod tests {
             .expect("delete group");
         assert!(store.list_policies(&vault).expect("policies").is_empty());
         assert!(store.get_item(&vault, &item).is_ok());
+    }
+
+    #[test]
+    fn unlinking_a_group_reference_removes_its_members_from_the_policy() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("cascade-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let folder = store
+            .create_credential_group("Folder", None, &[item.to_hex()])
+            .expect("credential group");
+        let group = store
+            .create_group(
+                "Cascade",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                std::slice::from_ref(&folder.id),
+                std::slice::from_ref(&agent.id),
+                &[],
+                &[],
+            )
+            .expect("group");
+        assert_eq!(group.item_ids, vec![item.to_hex()]);
+        store
+            .set_policy(&vault, &agent.id, &item, GrantMode::Grant, false, None)
+            .expect("policy");
+
+        let (removed, revoked) = store
+            .unlink_group_member(&group.id, "credentialgroup", &folder.id)
+            .expect("unlink credential group");
+        assert!(removed);
+        assert_eq!(revoked, 1);
+        let refreshed = store.get_group(&group.id).expect("group after unlink");
+        assert!(refreshed.item_ids.is_empty());
+        assert!(refreshed.credential_group_ids.is_empty());
+        assert!(store.get_item(&vault, &item).is_ok());
+        assert!(store.list_policies(&vault).expect("policies").is_empty());
+    }
+
+    #[test]
+    fn deleting_a_policy_revokes_its_grants() {
+        let (store, vault) = initialized();
+        let item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("item");
+        let signing = crate::AgentKey::generate();
+        let agent = store
+            .create_agent("policy-agent", &signing.verifying_key_hex())
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Policy",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&item),
+                &[],
+                std::slice::from_ref(&agent.id),
+                &[],
+                &[],
+            )
+            .expect("group");
+        store
+            .set_policy(&vault, &agent.id, &item, GrantMode::Grant, false, None)
+            .expect("policy");
+        assert_eq!(store.list_policies(&vault).expect("policies").len(), 1);
+
+        store.delete_group(&group.id).expect("delete policy");
+        assert!(store.list_policies(&vault).expect("policies").is_empty());
     }
 
     fn payload() -> ItemPayload {

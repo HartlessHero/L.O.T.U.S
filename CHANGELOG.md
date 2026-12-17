@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.49 — 2026-12-16
+
+- Every group row in a Graft now has the X: credential groups, asset groups, agent groups, and the policy root.
+- Removing a group removes the reference and its members from that policy. Any direct duplicate of a member is removed too. Inventory is untouched.
+- Deleting a policy root removes the policy and revokes the grants it provided.
+
 ## 0.31.48 — 2026-12-16
 
 - Enrollment approval now adds the new agent to the selected inventory agent groups, then applies every Graft that references those groups. Approval never edits an agent group.
