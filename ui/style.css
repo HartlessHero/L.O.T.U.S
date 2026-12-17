@@ -142,6 +142,18 @@ main { max-width: 1440px; margin: 0 auto; padding: 1rem 1.2rem 2rem; }
 .sidebar-toggle .nav-icon { width: 1rem; height: 1rem; transition: transform 120ms ease; }
 #vault-view:not(.sidebar-collapsed) .sidebar-toggle .nav-icon { transform: rotate(180deg); }
 .nav-icon { width: 1.05rem; height: 1.05rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.nav-badge {
+  margin-left: auto;
+  min-width: 1.25rem;
+  padding: 0.04rem 0.32rem;
+  border-radius: 999px;
+  background: var(--gold);
+  color: var(--bg);
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+}
 .sidebar-nav .tab { display: flex; align-items: center; gap: 0.55rem; }
 .sidebar-footer button { display: flex; align-items: center; justify-content: center; gap: 0.35rem; }
 #vault-view.sidebar-collapsed { grid-template-columns: 4.2rem minmax(0, 1fr); }

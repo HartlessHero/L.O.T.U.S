@@ -603,6 +603,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/grants/{id}/deny", post(deny_grant))
         .route("/api/grants/{id}/revoke", post(revoke_grant))
         .route("/api/proposals", get(list_proposals))
+        .route("/api/proposals/pending-count", get(pending_proposal_count))
         .route("/api/proposals/{id}", get(get_proposal))
         .route("/api/proposals/{id}/approve", post(approve_proposal))
         .route("/api/proposals/{id}/reject", post(reject_proposal))
@@ -6089,6 +6090,24 @@ async fn list_proposals(
         .map(|proposal| proposal_json(&inner, vault, proposal))
         .collect();
     Ok(Json(json!({ "proposals": body, "pending": pending })).into_response())
+}
+
+async fn pending_proposal_count(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let inner = state.lock_inner();
+    check_session(&inner, &headers, &state, false)?;
+    if inner.vault.is_none() {
+        return Err(api_error(StatusCode::LOCKED, "locked"));
+    }
+    let vault = inner.vault.as_ref().expect("checked");
+    let pending = inner
+        .store
+        .list_proposals(vault, None, Some(ProposalStatus::Pending))
+        .map_err(|error| internal(&error))?
+        .len();
+    Ok(Json(json!({ "pending": pending })).into_response())
 }
 
 async fn get_proposal(
@@ -14153,6 +14172,18 @@ mod tests {
         let response = app
             .clone()
             .oneshot(authed(
+                request(Method::GET, "/api/proposals/pending-count", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("pending count");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["pending"], 1);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
                 request(
                     Method::POST,
                     &format!("/api/proposals/{proposal_id}/approve"),
@@ -14167,6 +14198,18 @@ mod tests {
         let approved = body(response).await;
         assert_eq!(approved["status"], "approved");
         assert_eq!(approved["applied"]["target_label"], "Proposal target");
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/proposals/pending-count", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("pending count after approval");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["pending"], 0);
 
         let response = app
             .clone()

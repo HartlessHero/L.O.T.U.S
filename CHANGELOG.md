@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.32.1 — 2026-12-17
+
+- The Proposals navigation item shows a live count of open proposals and hides the badge when none are open.
+- A lightweight `GET /api/proposals/pending-count` endpoint backs the count without loading proposal history.
+
 ## 0.32.0 — 2026-12-17
 
 - Brokered SSH host keys are now Bearer-approved and persisted as public metadata.

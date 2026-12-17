@@ -14,6 +14,7 @@ const state = {
   agentGroups: [],
   enrollments: [],
   proposals: [],
+  pendingProposalCount: 0,
   proposalFilter: "pending",
   seasons: [],
   groupSeasons: [],
@@ -666,6 +667,12 @@ async function refreshStatus({ full = true } = {}) {
     await loadManagement();
     await loadTlsStatus();
     await loadGuiStatus();
+  } else if (status.initialized && !status.locked && state.session) {
+    await refreshPendingProposalCount();
+  }
+  if (!status.initialized || status.locked || needsSession) {
+    state.pendingProposalCount = 0;
+    renderProposalBadge();
   }
   return status;
 }
@@ -1030,6 +1037,10 @@ async function loadManagement() {
   state.credentialGroups = credentialGroups.credential_groups || [];
   state.items = items.items || [];
   state.proposals = proposals.proposals || [];
+  state.pendingProposalCount = Number.isInteger(proposals.pending)
+    ? proposals.pending
+    : state.proposals.filter((proposal) => proposal.status === "pending").length;
+  renderProposalBadge();
   if (!graftLayoutsLoaded) {
     state.graftLayouts = layouts.layouts || {};
     state.graftOrders = layouts.orders || {};
@@ -1160,6 +1171,32 @@ function proposalCounts() {
     approved: state.proposals.filter((proposal) => proposalMatchesFilter(proposal, "approved")).length,
     deleted: state.proposals.filter((proposal) => proposalMatchesFilter(proposal, "deleted")).length,
   };
+}
+
+function renderProposalBadge() {
+  const badge = el("proposals-badge");
+  if (!badge) return;
+  const count = state.pendingProposalCount;
+  badge.hidden = count === 0;
+  badge.textContent = count > 0 ? String(count) : "";
+  badge.setAttribute("aria-label", count > 0 ? `${count} open proposal${count === 1 ? "" : "s"}` : "");
+  const tab = document.querySelector('[data-tab="proposals"]');
+  if (tab) tab.title = count > 0 ? `Proposals (${count} open)` : "Proposals";
+}
+
+async function refreshPendingProposalCount() {
+  if (!state.session || !state.status || !state.status.initialized || state.status.locked) {
+    state.pendingProposalCount = 0;
+    renderProposalBadge();
+    return;
+  }
+  try {
+    const data = await api("/api/proposals/pending-count");
+    state.pendingProposalCount = Number.isInteger(data.pending) ? data.pending : 0;
+    renderProposalBadge();
+  } catch {
+    // The next status poll updates the session state.
+  }
 }
 
 function setProposalFilter(filter) {
