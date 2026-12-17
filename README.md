@@ -178,6 +178,51 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now lotusd lotus-exec
 ```
 
+## Updating an installation
+
+Back up before every update. Schema changes are forward-only: a newer daemon
+migrates the vault on startup, and an older daemon cannot restore a backup made
+by a newer schema. Review [`CHANGELOG.md`](CHANGELOG.md) first.
+
+1. Create a backup from **Backups** in the GUI, or from the CLI:
+
+   ```sh
+   lotus backup --data-dir /var/lib/lotus-bearer \
+     --out ~/lotus-backup.lotus --passphrase-file ~/.lotus-pass
+   ```
+
+2. Fetch and build the current `main` branch:
+
+   ```sh
+   git pull --ff-only
+   cargo build --release --locked
+   ```
+
+   Until tagged release artifacts are published, `main` is the update source.
+
+3. Stop the services, replace the binaries, and restart:
+
+   ```sh
+   sudo systemctl stop lotusd lotus-exec
+   sudo install -m 0755 \
+     target/release/lotus target/release/lotusd target/release/lotus-mcp \
+     target/release/lotus-exec target/release/lotus-verify target/release/lotus-release \
+     /usr/local/bin/
+   sudo systemctl start lotusd lotus-exec
+   sudo systemctl status --no-pager lotusd lotus-exec
+   ```
+
+4. Verify the daemon and the deployment:
+
+   ```sh
+   curl -fsS http://127.0.0.1:8710/api/status
+   lotus doctor --data-dir /var/lib/lotus-bearer --socket /run/lotus-bearer/agent.sock
+   ```
+
+For a user-level install, use `systemctl --user` for the same stop/start
+commands on the units you installed, and install the binaries into
+`~/.local/bin` instead of `/usr/local/bin`.
+
 ## MCP for agents
 
 `lotus-mcp` is the key-owning broker. It is a stdio MCP server, so the MCP
