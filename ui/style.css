@@ -1099,6 +1099,7 @@ body.sheet-open { overflow: hidden; }
 .env-focus-legend.host i { background: var(--graft-asset); }
 .env-focus-hint { margin-left: auto; }
 .env-focus-inspector { display: flex; flex-direction: column; overflow: hidden; }
+.env-focus-inventory-rail { max-height: calc(100vh - 11rem); max-height: calc(100dvh - 11rem); }
 .env-focus-inspector-head { padding: 1rem 1rem 0.9rem; border-bottom: 1px solid var(--line-soft); }
 .env-focus-inventory-head { display: grid; gap: 0.55rem; }
 .env-focus-inventory-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; }

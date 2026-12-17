@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.78 — 2026-12-16
+
+- The inventory rail is height-bounded to the viewport and scrolls as one column, with its header and + New Graft fixed.
+
 ## 0.31.77 — 2026-12-16
 
 - Click placement accepts a click anywhere on a tree row, not only the row label.
