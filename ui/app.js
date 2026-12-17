@@ -4736,6 +4736,65 @@ async function renamePolicyRoot(id) {
   message(`Policy renamed to ${name}.`);
 }
 
+async function renameFocusNode(kind, id, title) {
+  const next = window.prompt(`Rename ${title}`, title);
+  if (!next || !next.trim() || next.trim() === title) return;
+  const name = next.trim().slice(0, 128);
+  if (kind === "group") {
+    const group = groupById(id);
+    if (!group) return;
+    await saveGroupPayload(group, { name });
+  } else if (kind === "agent") {
+    await api(`/api/agents/${id}`, { method: "POST", body: JSON.stringify({ name }) });
+    await loadManagement();
+  } else if (kind === "credential") {
+    await api(`/api/items/${id}/rename`, { method: "POST", body: JSON.stringify({ name }) });
+    await loadManagement();
+  } else if (kind === "credentialgroup") {
+    const group = state.credentialGroups.find((entry) => entry.id === id);
+    if (!group) return;
+    await api(`/api/credential-groups/${id}`, {
+      method: "POST",
+      body: JSON.stringify({ name, description: group.description || "", item_ids: group.item_ids || [] }),
+    });
+    await loadManagement();
+  } else if (kind === "assetgroup") {
+    const group = state.assetGroups.find((entry) => entry.id === id);
+    if (!group) return;
+    await api(`/api/asset-groups/${id}`, {
+      method: "POST",
+      body: JSON.stringify({ name, description: group.description || "", asset_ids: group.asset_ids || [] }),
+    });
+    await loadManagement();
+  } else if (kind === "agentgroup") {
+    const group = state.agentGroups.find((entry) => entry.id === id);
+    if (!group) return;
+    await api(`/api/agent-groups/${id}`, {
+      method: "POST",
+      body: JSON.stringify({ name, description: group.description || "", agent_ids: group.agent_ids || [] }),
+    });
+    await loadManagement();
+  } else if (kind === "asset") {
+    const asset = state.assets.find((entry) => entry.id === id);
+    if (!asset) return;
+    await api(`/api/assets/${id}`, {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        kind: asset.kind || "domain",
+        address: asset.address || "",
+        port: asset.port || 0,
+        allow_private: Boolean(asset.allow_private),
+        notes: asset.notes || "",
+      }),
+    });
+    await loadManagement();
+  } else {
+    return;
+  }
+  message(`Renamed to ${name}.`);
+}
+
 function deleteInventoryNode(kind, id, title) {
   if (kind === "credential") return deleteCredentialById(id);
   if (kind === "asset") return deleteAssetFromTree(id);
@@ -4870,21 +4929,21 @@ function focusNode(kind, id, title, subtitle, badge = "", options = {}) {
     });
     tools.append(remove);
   }
+  if (renderingGraft && ["group", "agentgroup", "agent", "credential", "credentialgroup", "asset", "assetgroup"].includes(kind)) {
+    const rename = focusToolButton(
+      "rename-row",
+      `Rename ${title}`,
+      `Rename ${title}`,
+      toolSvg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
+    );
+    rename.addEventListener("click", (event) => {
+      event.stopPropagation();
+      renameFocusNode(kind, id, title).catch((error) => message(error.message, "error"));
+    });
+    tools.append(rename);
+  }
   if (renderingGraft && inventoryKinds.includes(kind)) {
     const policyRoot = Boolean(options.policyRoot);
-    if (policyRoot) {
-      const rename = focusToolButton(
-        "rename-policy",
-        `Rename ${title}`,
-        `Rename policy ${title}`,
-        toolSvg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
-      );
-      rename.addEventListener("click", (event) => {
-        event.stopPropagation();
-        renamePolicyRoot(id).catch((error) => message(error.message, "error"));
-      });
-      tools.append(rename);
-    }
     const label = policyRoot ? `Delete policy ${title}` : `Remove ${title} from this policy`;
     const hint = policyRoot
       ? "Delete this policy and its access; the inventory objects stay"

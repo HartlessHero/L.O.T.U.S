@@ -531,6 +531,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/gui", get(gui_status).post(update_gui))
         .route("/api/items", get(list_items).post(create_item))
         .route("/api/items/{id}", post(update_item))
+        .route("/api/items/{id}/rename", post(rename_item))
         .route("/api/items/{id}/delete", post(delete_item))
         .route("/api/items/{id}/reveal", post(reveal_item))
         .route(
@@ -2295,6 +2296,42 @@ async fn create_item(
         Json(json!({"id": id.to_hex(), "version": 1})),
     )
         .into_response())
+}
+
+async fn rename_item(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<AgentRenameRequest>,
+) -> Result<Response, ApiError> {
+    let id =
+        ItemId::from_hex(&id).map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad item id"))?;
+    let name = request.name.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "credential name must be 1 to 128 characters",
+        ));
+    }
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    audit_optional(
+        &mut inner,
+        "item.rename",
+        Decision::Allow,
+        Some("gui"),
+        Some(format!("item:{}", id.to_hex())),
+    )?;
+    let vault = inner
+        .vault
+        .take()
+        .ok_or_else(|| api_error(StatusCode::LOCKED, "locked"))?;
+    let result = inner.store.rename_item(&vault, &id, name);
+    inner.vault = Some(vault);
+    let item = result.map_err(|error| internal(&error))?;
+    Ok(Json(json!({"ok": true, "name": item.payload.name})).into_response())
 }
 
 async fn update_item(

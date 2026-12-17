@@ -1674,6 +1674,19 @@ impl Store {
         })
     }
 
+    /// Rename an existing item without changing its type or secret material.
+    pub fn rename_item(
+        &mut self,
+        vault: &VaultKey,
+        id: &ItemId,
+        name: &str,
+    ) -> Result<StoredItem, StoreError> {
+        let mut item = self.get_item(vault, id)?;
+        item.payload.name = name.to_string();
+        self.update_item(vault, id, &item.payload)?;
+        self.get_item(vault, id)
+    }
+
     /// Re-encrypt an item at the next version. Returns the new version.
     pub fn update_item(
         &mut self,
@@ -7661,6 +7674,11 @@ mod tests {
         let stored = store.get_item(&vault, &id).unwrap();
         assert_eq!(stored.version, 2);
         assert_eq!(stored.payload.secret, b"a new secret");
+
+        let renamed = store.rename_item(&vault, &id, "Renamed").unwrap();
+        assert_eq!(renamed.version, 3);
+        assert_eq!(renamed.payload.name, "Renamed");
+        assert_eq!(renamed.payload.secret, b"a new secret");
 
         store.delete_item(&id).unwrap();
         assert_eq!(store.count().unwrap(), 0);

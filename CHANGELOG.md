@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.73 — 2026-12-16
+
+- Every editable Graft row now has the rename pencil: policies, agent groups, agents, credentials, credential groups, assets, and asset groups.
+- Credential rename goes through a dedicated endpoint so the stored secret is re-encrypted unchanged.
+
 ## 0.31.72 — 2026-12-16
 
 - Policy roots in the Agents lens now carry the same rename and removal controls and apply their own exclusions.
