@@ -26,7 +26,7 @@ use crate::recovery::{RecoveryEnvelope, RecoveryKey, unwrap_vault, wrap_vault};
 use crate::secret::VaultKey;
 use crate::vault::{create_vault, open_secret, seal_secret, unlock_vault, wrap_vault_key};
 
-const SCHEMA_VERSION: &str = "20";
+const SCHEMA_VERSION: &str = "21";
 const SUITE_AEAD: &str = "v1:xchacha20poly1305";
 const AUDIT_KEY_META: &str = "audit_signing_key";
 const AUDIT_KEY_AAD: &[u8] = b"lotus-bearer:audit-signing-key:v1";
@@ -87,6 +87,7 @@ pub struct Group {
     pub agent_group_ids: Vec<String>,
     pub group_ref_ids: Vec<String>,
     pub asset_ids: Vec<String>,
+    pub direct_asset_ids: Vec<String>,
     pub asset_group_ids: Vec<String>,
     pub exclusions: Vec<GraftExclusion>,
     pub created_at: String,
@@ -131,6 +132,7 @@ pub struct AgentGroup {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    pub can_unlock: bool,
     pub agent_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -515,6 +517,7 @@ CREATE TABLE IF NOT EXISTS agent_groups (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL COLLATE NOCASE UNIQUE,
     description TEXT,
+    can_unlock  INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 ) STRICT;
@@ -522,6 +525,30 @@ CREATE TABLE IF NOT EXISTS agent_groups (
 CREATE TABLE IF NOT EXISTS agent_group_agents (
     agent_group_id TEXT NOT NULL REFERENCES agent_groups(id) ON DELETE CASCADE,
     agent_id       TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    PRIMARY KEY(agent_group_id, agent_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_group_unlock_keys (
+    agent_group_id TEXT PRIMARY KEY REFERENCES agent_groups(id) ON DELETE CASCADE,
+    key_nonce      BLOB NOT NULL,
+    key_cipher     BLOB NOT NULL,
+    created_at     TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_group_unlock_vault (
+    agent_group_id TEXT PRIMARY KEY REFERENCES agent_groups(id) ON DELETE CASCADE,
+    nonce          BLOB NOT NULL,
+    ciphertext     BLOB NOT NULL,
+    created_at     TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_group_unlock_wraps (
+    agent_group_id TEXT NOT NULL REFERENCES agent_groups(id) ON DELETE CASCADE,
+    agent_id       TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    kem_ciphertext BLOB NOT NULL,
+    nonce          BLOB NOT NULL,
+    ciphertext     BLOB NOT NULL,
+    created_at     TEXT NOT NULL,
     PRIMARY KEY(agent_group_id, agent_id)
 ) STRICT;
 
@@ -970,6 +997,38 @@ fn refresh_group_effective_agents_view(conn: &Connection) -> Result<(), rusqlite
     conn.execute_batch(GROUP_EFFECTIVE_AGENTS_VIEW)
 }
 
+/// Effective assets for an access group: direct assets plus the members of
+/// every asset group the Graft references, honoring policy-local exclusions.
+const GROUP_EFFECTIVE_ASSETS_VIEW: &str = r#"
+DROP VIEW IF EXISTS group_effective_assets;
+CREATE VIEW group_effective_assets AS
+SELECT closure.group_id, ga.asset_id
+FROM group_closure closure
+JOIN group_assets ga ON ga.group_id = closure.member_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND exclusion.kind = 'asset' AND exclusion.entity_id = ga.asset_id
+)
+UNION
+SELECT closure.group_id, aga.asset_id
+FROM group_closure closure
+JOIN group_asset_groups gag ON gag.group_id = closure.member_group_id
+JOIN asset_group_assets aga ON aga.asset_group_id = gag.asset_group_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM graft_exclusions exclusion
+    WHERE exclusion.group_id = closure.group_id
+      AND (
+          (exclusion.kind = 'assetgroup' AND exclusion.entity_id = gag.asset_group_id)
+          OR (exclusion.kind = 'asset' AND exclusion.entity_id = aga.asset_id)
+      )
+);
+"#;
+
+fn refresh_group_effective_assets_view(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(GROUP_EFFECTIVE_ASSETS_VIEW)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -1364,17 +1423,22 @@ impl Store {
         ensure_v14_columns(&conn)?;
         ensure_v15_columns(&conn)?;
         ensure_v16_columns(&conn)?;
+        ensure_v21_columns(&conn)?;
         refresh_group_effective_items_view(&conn)?;
         refresh_group_effective_agents_view(&conn)?;
+        refresh_group_effective_assets_view(&conn)?;
 
         if let Some(raw) = meta_get(&conn, "schema_version")? {
             let version = std::str::from_utf8(&raw).map_err(|_| StoreError::Corrupt("schema"))?;
-            if version != "19" && version != "20" {
+            if version != "19" && version != "20" && version != "21" {
                 migrate_v19_agent_groups(&conn)?;
                 refresh_group_effective_agents_view(&conn)?;
             }
             match version {
-                "20" => {}
+                "21" => {}
+                "20" => {
+                    meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
+                }
                 "19" => {
                     meta_insert(&conn, "schema_version", SCHEMA_VERSION.as_bytes())?;
                 }
@@ -3883,6 +3947,16 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn group_effective_asset_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT asset_id FROM group_effective_assets
+             WHERE group_id = ?1 ORDER BY asset_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn group_asset_group_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT DISTINCT gag.asset_group_id
@@ -4640,6 +4714,7 @@ impl Store {
         name: &str,
         description: Option<&str>,
         agent_ids: &[String],
+        can_unlock: bool,
     ) -> Result<AgentGroup, StoreError> {
         let name = valid_group_name(name)?;
         for agent_id in agent_ids {
@@ -4649,9 +4724,9 @@ impl Store {
         let now = now_rfc3339()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO agent_groups (id, name, description, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![id, name, description, now],
+            "INSERT INTO agent_groups (id, name, description, can_unlock, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, name, description, can_unlock, now],
         )
         .map_err(group_error)?;
         for agent_id in agent_ids {
@@ -4676,10 +4751,10 @@ impl Store {
     }
 
     pub fn get_agent_group(&self, id: &str) -> Result<AgentGroup, StoreError> {
-        let row: Option<(String, String, Option<String>, String, String)> = self
+        let row: Option<(String, String, Option<String>, bool, String, String)> = self
             .conn
             .query_row(
-                "SELECT id, name, description, created_at, updated_at
+                "SELECT id, name, description, can_unlock, created_at, updated_at
                  FROM agent_groups WHERE id = ?1",
                 params![id],
                 |row| {
@@ -4689,16 +4764,19 @@ impl Store {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
             .optional()?;
-        let (id, name, description, created_at, updated_at) = row.ok_or(StoreError::NotFound)?;
+        let (id, name, description, can_unlock, created_at, updated_at) =
+            row.ok_or(StoreError::NotFound)?;
         Ok(AgentGroup {
             agent_ids: self.agent_group_agent_ids(&id)?,
             id,
             name,
             description,
+            can_unlock,
             created_at,
             updated_at,
         })
@@ -4860,7 +4938,8 @@ impl Store {
                 direct_agent_ids: self.group_direct_agent_ids(&id)?,
                 agent_group_ids: self.group_agent_group_ids(&id)?,
                 group_ref_ids: self.group_ref_ids(&id)?,
-                asset_ids: self.group_asset_ids(&id)?,
+                asset_ids: self.group_effective_asset_ids(&id)?,
+                direct_asset_ids: self.group_asset_ids(&id)?,
                 asset_group_ids: self.group_asset_group_ids(&id)?,
                 exclusions: self.group_exclusions(&id)?,
                 id,
@@ -4904,7 +4983,8 @@ impl Store {
             direct_agent_ids: self.group_direct_agent_ids(&id)?,
             agent_group_ids: self.group_agent_group_ids(&id)?,
             group_ref_ids: self.group_ref_ids(&id)?,
-            asset_ids: self.group_asset_ids(&id)?,
+            asset_ids: self.group_effective_asset_ids(&id)?,
+            direct_asset_ids: self.group_asset_ids(&id)?,
             asset_group_ids: self.group_asset_group_ids(&id)?,
             exclusions: self.group_exclusions(&id)?,
             id,
@@ -5176,6 +5256,144 @@ impl Store {
         Ok(wrapped)
     }
 
+    /// Enable or disable vault unlock for an inventory agent group and issue
+    /// ML-KEM-768 wraps to every active member that has a KEM public key. The
+    /// group key is sealed under the vault key; only its per-agent wraps are
+    /// usable while the vault is locked.
+    pub fn set_agent_group_unlock(
+        &self,
+        vault: &VaultKey,
+        agent_group_id: &str,
+        enabled: bool,
+    ) -> Result<u32, StoreError> {
+        if !enabled {
+            self.clear_agent_group_unlock(agent_group_id)?;
+            return Ok(0);
+        }
+        let group = self.get_agent_group(agent_group_id)?;
+        let key_aad = format!("lotus-bearer:agent-group-unlock-key:v1:{agent_group_id}");
+        let existing: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT key_nonce, key_cipher FROM agent_group_unlock_keys
+                 WHERE agent_group_id = ?1",
+                params![agent_group_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let group_key: [u8; aead::KEY_LEN] = if let Some((nonce, ciphertext)) = existing {
+            let nonce: [u8; aead::NONCE_LEN] = nonce
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("agent group key nonce"))?;
+            let plaintext = open_secret(
+                vault,
+                key_aad.as_bytes(),
+                &crate::envelope::AeadEnvelope { nonce, ciphertext },
+            )
+            .map_err(StoreError::Core)?;
+            plaintext
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("agent group key length"))?
+        } else {
+            let mut key = [0u8; aead::KEY_LEN];
+            getrandom::fill(&mut key).map_err(|_| StoreError::Core(Error::Randomness))?;
+            let sealed = seal_secret(vault, key_aad.as_bytes(), &key).map_err(StoreError::Core)?;
+            self.conn.execute(
+                "INSERT INTO agent_group_unlock_keys
+                 (agent_group_id, key_nonce, key_cipher, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    agent_group_id,
+                    sealed.nonce.as_slice(),
+                    sealed.ciphertext,
+                    now_rfc3339()?
+                ],
+            )?;
+            key
+        };
+
+        let mut nonce = [0u8; aead::NONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|_| StoreError::Core(Error::Randomness))?;
+        let vault_aad = format!("lotus-bearer:agent-group-unlock-vault:v1:{agent_group_id}");
+        let vault_cipher = aead::seal(&group_key, &nonce, vault_aad.as_bytes(), vault.expose())
+            .map_err(StoreError::Core)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO agent_group_unlock_vault
+             (agent_group_id, nonce, ciphertext, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                agent_group_id,
+                nonce.as_slice(),
+                vault_cipher,
+                now_rfc3339()?
+            ],
+        )?;
+
+        self.conn.execute(
+            "DELETE FROM agent_group_unlock_wraps WHERE agent_group_id = ?1",
+            params![agent_group_id],
+        )?;
+        let mut wrapped = 0u32;
+        for agent_id in &group.agent_ids {
+            let agent = self.get_agent(agent_id)?;
+            if agent.status != AgentStatus::Active {
+                continue;
+            }
+            let Some(kem_public_key) = agent.kem_public_key.as_deref() else {
+                continue;
+            };
+            let (kem_ciphertext, shared) =
+                kem::encapsulate(kem_public_key).map_err(StoreError::Core)?;
+            let mut wrap_nonce = [0u8; aead::NONCE_LEN];
+            getrandom::fill(&mut wrap_nonce).map_err(|_| StoreError::Core(Error::Randomness))?;
+            let wrap_aad =
+                format!("lotus-bearer:agent-group-agent-wrap:v1:{agent_group_id}:{agent_id}");
+            let ciphertext = aead::seal(&shared[..], &wrap_nonce, wrap_aad.as_bytes(), &group_key)
+                .map_err(StoreError::Core)?;
+            self.conn.execute(
+                "INSERT INTO agent_group_unlock_wraps
+                 (agent_group_id, agent_id, kem_ciphertext, nonce, ciphertext, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    agent_group_id,
+                    agent_id,
+                    hex::decode(kem_ciphertext)
+                        .map_err(|_| StoreError::Corrupt("kem ciphertext"))?,
+                    wrap_nonce.as_slice(),
+                    ciphertext,
+                    now_rfc3339()?
+                ],
+            )?;
+            wrapped += 1;
+        }
+        self.conn.execute(
+            "UPDATE agent_groups SET can_unlock = 1, updated_at = ?1 WHERE id = ?2",
+            params![now_rfc3339()?, agent_group_id],
+        )?;
+        Ok(wrapped)
+    }
+
+    /// Clear an agent group's unlock key, vault wrap, member wraps and flag.
+    pub fn clear_agent_group_unlock(&self, agent_group_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM agent_group_unlock_keys WHERE agent_group_id = ?1",
+            params![agent_group_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM agent_group_unlock_vault WHERE agent_group_id = ?1",
+            params![agent_group_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM agent_group_unlock_wraps WHERE agent_group_id = ?1",
+            params![agent_group_id],
+        )?;
+        self.conn.execute(
+            "UPDATE agent_groups SET can_unlock = 0, updated_at = ?1 WHERE id = ?2",
+            params![now_rfc3339()?, agent_group_id],
+        )?;
+        Ok(())
+    }
+
     /// Remove the direct agent unlock key, vault wrap and ML-KEM wrap. The
     /// group wraps are separate and are not touched.
     pub fn clear_agent_unlock(&self, agent_id: &str) -> Result<(), StoreError> {
@@ -5352,8 +5570,39 @@ impl Store {
             "SELECT g.id, g.name, w.kem_ciphertext, w.nonce, w.ciphertext
              FROM group_agent_wraps w
              JOIN groups g ON g.id = w.group_id
+             JOIN group_effective_agents gea
+               ON gea.group_id = w.group_id AND gea.agent_id = w.agent_id
              WHERE w.agent_id = ?1 AND g.can_unlock = 1
              ORDER BY g.name COLLATE NOCASE, g.id",
+        )?;
+        let rows = statement.query_map(params![agent_id], |row| {
+            Ok(AgentUnlockWrap {
+                group_id: row.get(0)?,
+                group_name: row.get(1)?,
+                kem_ciphertext: row.get(2)?,
+                nonce: row.get(3)?,
+                ciphertext: row.get(4)?,
+            })
+        })?;
+        let mut wraps = Vec::new();
+        for row in rows {
+            wraps.push(row?);
+        }
+        Ok(wraps)
+    }
+
+    pub fn list_agent_group_unlock_wraps(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<AgentUnlockWrap>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT ag.id, ag.name, w.kem_ciphertext, w.nonce, w.ciphertext
+             FROM agent_group_unlock_wraps w
+             JOIN agent_groups ag ON ag.id = w.agent_group_id
+             JOIN agent_group_agents aga
+               ON aga.agent_group_id = w.agent_group_id AND aga.agent_id = w.agent_id
+             WHERE w.agent_id = ?1 AND ag.can_unlock = 1
+             ORDER BY ag.name COLLATE NOCASE, ag.id",
         )?;
         let rows = statement.query_map(params![agent_id], |row| {
             Ok(AgentUnlockWrap {
@@ -5389,6 +5638,30 @@ impl Store {
             .try_into()
             .map_err(|_| StoreError::Corrupt("group vault nonce"))?;
         let aad = format!("lotus-bearer:group-unlock-vault:v1:{group_id}");
+        let plaintext =
+            aead::open(group_key, &nonce, aad.as_bytes(), &ciphertext).map_err(StoreError::Core)?;
+        VaultKey::from_slice(&plaintext).map_err(StoreError::Core)
+    }
+
+    pub fn open_agent_group_vault(
+        &self,
+        agent_group_id: &str,
+        group_key: &[u8],
+    ) -> Result<VaultKey, StoreError> {
+        let (nonce, ciphertext): (Vec<u8>, Vec<u8>) = self
+            .conn
+            .query_row(
+                "SELECT nonce, ciphertext FROM agent_group_unlock_vault
+                 WHERE agent_group_id = ?1",
+                params![agent_group_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        let nonce: [u8; aead::NONCE_LEN] = nonce
+            .try_into()
+            .map_err(|_| StoreError::Corrupt("agent group vault nonce"))?;
+        let aad = format!("lotus-bearer:agent-group-unlock-vault:v1:{agent_group_id}");
         let plaintext =
             aead::open(group_key, &nonce, aad.as_bytes(), &ciphertext).map_err(StoreError::Core)?;
         VaultKey::from_slice(&plaintext).map_err(StoreError::Core)
@@ -6161,6 +6434,16 @@ fn asset_error(error: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(error)
 }
 
+fn ensure_v21_columns(conn: &Connection) -> Result<(), StoreError> {
+    if !column_exists(conn, "agent_groups", "can_unlock")? {
+        conn.execute(
+            "ALTER TABLE agent_groups ADD COLUMN can_unlock INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn ensure_v16_columns(conn: &Connection) -> Result<(), StoreError> {
     if !column_exists(conn, "agent_enrollments", "csr_pem")? {
         conn.execute("ALTER TABLE agent_enrollments ADD COLUMN csr_pem TEXT", [])?;
@@ -6368,7 +6651,7 @@ mod tests {
             .create_agent("group-second", &second_key.verifying_key_hex())
             .expect("second agent");
         let inventory = store
-            .create_agent_group("Ops", None, std::slice::from_ref(&first.id))
+            .create_agent_group("Ops", None, std::slice::from_ref(&first.id), false)
             .expect("agent group");
         let graft = store
             .create_group_with_agent_groups(
@@ -6416,7 +6699,7 @@ mod tests {
             .insert_item(&vault, ItemType::Password, &payload())
             .expect("item");
         let inventory = store
-            .create_agent_group("Ops", None, &[first.id.clone(), second.id.clone()])
+            .create_agent_group("Ops", None, &[first.id.clone(), second.id.clone()], false)
             .expect("agent group");
         store
             .create_group_with_agent_groups(
@@ -6766,7 +7049,12 @@ mod tests {
             .create_agent("group-scope-second", &second_key.verifying_key_hex())
             .expect("second agent");
         let agent_group = store
-            .create_agent_group("Scoped agents", None, std::slice::from_ref(&first.id))
+            .create_agent_group(
+                "Scoped agents",
+                None,
+                std::slice::from_ref(&first.id),
+                false,
+            )
             .expect("agent group");
         let group = store
             .create_group(
@@ -7341,6 +7629,191 @@ mod tests {
             store
                 .list_agent_unlock_wraps(&agent.id)
                 .expect("wraps")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn agent_group_unlock_wraps_round_trip() {
+        let (store, vault) = initialized();
+        let signing = crate::AgentKey::generate();
+        let kem = crate::kem::AgentKemKey::generate();
+        let first = store
+            .create_agent_with_kem(
+                "group-unlock-first",
+                &signing.verifying_key_hex(),
+                Some(&kem.public_key_hex()),
+            )
+            .expect("first agent");
+        let second_signing = crate::AgentKey::generate();
+        let second = store
+            .create_agent("group-unlock-second", &second_signing.verifying_key_hex())
+            .expect("second agent");
+        let group = store
+            .create_agent_group(
+                "Unlock agents",
+                None,
+                &[first.id.clone(), second.id.clone()],
+                false,
+            )
+            .expect("agent group");
+        assert!(!group.can_unlock);
+
+        let wrapped = store
+            .set_agent_group_unlock(&vault, &group.id, true)
+            .expect("enable");
+        assert_eq!(wrapped, 1, "only the agent with a KEM key is wrapped");
+        assert!(store.get_agent_group(&group.id).expect("group").can_unlock);
+
+        let wraps = store
+            .list_agent_group_unlock_wraps(&first.id)
+            .expect("agent group wraps");
+        assert_eq!(wraps.len(), 1);
+        let wrap = &wraps[0];
+        assert_eq!(wrap.group_id, group.id);
+        let shared = kem.decapsulate(&wrap.kem_ciphertext).expect("decap");
+        let nonce: [u8; aead::NONCE_LEN] = wrap.nonce[..].try_into().expect("nonce");
+        let aad = format!(
+            "lotus-bearer:agent-group-agent-wrap:v1:{}:{}",
+            group.id, first.id
+        );
+        let group_key =
+            aead::open(&shared, &nonce, aad.as_bytes(), &wrap.ciphertext).expect("group key");
+        let opened = store
+            .open_agent_group_vault(&group.id, &group_key)
+            .expect("vault wrap");
+        assert_eq!(opened.expose(), vault.expose());
+        assert!(
+            store
+                .list_agent_group_unlock_wraps(&second.id)
+                .expect("second wraps")
+                .is_empty()
+        );
+
+        // Removing a member hides its wrap at unlock time.
+        store
+            .update_agent_group(
+                &group.id,
+                "Unlock agents",
+                None,
+                std::slice::from_ref(&second.id),
+            )
+            .expect("remove first");
+        assert!(
+            store
+                .list_agent_group_unlock_wraps(&first.id)
+                .expect("removed wraps")
+                .is_empty()
+        );
+
+        store
+            .set_agent_group_unlock(&vault, &group.id, false)
+            .expect("disable");
+        assert!(!store.get_agent_group(&group.id).expect("group").can_unlock);
+    }
+
+    #[test]
+    fn graft_asset_group_members_are_effective_assets() {
+        let (store, _vault) = initialized();
+        let first = store
+            .create_asset("Github", AssetKind::Url, "https://github.com/", 0, None)
+            .expect("first asset");
+        let second = store
+            .create_asset("Gitlab", AssetKind::Url, "https://gitlab.com/", 0, None)
+            .expect("second asset");
+        let asset_group = store
+            .create_asset_group("External", None, std::slice::from_ref(&first.id))
+            .expect("asset group");
+        let group = store
+            .create_group(
+                "Home Lab",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                &[],
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&asset_group.id),
+            )
+            .expect("graft");
+        let loaded = store.get_group(&group.id).expect("group");
+        assert_eq!(loaded.asset_ids, vec![first.id.clone()]);
+        assert!(loaded.direct_asset_ids.is_empty());
+
+        store
+            .update_asset_group(
+                &asset_group.id,
+                "External",
+                None,
+                &[first.id.clone(), second.id.clone()],
+            )
+            .expect("add member");
+        let refreshed = store.get_group(&group.id).expect("group after member add");
+        assert_eq!(refreshed.asset_ids.len(), 2);
+        assert!(refreshed.asset_ids.contains(&second.id));
+
+        store
+            .exclude_graft_member(&group.id, "asset", &second.id)
+            .expect("exclude asset");
+        let excluded = store.get_group(&group.id).expect("group after exclusion");
+        assert_eq!(excluded.asset_ids, vec![first.id.clone()]);
+
+        store
+            .unlink_group_member(&group.id, "assetgroup", &asset_group.id)
+            .expect("unlink asset group");
+        assert!(
+            store
+                .get_group(&group.id)
+                .expect("group after unlink")
+                .asset_ids
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn graft_unlock_wrap_requires_current_membership() {
+        let (store, vault) = initialized();
+        let signing = crate::AgentKey::generate();
+        let kem = crate::kem::AgentKemKey::generate();
+        let agent = store
+            .create_agent_with_kem(
+                "graft-unlock-agent",
+                &signing.verifying_key_hex(),
+                Some(&kem.public_key_hex()),
+            )
+            .expect("agent");
+        let group = store
+            .create_group(
+                "Unlock",
+                false,
+                true,
+                GroupAccessMode::Inherit,
+                &[],
+                &[],
+                std::slice::from_ref(&agent.id),
+                &[],
+                &[],
+            )
+            .expect("group");
+        store
+            .set_group_unlock(&vault, &group.id, true)
+            .expect("enable");
+        assert_eq!(
+            store
+                .list_agent_unlock_wraps(&agent.id)
+                .expect("wraps")
+                .len(),
+            1
+        );
+
+        store
+            .unlink_group_member(&group.id, "agent", &agent.id)
+            .expect("unlink");
+        assert!(
+            store
+                .list_agent_unlock_wraps(&agent.id)
+                .expect("wraps after unlink")
                 .is_empty()
         );
     }
@@ -7957,6 +8430,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(table, "host_keys");
+    }
+
+    #[test]
+    fn schema_20_adds_agent_group_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let mut store = Store::open(&path).unwrap();
+        let _vault = store
+            .initialize(b"passphrase", KdfParams::new(256, 2, 1).unwrap())
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE agent_group_unlock_wraps;
+                 DROP TABLE agent_group_unlock_vault;
+                 DROP TABLE agent_group_unlock_keys;
+                 ALTER TABLE agent_groups DROP COLUMN can_unlock;",
+            )
+            .unwrap();
+        meta_insert(&store.conn, "schema_version", b"20").unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            meta_get(&store.conn, "schema_version").unwrap().as_deref(),
+            Some(SCHEMA_VERSION.as_bytes())
+        );
+        assert!(column_exists(&store.conn, "agent_groups", "can_unlock").unwrap());
+        for table in [
+            "agent_group_unlock_keys",
+            "agent_group_unlock_vault",
+            "agent_group_unlock_wraps",
+        ] {
+            let found: String = store
+                .conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, table);
+        }
+        let group = store
+            .create_agent_group("Legacy unlock", None, &[], false)
+            .expect("create after migration");
+        assert!(!group.can_unlock);
     }
 
     #[test]

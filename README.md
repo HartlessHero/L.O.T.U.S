@@ -77,8 +77,9 @@
   SSH petals are green, proxy petals gold, and denials red. Automatic route
   creation is logged as `proxy.route`; there is no separate Requests page.
 - **Agent-owned identity.** ML-DSA-65 signs requests. ML-KEM-768 wraps the
-  unlock key for agents in an **unlock group**, so an agent can wake the vault
-  without ever receiving the passphrase.
+  unlock key for agents in an **unlock group** — a Graft marked to unlock, an
+  agent group marked to unlock, or a single agent with its own wrap — so an
+  agent can wake the vault without ever receiving the passphrase.
 - **MCP-native brokering.** `lotus-mcp` is a local stdio MCP server that owns the
   agent's private keys. An MCP client calls `enroll`, `unlock`,
   `list_credentials`, `ssh_exec`, `snmp_request` and `proxy_request`; key material

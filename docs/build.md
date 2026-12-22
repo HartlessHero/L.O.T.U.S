@@ -248,7 +248,10 @@ adds `assets`, `asset_groups`, `asset_group_assets`, `credential_assets`,
 `credential_asset_groups`, `group_assets` and `group_asset_groups`; v9 added direct per-agent
 unlock wraps and group access schedules; v11 adds proposals; v19 adds agent groups and effective
 views; v20 adds `host_keys`, the Bearer-approved public SSH host identities used to build each
-Brokered SSH request's `known_hosts` file. The earlier v6/v7/v14/v15/v16 migrations add the KEM,
+Brokered SSH request's `known_hosts` file; v21 adds `agent_groups.can_unlock` and the
+agent-group unlock tables, and `group_effective_assets` projects each Graft's effective assets
+from its direct assets plus the members of its referenced asset groups. The earlier
+v6/v7/v14/v15/v16 migrations add the KEM,
 enrollment, unlock, private-target and certificate columns and tables. Opening an older database
 adds the missing columns and tables and rewrites the version. Existing agents and groups migrate
 to `inherit` so their policy behavior is preserved.

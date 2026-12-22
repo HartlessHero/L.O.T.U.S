@@ -47,6 +47,8 @@ let editingItem = null;
 let editingAsset = null;
 let editingAssetGroup = null;
 let activeAgentSheetId = null;
+let activeAgentEditId = null;
+let agentEditSheetReturnFocus = null;
 let groupDraftItems = new Set();
 let groupDraftAgents = new Set();
 let groupDraftAgentGroups = new Set();
@@ -2213,7 +2215,7 @@ let credentialGroupSheetReturnFocus = null;
 let alignmentSheetReturnFocus = null;
 
 function anySheetOpen() {
-  return ["group-sheet", "agent-sheet", "asset-sheet", "asset-group-sheet", "credential-group-sheet", "credential-group-align-sheet", "alignment-sheet", "credential-sheet", "agent-enroll-sheet"]
+  return ["group-sheet", "agent-sheet", "agent-edit-sheet", "asset-sheet", "asset-group-sheet", "credential-group-sheet", "credential-group-align-sheet", "alignment-sheet", "credential-sheet", "agent-enroll-sheet"]
     .some((id) => el(id) && !el(id).hidden);
 }
 
@@ -2231,6 +2233,7 @@ function openCredentialGroupSheet(opener = null) {
   closeCredentialGroupAlignSheet();
   closeCredentialSheet();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   el("sheet-scrim").hidden = false;
   el("credential-group-sheet").hidden = false;
   document.body.classList.add("sheet-open");
@@ -2307,6 +2310,7 @@ function openAssetSheet(opener = null) {
   closeCredentialSheet();
   closeCredentialGroupSheet();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   el("sheet-scrim").hidden = false;
   el("asset-sheet").hidden = false;
   document.body.classList.add("sheet-open");
@@ -2338,6 +2342,7 @@ function openAssetGroupSheet(opener = null) {
   closeCredentialSheet();
   closeCredentialGroupSheet();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   el("sheet-scrim").hidden = false;
   el("asset-group-sheet").hidden = false;
   document.body.classList.add("sheet-open");
@@ -2357,6 +2362,7 @@ function openAlignmentSheet(opener = null) {
   closeCredentialSheet();
   closeCredentialGroupSheet();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   renderAlignments();
   el("sheet-scrim").hidden = false;
   el("alignment-sheet").hidden = false;
@@ -2386,6 +2392,7 @@ function openCredentialGroupAlignSheet(targetId, targetKind = "asset", opener = 
   closeCredentialSheet();
   closeCredentialGroupSheet();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   el("credential-group-align-title").textContent = targetKind === "assetgroup"
     ? "Align credential group to asset group"
     : "Align credential group";
@@ -2665,7 +2672,7 @@ function renderAgentFocusInspector() {
 
   if (group) {
     const members = group.agent_ids.map((id) => agentById(id)).filter(Boolean);
-    el("agent-focus-meta").textContent = `${plural(members.length, "agent", "agents")} · inventory group`;
+    el("agent-focus-meta").textContent = `${plural(members.length, "agent", "agents")} · inventory group · ${group.can_unlock ? "can unlock the vault" : "vault unlock off"}`;
     el("agent-focus-note").textContent = "An agent group. It only groups agents in the inventory; credentials and targets are aligned in Graft.";
     renderAgentFocusRelated(members.map((entry) => entry.name));
     addAgentFocusAction("Edit group", "", () => beginAgentGroupEdit(group.id));
@@ -2683,7 +2690,7 @@ function renderAgentFocusInspector() {
     const groups = groupsForAgent(agent.id);
     const inventoryGroups = agentGroupsForAgent(agent.id);
     const direct = directItemsForAgent(agent.id);
-    el("agent-focus-meta").textContent = `${agent.status} · ${plural(inventoryGroups.length, "agent group", "agent groups")} · ${plural(direct.length, "direct credential", "direct credentials")}`;
+    el("agent-focus-meta").textContent = `${agent.status} · ${plural(inventoryGroups.length, "agent group", "agent groups")} · ${plural(direct.length, "direct credential", "direct credentials")} · ${agentCanUnlock(agent.id) ? "can unlock the vault" : "vault unlock off"}`;
     if (el("agent-focus-lifecycle")) {
       el("agent-focus-lifecycle").textContent = agentLifecycleText(agent);
     }
@@ -2701,7 +2708,7 @@ function renderAgentFocusInspector() {
       setEnvironmentSelection("agent", agent.id);
     });
     if (agent.status !== "revoked") {
-      addAgentFocusAction("Rename", "quiet", () => renameAgent(agent.id, agent.name));
+      addAgentFocusAction("Edit agent", "", () => beginAgentEdit(agent.id));
       addAgentFocusAction(agent.status === "active" ? "Disable" : "Enable", "quiet", () => setAgentEnabled(agent.id, agent.status !== "active"));
     }
     if (agent.status === "active") {
@@ -2750,8 +2757,14 @@ function renderAgentFocus() {
       group.id,
       group.name,
       plural(agents.length, "agent", "agents"),
-      "agent group",
-      { selection: "agent", movable: false, draggable: false },
+      group.can_unlock ? "agent group · unlock" : "agent group",
+      {
+        selection: "agent",
+        movable: false,
+        draggable: false,
+        badgeClass: group.can_unlock ? "lock" : "",
+        unlockIcon: group.can_unlock,
+      },
     );
     const groupChildren = document.createElement("ul");
     groupChildren.className = "tree";
@@ -2927,26 +2940,6 @@ async function setAgentEnabled(id, enabled) {
     });
     await loadManagement();
     message(enabled ? "Agent enabled." : "Agent disabled.");
-  } catch (error) {
-    message(error.message, "error");
-  }
-}
-
-async function renameAgent(id, currentName) {
-  const name = window.prompt("Agent name", currentName);
-  if (name === null) return;
-  const trimmed = name.trim();
-  if (!trimmed) {
-    message("Agent name is required.");
-    return;
-  }
-  try {
-    await api(`/api/agents/${id}`, {
-      method: "POST",
-      body: JSON.stringify({ name: trimmed }),
-    });
-    await loadManagement();
-    message("Agent name updated.");
   } catch (error) {
     message(error.message, "error");
   }
@@ -3365,7 +3358,8 @@ function agentCanUnlock(agentId) {
   return (
     agent?.unlock_mode === "allowed" ||
     (agent?.unlock_mode !== "denied" &&
-      groupsForAgent(agentId).some((group) => group.can_unlock))
+      (groupsForAgent(agentId).some((group) => group.can_unlock) ||
+        agentGroupsForAgent(agentId).some((group) => group.can_unlock)))
   );
 }
 
@@ -3734,7 +3728,7 @@ function groupTreeRoot(group) {
       )]
       : []),
   ];
-  const directAssetNodes = (group.asset_ids || [])
+  const directAssetNodes = (group.direct_asset_ids || group.asset_ids || [])
     .map((id) => assetById(id))
     .filter(Boolean)
     .map((asset) => treeNode(assetLabel(asset), "asset"));
@@ -4580,6 +4574,7 @@ async function saveGroupPayload(group, overrides = {}) {
   const credentialGroupIds = (group.credential_group_ids || []).filter((id) => credentialGroupById(id));
   const assetGroupIds = (group.asset_group_ids || []).filter((id) => assetGroupById(id));
   const groupedAssets = new Set(assetGroupIds.flatMap((id) => assetGroupById(id)?.asset_ids || []));
+  const directAssets = group.direct_asset_ids || group.asset_ids || [];
   const payload = {
     name: group.name,
     high_risk: Boolean(group.high_risk),
@@ -4589,7 +4584,7 @@ async function saveGroupPayload(group, overrides = {}) {
     credential_group_ids: [...new Set(credentialGroupIds)],
     agent_ids: [...new Set(group.direct_agent_ids || [])],
     agent_group_ids: [...new Set(group.agent_group_ids || [])],
-    asset_ids: [...new Set((group.asset_ids || []).filter((id) => !groupedAssets.has(id)))],
+    asset_ids: [...new Set(directAssets.filter((id) => !groupedAssets.has(id)))],
     asset_group_ids: [...new Set(assetGroupIds)],
     ...overrides,
   };
@@ -6547,6 +6542,7 @@ function openAgentSheet(agentId, opener = null) {
   closeCredentialGroupAlignSheet();
   closeCredentialSheet();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   agentSheetReturnFocus = opener || document.activeElement;
   activeAgentSheetId = agentId;
   el("sheet-scrim").hidden = false;
@@ -6563,6 +6559,155 @@ function closeAgentSheet() {
   activeAgentSheetId = null;
   if (agentSheetReturnFocus && !agentSheetReturnFocus.hidden) agentSheetReturnFocus.focus();
   agentSheetReturnFocus = null;
+}
+
+function agentUnlockSourceText(agent) {
+  if (agent.unlock_mode === "allowed") {
+    return "This agent has its own ML-KEM-768 unlock wrap. Turning it off blocks vault unlock for this agent.";
+  }
+  if (agent.unlock_mode === "denied") {
+    return "Vault unlock is blocked for this agent, even through an unlock group.";
+  }
+  const names = [
+    ...agentGroupsForAgent(agent.id).filter((group) => group.can_unlock).map((group) => group.name),
+    ...groupsForAgent(agent.id).filter((group) => group.can_unlock).map((group) => group.name),
+  ];
+  return names.length
+    ? `Inherited from ${names.join(", ")}. Turning it off blocks vault unlock for this agent.`
+    : "No unlock right yet. Enabling issues a separate ML-KEM-768 wrap for this agent; the vault must be unlocked.";
+}
+
+function openAgentEditSheet(opener = null) {
+  closeGroupSheet();
+  closeAgentSheet();
+  closeAssetSheet();
+  closeAssetGroupSheet();
+  closeAlignmentSheet();
+  closeCredentialGroupAlignSheet();
+  closeCredentialSheet();
+  closeAgentEnrollSheet();
+  closeAgentEditSheet();
+  agentEditSheetReturnFocus = opener || document.activeElement;
+  el("sheet-scrim").hidden = false;
+  el("agent-edit-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+  el("agent-edit-name").focus();
+}
+
+function closeAgentEditSheet() {
+  if (!el("agent-edit-sheet") || el("agent-edit-sheet").hidden) return;
+  el("agent-edit-sheet").hidden = true;
+  closeSheetScrim();
+  if (agentEditSheetReturnFocus && !agentEditSheetReturnFocus.hidden) {
+    agentEditSheetReturnFocus.focus();
+  }
+  agentEditSheetReturnFocus = null;
+  activeAgentEditId = null;
+}
+
+function setAgentEditUnlockHint(agent) {
+  const hint = el("agent-edit-unlock-hint");
+  if (!hint || !agent) return;
+  const wanted = el("agent-edit-unlock").checked;
+  const current = agentCanUnlock(agent.id);
+  if (wanted === current) {
+    hint.textContent = agentUnlockSourceText(agent);
+  } else if (wanted) {
+    hint.textContent = "Saving enables unlock: Lotus issues a separate ML-KEM-768 wrap for this agent. The vault must be unlocked.";
+  } else {
+    hint.textContent = "Saving blocks vault unlock for this agent, including any group unlock.";
+  }
+}
+
+function resetAgentEditForm() {
+  if (!el("agent-edit-form")) return;
+  activeAgentEditId = null;
+  el("agent-edit-form").reset();
+  el("agent-edit-title").textContent = "Edit agent";
+  el("agent-edit-meta").textContent = "";
+  el("agent-edit-submit").textContent = "Save agent";
+}
+
+function beginAgentEdit(agentId, opener = null) {
+  const agent = agentById(agentId);
+  if (!agent) return;
+  activeAgentEditId = agentId;
+  el("agent-edit-form").reset();
+  el("agent-edit-name").value = agent.name;
+  el("agent-edit-unlock").checked = agentCanUnlock(agentId);
+  el("agent-edit-meta").textContent = `${agent.status} · ${agentCanUnlock(agentId) ? "can unlock the vault" : "vault unlock off"}`;
+  setAgentEditUnlockHint(agent);
+  el("agent-edit-title").textContent = "Edit agent";
+  el("agent-edit-submit").textContent = "Save agent";
+  openAgentEditSheet(opener);
+}
+
+async function saveAgentEdit(event) {
+  if (event) event.preventDefault();
+  const agent = agentById(activeAgentEditId);
+  if (!agent) return;
+  const name = el("agent-edit-name").value.trim();
+  if (!name) {
+    message("Agent name is required.", "error");
+    return;
+  }
+  const wantedUnlock = el("agent-edit-unlock").checked;
+  const hadUnlock = agentCanUnlock(agent.id);
+  const nameChanged = name !== agent.name;
+  const unlockChanged = wantedUnlock !== hadUnlock;
+  if (!nameChanged && !unlockChanged) {
+    resetAgentEditForm();
+    closeAgentEditSheet();
+    message("No changes to save.");
+    return;
+  }
+  const button = el("agent-edit-submit");
+  button.disabled = true;
+  let nameSaved = false;
+  try {
+    if (nameChanged) {
+      await api(`/api/agents/${agent.id}`, {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      nameSaved = true;
+    }
+    if (unlockChanged) {
+      try {
+        await api(`/api/agents/${agent.id}/access`, {
+          method: "POST",
+          body: JSON.stringify({ unlock_mode: wantedUnlock ? "allowed" : "denied" }),
+        });
+      } catch (error) {
+        await loadManagement();
+        message(
+          nameSaved
+            ? `Name saved, but the vault unlock change failed: ${error.message}`
+            : error.message,
+          "error",
+        );
+        return;
+      }
+    }
+    const id = agent.id;
+    resetAgentEditForm();
+    closeAgentEditSheet();
+    state.selectedAgentTree = { kind: "agent", id };
+    await loadManagement();
+    message(
+      nameChanged && unlockChanged
+        ? "Agent saved."
+        : nameChanged
+          ? "Agent name updated."
+          : wantedUnlock
+            ? "Vault unlock enabled for this agent."
+            : "Vault unlock disabled for this agent.",
+    );
+  } catch (error) {
+    message(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function fillSelectedList(list, kind, selected, values, label) {
@@ -6724,7 +6869,7 @@ function renderGroups() {
     top.append(name);
     const meta = document.createElement("span");
     meta.className = "group-meta";
-    meta.textContent = `${plural(group.item_ids.length, "credential", "credentials")} · ${plural(group.agent_ids.length, "agent", "agents")} · ${plural((group.asset_ids || []).length + (group.asset_group_ids || []).length, "target", "targets")}${group.can_unlock ? " · unlock group" : ""}`;
+    meta.textContent = `${plural(group.item_ids.length, "credential", "credentials")} · ${plural(group.agent_ids.length, "agent", "agents")} · ${plural((group.asset_ids || []).length, "asset", "assets")}${group.can_unlock ? " · unlock group" : ""}`;
 
     const chips = document.createElement("div");
     chips.className = "privilege-chips";
@@ -7051,6 +7196,7 @@ function openGroupSheet(opener = null) {
   closeCredentialGroupAlignSheet();
   closeCredentialSheet();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   groupSheetReturnFocus = opener || document.activeElement;
   el("sheet-scrim").hidden = false;
   el("group-sheet").hidden = false;
@@ -7077,7 +7223,7 @@ function beginGroupEdit(id, opener = null) {
   groupDraftItems = new Set(groupDirectItemIds(group));
   groupDraftAgents = new Set(group.direct_agent_ids || []);
   groupDraftAgentGroups = new Set(group.agent_group_ids || []);
-  groupDraftAssets = new Set(group.asset_ids || []);
+  groupDraftAssets = new Set(group.direct_asset_ids || group.asset_ids || []);
   groupDraftAssetGroups = new Set(group.asset_group_ids || []);
   for (const assetGroupId of groupDraftAssetGroups) {
     for (const assetId of assetGroupById(assetGroupId)?.asset_ids || []) {
@@ -7119,8 +7265,6 @@ function applyGroupSheetMode() {
   for (const id of [
     "group-credential-policy-section",
     "group-asset-policy-section",
-    "group-unlock-label",
-    "group-unlock-hint",
     "group-access-hint",
     "group-policy-hint",
     "group-access-preview",
@@ -7128,6 +7272,12 @@ function applyGroupSheetMode() {
     "group-tree-panel",
   ]) {
     if (el(id)) el(id).hidden = agentMode;
+  }
+  const unlockHint = el("group-unlock-hint");
+  if (unlockHint) {
+    unlockHint.textContent = agentMode
+      ? "Active agent members with an ML-KEM-768 key can unlock the vault. The group key is wrapped separately for each member; non-members cannot use it."
+      : "Agent members with an ML-KEM-768 key can unlock the vault for their policy-scoped access. The group key is wrapped separately for each member; non-members cannot use it.";
   }
   el("group-form-title").textContent = agentMode
     ? (editingGroup ? "Edit agent group" : "New agent group")
@@ -7161,6 +7311,7 @@ function beginAgentGroupEdit(id, opener = null) {
   groupDraftCredentialGroups = new Set();
   el("group-form").reset();
   el("group-name").value = group.name;
+  el("group-unlock").checked = Boolean(group.can_unlock);
   renderGroups();
   applyGroupSheetMode();
   openGroupSheet(opener);
@@ -8109,6 +8260,7 @@ let agentEnrollReturnFocus = null;
 function openCredentialSheet(opener = null) {
   credentialSheetReturnFocus = opener || document.activeElement;
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
   closeCredentialGroupSheet();
   el("sheet-scrim").hidden = false;
   el("credential-sheet").hidden = false;
@@ -8554,6 +8706,7 @@ el("agent-form").addEventListener("submit", async (event) => {
     });
     el("agent-form").reset();
     closeAgentEnrollSheet();
+  closeAgentEditSheet();
     showEnrollment(data);
     if (targetGroupId) {
       await loadManagement();
@@ -9056,6 +9209,7 @@ el("group-form").addEventListener("submit", async (event) => {
     const payload = {
       name: el("group-name").value,
       description: null,
+      can_unlock: el("group-unlock").checked,
       agent_ids: [...groupDraftAgents],
     };
     try {
@@ -9106,7 +9260,7 @@ el("group-form").addEventListener("submit", async (event) => {
     for (const id of current.direct_agent_ids || []) {
       if (!payload.agent_ids.includes(id)) removals.push(["agent", id]);
     }
-    for (const id of current.asset_ids || []) {
+    for (const id of current.direct_asset_ids || current.asset_ids || []) {
       if (!payload.asset_ids.includes(id)) removals.push(["asset", id]);
     }
     for (const id of current.asset_group_ids || []) {
@@ -9230,6 +9384,25 @@ el("group-sheet-close").addEventListener("click", () => {
 
 el("agent-sheet-close").addEventListener("click", () => closeAgentSheet());
 
+el("agent-edit-close").addEventListener("click", () => {
+  resetAgentEditForm();
+  closeAgentEditSheet();
+});
+
+el("agent-edit-cancel").addEventListener("click", () => {
+  resetAgentEditForm();
+  closeAgentEditSheet();
+});
+
+el("agent-edit-form").addEventListener("submit", (event) => {
+  saveAgentEdit(event).catch((error) => message(error.message, "error"));
+});
+
+el("agent-edit-unlock").addEventListener("change", () => {
+  const agent = agentById(activeAgentEditId);
+  if (agent) setAgentEditUnlockHint(agent);
+});
+
 el("agent-direct-add").addEventListener("click", () => {
   grantDirectAccess().catch((error) => message(error.message));
 });
@@ -9246,6 +9419,8 @@ el("sheet-scrim").addEventListener("click", () => {
   resetGroupForm();
   closeGroupSheet();
   closeAgentSheet();
+  resetAgentEditForm();
+  closeAgentEditSheet();
   resetAssetForm();
   closeAssetSheet();
   resetAssetGroupForm();
@@ -9255,21 +9430,24 @@ el("sheet-scrim").addEventListener("click", () => {
   closeCredentialSheet();
   resetAgentForm();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
 });
 
 document.addEventListener("keydown", (event) => {
   const groupOpen = !el("group-sheet").hidden;
   const agentOpen = !el("agent-sheet").hidden;
+  const agentEditOpen = el("agent-edit-sheet") && !el("agent-edit-sheet").hidden;
   const assetOpen = el("asset-sheet") && !el("asset-sheet").hidden;
   const assetGroupOpen = el("asset-group-sheet") && !el("asset-group-sheet").hidden;
   const alignmentOpen = el("alignment-sheet") && !el("alignment-sheet").hidden;
   const credentialOpen = el("credential-sheet") && !el("credential-sheet").hidden;
   const agentEnrollOpen = el("agent-enroll-sheet") && !el("agent-enroll-sheet").hidden;
-  if (!groupOpen && !agentOpen && !assetOpen && !assetGroupOpen && !alignmentOpen && !credentialOpen && !agentEnrollOpen) return;
+  if (!groupOpen && !agentOpen && !agentEditOpen && !assetOpen && !assetGroupOpen && !alignmentOpen && !credentialOpen && !agentEnrollOpen) return;
   if (event.key === "Escape") {
     event.preventDefault();
     if (groupOpen) { resetGroupForm(); closeGroupSheet(); }
     if (agentOpen) closeAgentSheet();
+    if (agentEditOpen) { resetAgentEditForm(); closeAgentEditSheet(); }
     if (assetOpen) { resetAssetForm(); closeAssetSheet(); }
     if (assetGroupOpen) { resetAssetGroupForm(); closeAssetGroupSheet(); }
     if (alignmentOpen) closeAlignmentSheet();
@@ -9471,6 +9649,7 @@ el("asset-new-group").addEventListener("click", () => {
 el("agent-enroll-close").addEventListener("click", () => {
   resetAgentForm();
   closeAgentEnrollSheet();
+  closeAgentEditSheet();
 });
 
 el("item-search").addEventListener("input", renderItems);

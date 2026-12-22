@@ -2643,6 +2643,8 @@ struct AgentGroupRequest {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
+    can_unlock: Option<bool>,
+    #[serde(default)]
     agent_ids: Vec<String>,
 }
 
@@ -3930,13 +3932,31 @@ async fn create_agent_group(
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, true)?;
     inner.last_activity = Instant::now();
+    let can_unlock = request.can_unlock.unwrap_or(false);
     let group = inner
         .store
         .create_agent_group(
             &request.name,
             request.description.as_deref(),
             &request.agent_ids,
+            can_unlock,
         )
+        .map_err(group_store_error)?;
+    if can_unlock {
+        let vault = inner.vault.as_ref().ok_or_else(|| {
+            api_error(
+                StatusCode::LOCKED,
+                "unlock the vault to enable agent unlock",
+            )
+        })?;
+        inner
+            .store
+            .set_agent_group_unlock(vault, &group.id, true)
+            .map_err(group_store_error)?;
+    }
+    let group = inner
+        .store
+        .get_agent_group(&group.id)
         .map_err(group_store_error)?;
     audit_optional(
         &mut inner,
@@ -3958,6 +3978,11 @@ async fn update_agent_group(
     maybe_autolock(&mut inner);
     check_session(&inner, &headers, &state, true)?;
     inner.last_activity = Instant::now();
+    let current = inner
+        .store
+        .get_agent_group(&id)
+        .map_err(group_store_error)?;
+    let can_unlock = request.can_unlock.unwrap_or(current.can_unlock);
     let group = inner
         .store
         .update_agent_group(
@@ -3966,6 +3991,36 @@ async fn update_agent_group(
             request.description.as_deref(),
             &request.agent_ids,
         )
+        .map_err(group_store_error)?;
+    if can_unlock {
+        let vault = inner.vault.as_ref().ok_or_else(|| {
+            api_error(
+                StatusCode::LOCKED,
+                "unlock the vault to enable agent unlock",
+            )
+        })?;
+        inner
+            .store
+            .set_agent_group_unlock(vault, &group.id, true)
+            .map_err(group_store_error)?;
+        let grafts = inner.store.list_groups().map_err(group_store_error)?;
+        for graft in grafts {
+            if graft.can_unlock && graft.agent_group_ids.iter().any(|gid| gid == &group.id) {
+                inner
+                    .store
+                    .set_group_unlock(vault, &graft.id, true)
+                    .map_err(group_store_error)?;
+            }
+        }
+    } else if current.can_unlock {
+        inner
+            .store
+            .clear_agent_group_unlock(&group.id)
+            .map_err(group_store_error)?;
+    }
+    let group = inner
+        .store
+        .get_agent_group(&group.id)
         .map_err(group_store_error)?;
     audit_optional(
         &mut inner,
@@ -5350,7 +5405,7 @@ async fn agent_unlock_groups(
         .store
         .list_agent_unlock_wraps(&agent_id)
         .map_err(|error| internal(&error))?;
-    let rows: Vec<Value> = wraps
+    let mut rows: Vec<Value> = wraps
         .into_iter()
         .filter(|wrap| {
             inner
@@ -5360,6 +5415,7 @@ async fn agent_unlock_groups(
         })
         .map(|wrap| {
             json!({
+                "kind": "group",
                 "group_id": wrap.group_id,
                 "group_name": wrap.group_name,
                 "kem_ciphertext": hex::encode(wrap.kem_ciphertext),
@@ -5368,6 +5424,20 @@ async fn agent_unlock_groups(
             })
         })
         .collect();
+    let agent_group_wraps = inner
+        .store
+        .list_agent_group_unlock_wraps(&agent_id)
+        .map_err(|error| internal(&error))?;
+    rows.extend(agent_group_wraps.into_iter().map(|wrap| {
+        json!({
+            "kind": "agent_group",
+            "group_id": wrap.group_id,
+            "group_name": wrap.group_name,
+            "kem_ciphertext": hex::encode(wrap.kem_ciphertext),
+            "nonce": hex::encode(wrap.nonce),
+            "ciphertext": hex::encode(wrap.ciphertext),
+        })
+    }));
     let direct = if agent.unlock_mode == AgentUnlockMode::Allowed {
         inner
             .store
@@ -5408,21 +5478,37 @@ async fn agent_unlock_group(
             "agent vault unlock is denied",
         ));
     }
-    let wrap = wraps
+    if let Some(wrap) = wraps.into_iter().find(|wrap| wrap.group_id == group_id) {
+        if !inner
+            .store
+            .group_allows_now(&wrap.group_id)
+            .map_err(|error| internal(&error))?
+        {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "unlock group is outside its season",
+            ));
+        }
+        return Ok(Json(json!({
+            "kind": "group",
+            "group_id": wrap.group_id,
+            "group_name": wrap.group_name,
+            "kem_ciphertext": hex::encode(wrap.kem_ciphertext),
+            "nonce": hex::encode(wrap.nonce),
+            "ciphertext": hex::encode(wrap.ciphertext),
+        }))
+        .into_response());
+    }
+    let agent_group_wraps = inner
+        .store
+        .list_agent_group_unlock_wraps(&agent_id)
+        .map_err(|error| internal(&error))?;
+    let wrap = agent_group_wraps
         .into_iter()
         .find(|wrap| wrap.group_id == group_id)
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "not in an unlock group"))?;
-    if !inner
-        .store
-        .group_allows_now(&wrap.group_id)
-        .map_err(|error| internal(&error))?
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "unlock group is outside its season",
-        ));
-    }
     Ok(Json(json!({
+        "kind": "agent_group",
         "group_id": wrap.group_id,
         "group_name": wrap.group_name,
         "kem_ciphertext": hex::encode(wrap.kem_ciphertext),
@@ -5501,28 +5587,47 @@ async fn agent_unlock(
             .store
             .list_agent_unlock_wraps(&agent_id)
             .map_err(|error| internal(&error))?;
-        if !wraps.iter().any(|wrap| wrap.group_id == group_id) {
-            return Err(api_error(StatusCode::FORBIDDEN, "not in this unlock group"));
+        if wraps.iter().any(|wrap| wrap.group_id == group_id) {
+            if !inner
+                .store
+                .group_allows_now(group_id)
+                .map_err(|error| internal(&error))?
+            {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "unlock group is outside its season",
+                ));
+            }
+            let vault = inner
+                .store
+                .open_group_vault(group_id, &group_key)
+                .map_err(|_| api_error(StatusCode::FORBIDDEN, "invalid group key"))?;
+            (
+                vault,
+                format!("group:{group_id}"),
+                json!({"unlocked": true, "kind": "group", "group_id": group_id}),
+            )
+        } else {
+            let agent_group_wraps = inner
+                .store
+                .list_agent_group_unlock_wraps(&agent_id)
+                .map_err(|error| internal(&error))?;
+            if !agent_group_wraps
+                .iter()
+                .any(|wrap| wrap.group_id == group_id)
+            {
+                return Err(api_error(StatusCode::FORBIDDEN, "not in this unlock group"));
+            }
+            let vault = inner
+                .store
+                .open_agent_group_vault(group_id, &group_key)
+                .map_err(|_| api_error(StatusCode::FORBIDDEN, "invalid group key"))?;
+            (
+                vault,
+                format!("agentgroup:{group_id}"),
+                json!({"unlocked": true, "kind": "agent_group", "group_id": group_id}),
+            )
         }
-        if !inner
-            .store
-            .group_allows_now(group_id)
-            .map_err(|error| internal(&error))?
-        {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "unlock group is outside its season",
-            ));
-        }
-        let vault = inner
-            .store
-            .open_group_vault(group_id, &group_key)
-            .map_err(|_| api_error(StatusCode::FORBIDDEN, "invalid group key"))?;
-        (
-            vault,
-            format!("group:{group_id}"),
-            json!({"unlocked": true, "group_id": group_id}),
-        )
     };
 
     let signing_key = inner
@@ -10772,6 +10877,197 @@ mod tests {
         let response = agent_api.oneshot(request).await.expect("request");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(body(response).await["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn agent_group_unlock_toggles_and_unlocks_vault() {
+        let (state, _dir) = state_with(Duration::from_secs(900));
+        let gui = router(state.clone());
+        let agent_api = agent_router(state.clone());
+        let (cookie, csrf) = login_tokens(&gui).await;
+
+        let signing = AgentKey::generate();
+        let kem = lotus_core::kem::AgentKemKey::generate();
+        let start = request(
+            Method::POST,
+            "/agent/enroll/request",
+            Some(json!({
+                "name": "group-unlock-agent",
+                "public_key": signing.verifying_key_hex(),
+                "kem_public_key": kem.public_key_hex(),
+                "nonce": "11223344556677889900aabbccddeeff"
+            })),
+        );
+        let response = agent_api.clone().oneshot(start).await.expect("enroll");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let request_id = body(response).await["request_id"]
+            .as_str()
+            .expect("request id")
+            .to_owned();
+        let approve = authed(
+            request(
+                Method::POST,
+                &format!("/api/enrollments/{request_id}/approve"),
+                Some(json!({"group_ids": []})),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(approve).await.expect("approve");
+        assert_eq!(response.status(), StatusCode::OK);
+        let agent_id = body(response).await["agent"]["id"]
+            .as_str()
+            .expect("agent id")
+            .to_owned();
+
+        let create = authed(
+            request(
+                Method::POST,
+                "/api/agent-groups",
+                Some(json!({
+                    "name": "Unlock agents",
+                    "agent_ids": [agent_id.clone()],
+                    "can_unlock": true
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(create).await.expect("group");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = body(response).await;
+        assert_eq!(created["agent_group"]["can_unlock"], true);
+        let group_id = created["agent_group"]["id"]
+            .as_str()
+            .expect("group id")
+            .to_owned();
+
+        let lock = authed(request(Method::POST, "/api/lock", None), &cookie, &csrf);
+        let response = gui.clone().oneshot(lock).await.expect("lock");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let groups = with_agent_auth(
+            request(Method::GET, "/agent/unlock/groups", None),
+            &agent_id,
+            &signing,
+            "GET",
+            "/agent/unlock/groups",
+        );
+        let response = agent_api.clone().oneshot(groups).await.expect("wraps");
+        assert_eq!(response.status(), StatusCode::OK);
+        let wraps = body(response).await;
+        let wrap = wraps["groups"]
+            .as_array()
+            .expect("wraps array")
+            .iter()
+            .find(|wrap| wrap["kind"] == "agent_group" && wrap["group_id"] == group_id)
+            .expect("agent group wrap");
+        let shared = kem
+            .decapsulate(&hex::decode(wrap["kem_ciphertext"].as_str().expect("kem")).expect("hex"))
+            .expect("decap");
+        let nonce: [u8; lotus_core::aead::NONCE_LEN] =
+            hex::decode(wrap["nonce"].as_str().expect("nonce"))
+                .expect("hex")
+                .try_into()
+                .expect("nonce");
+        let aad = format!("lotus-bearer:agent-group-agent-wrap:v1:{group_id}:{agent_id}");
+        let group_key = lotus_core::aead::open(
+            &shared,
+            &nonce,
+            aad.as_bytes(),
+            &hex::decode(wrap["ciphertext"].as_str().expect("ciphertext")).expect("hex"),
+        )
+        .expect("group key");
+
+        let unlock = with_agent_auth(
+            request(
+                Method::POST,
+                "/agent/unlock",
+                Some(json!({"group_id": group_id, "group_key": hex::encode(group_key)})),
+            ),
+            &agent_id,
+            &signing,
+            "POST",
+            "/agent/unlock",
+        );
+        let response = agent_api.clone().oneshot(unlock).await.expect("unlock");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["kind"], "agent_group");
+
+        let status = gui
+            .clone()
+            .oneshot(request(Method::GET, "/api/status", None))
+            .await
+            .expect("status");
+        let status = body(status).await;
+        assert_eq!(status["locked"], false);
+        let login_csrf = status["login_csrf"]
+            .as_str()
+            .expect("login csrf")
+            .to_owned();
+        let admin_unlock = add_header(
+            request(
+                Method::POST,
+                "/api/unlock",
+                Some(json!({"passphrase": "a sufficiently long passphrase"})),
+            ),
+            CSRF_HEADER,
+            &login_csrf,
+        );
+        let response = gui
+            .clone()
+            .oneshot(admin_unlock)
+            .await
+            .expect("admin unlock");
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("cookie")
+            .to_str()
+            .expect("cookie text")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+        let csrf = body(response).await["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .to_owned();
+
+        let disable = authed(
+            request(
+                Method::POST,
+                &format!("/api/agent-groups/{group_id}"),
+                Some(json!({
+                    "name": "Unlock agents",
+                    "agent_ids": [agent_id.clone()],
+                    "can_unlock": false
+                })),
+            ),
+            &cookie,
+            &csrf,
+        );
+        let response = gui.clone().oneshot(disable).await.expect("disable");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["agent_group"]["can_unlock"], false);
+
+        let groups = with_agent_auth(
+            request(Method::GET, "/agent/unlock/groups", None),
+            &agent_id,
+            &signing,
+            "GET",
+            "/agent/unlock/groups",
+        );
+        let response = agent_api.clone().oneshot(groups).await.expect("wraps");
+        let wraps = body(response).await;
+        assert!(
+            !wraps["groups"]
+                .as_array()
+                .expect("wraps array")
+                .iter()
+                .any(|wrap| wrap["kind"] == "agent_group")
+        );
     }
 
     #[tokio::test]

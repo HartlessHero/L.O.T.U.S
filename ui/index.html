@@ -1314,6 +1314,27 @@
     </div>
   </aside>
 
+  <aside id="agent-edit-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="agent-edit-title" hidden>
+    <div class="sheet-head">
+      <div>
+        <h2 id="agent-edit-title">Edit agent</h2>
+        <p id="agent-edit-meta" class="muted"></p>
+      </div>
+      <button id="agent-edit-close" type="button" class="quiet sheet-close" aria-label="Close agent editor">Close</button>
+    </div>
+    <form id="agent-edit-form" class="create-form sheet-form">
+      <label for="agent-edit-name">Agent name</label>
+      <input id="agent-edit-name" type="text" maxlength="128" required>
+
+      <label id="agent-edit-unlock-label" class="inline"><input id="agent-edit-unlock" type="checkbox"> Allow this agent to unlock the vault</label>
+      <p id="agent-edit-unlock-hint" class="field-hint">Enabling issues a separate ML-KEM-768 wrap for this agent. Disabling blocks vault unlock for this agent, including group unlock.</p>
+    </form>
+    <div class="sheet-actions">
+      <button id="agent-edit-cancel" type="button" class="quiet">Cancel</button>
+      <button id="agent-edit-submit" type="submit" form="agent-edit-form">Save agent</button>
+    </div>
+  </aside>
+
   <aside id="agent-sheet" class="card sheet" role="dialog" aria-modal="true" aria-labelledby="agent-sheet-title" hidden>
     <div class="sheet-head">
       <div>

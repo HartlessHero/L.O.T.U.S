@@ -365,6 +365,10 @@ impl Broker {
             .as_str()
             .ok_or("bad unlock wrap")?
             .to_owned();
+        let kind = chosen
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("group");
         let ciphertext = hex::decode(chosen["kem_ciphertext"].as_str().ok_or("bad wrap")?)
             .map_err(|_| "bad KEM ciphertext".to_owned())?;
         let shared = self
@@ -378,7 +382,12 @@ impl Broker {
                 .map_err(|_| "bad nonce length".to_owned())?;
         let wrapped = hex::decode(chosen["ciphertext"].as_str().ok_or("bad ciphertext")?)
             .map_err(|_| "bad ciphertext".to_owned())?;
-        let aad = format!("lotus-bearer:group-agent-wrap:v1:{group_id}:{agent_id}");
+        let aad = match kind {
+            "agent_group" => {
+                format!("lotus-bearer:agent-group-agent-wrap:v1:{group_id}:{agent_id}")
+            }
+            _ => format!("lotus-bearer:group-agent-wrap:v1:{group_id}:{agent_id}"),
+        };
         let group_key = aead::open(&shared, &nonce, aad.as_bytes(), &wrapped)
             .map_err(|_| "could not unwrap group key".to_owned())?;
         self.request(

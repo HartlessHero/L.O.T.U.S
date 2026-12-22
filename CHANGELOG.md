@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.32.5 — 2026-12-22
+
+- Agent groups can be marked to unlock the vault. Schema 21 adds `agent_groups.can_unlock` and the agent-group unlock key, vault and wrap tables; enabling wraps the group key to each active member with ML-KEM-768, and members unlock through `/agent/unlock` alongside Graft unlock groups.
+- The Agents tab agent-group sheet shows the **Allow members to unlock the vault** toggle, and the agent inspector now offers **Edit agent** with a vault unlock toggle instead of Rename.
+- `/agent/unlock/groups` reports a `kind` for each wrap (`group` or `agent_group`); `lotus-mcp` unwraps agent-group wraps with their own AAD.
+- A Graft's `asset_ids` is now effective: direct assets plus every member of its referenced asset groups, so adding an asset group adds its assets to the Graft automatically. Edit payloads still carry direct assets only (`direct_asset_ids`).
+- Graft unlock wraps verify current effective membership at unlock time.
+
 ## 0.32.4 — 2026-12-17
 
 - Inventory groups on Credentials, Assets, and Agents get a **+** action that opens the matching New sheet and adds the new record to that group on save.
