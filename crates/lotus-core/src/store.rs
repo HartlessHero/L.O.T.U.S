@@ -81,6 +81,7 @@ pub struct Group {
     pub can_unlock: bool,
     pub access_mode: GroupAccessMode,
     pub item_ids: Vec<String>,
+    pub direct_item_ids: Vec<String>,
     pub credential_group_ids: Vec<String>,
     pub agent_ids: Vec<String>,
     pub direct_agent_ids: Vec<String>,
@@ -4933,6 +4934,7 @@ impl Store {
             let (id, name, high_risk, can_unlock, access_mode, created_at, updated_at) = row?;
             groups.push(Group {
                 item_ids: self.group_item_ids(&id)?,
+                direct_item_ids: self.group_direct_item_ids(&id)?,
                 credential_group_ids: self.group_credential_group_ids(&id)?,
                 agent_ids: self.group_agent_ids(&id)?,
                 direct_agent_ids: self.group_direct_agent_ids(&id)?,
@@ -4978,6 +4980,7 @@ impl Store {
             row.ok_or(StoreError::NotFound)?;
         Ok(Group {
             item_ids: self.group_item_ids(&id)?,
+            direct_item_ids: self.group_direct_item_ids(&id)?,
             credential_group_ids: self.group_credential_group_ids(&id)?,
             agent_ids: self.group_agent_ids(&id)?,
             direct_agent_ids: self.group_direct_agent_ids(&id)?,
@@ -5665,6 +5668,27 @@ impl Store {
         let plaintext =
             aead::open(group_key, &nonce, aad.as_bytes(), &ciphertext).map_err(StoreError::Core)?;
         VaultKey::from_slice(&plaintext).map_err(StoreError::Core)
+    }
+
+    fn group_direct_item_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT lower(hex(gi.item_id))
+             FROM group_items gi
+             WHERE gi.group_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM graft_exclusions exclusion
+                   WHERE exclusion.group_id = ?1
+                     AND exclusion.kind = 'credential'
+                     AND exclusion.entity_id = lower(hex(gi.item_id))
+               )
+             ORDER BY gi.item_id",
+        )?;
+        let rows = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
     }
 
     fn group_item_ids(&self, id: &str) -> Result<Vec<String>, StoreError> {
@@ -7768,6 +7792,68 @@ mod tests {
                 .expect("group after unlink")
                 .asset_ids
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn graft_direct_item_ids_exclude_folder_mates_and_nested_refs() {
+        let (store, vault) = initialized();
+        let mate = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("mate");
+        let direct = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("direct");
+        let nested_item = store
+            .insert_item(&vault, ItemType::Password, &payload())
+            .expect("nested item");
+        let folder = store
+            .create_credential_group("Folder", None, &[mate.to_hex(), direct.to_hex()])
+            .expect("folder");
+        let root = store
+            .create_group(
+                "Root",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&direct),
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .expect("root");
+        let loaded = store.get_group(&root.id).expect("root loaded");
+        assert_eq!(loaded.item_ids.len(), 2, "folder mate becomes effective");
+        assert!(loaded.item_ids.contains(&mate.to_hex()));
+        assert_eq!(
+            loaded.direct_item_ids,
+            vec![direct.to_hex()],
+            "only the direct row is written back"
+        );
+
+        let child = store
+            .create_group(
+                "Child",
+                false,
+                false,
+                GroupAccessMode::Inherit,
+                std::slice::from_ref(&nested_item),
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .expect("child");
+        let _ = folder;
+        store
+            .add_group_ref(&root.id, &child.id)
+            .expect("nested ref");
+        let with_child = store.get_group(&root.id).expect("root with child");
+        assert!(with_child.item_ids.contains(&nested_item.to_hex()));
+        assert!(
+            !with_child.direct_item_ids.contains(&nested_item.to_hex()),
+            "nested Graft items stay on the child"
         );
     }
 

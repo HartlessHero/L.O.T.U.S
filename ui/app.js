@@ -4563,6 +4563,9 @@ function makeNestDropTarget(node, targetKind, targetId) {
 }
 
 function groupDirectItemIds(group) {
+  if (Array.isArray(group.direct_item_ids)) {
+    return group.direct_item_ids;
+  }
   const grouped = new Set(
     (group.credential_group_ids || [])
       .flatMap((id) => credentialGroupById(id)?.item_ids || []),
@@ -7232,15 +7235,7 @@ function beginGroupEdit(id, opener = null) {
   }
   const storedCredentialGroups = (group.credential_group_ids || [])
     .filter((id) => credentialGroupById(id));
-  groupDraftCredentialGroups = new Set(
-    storedCredentialGroups.length
-      ? storedCredentialGroups
-      : state.credentialGroups
-          .filter((credentialGroup) =>
-            credentialGroup.item_ids.length > 0
-            && credentialGroup.item_ids.every((id) => group.item_ids.includes(id)))
-          .map((credentialGroup) => credentialGroup.id),
-  );
+  groupDraftCredentialGroups = new Set(storedCredentialGroups);
   state.selectedEnvironment = { kind: "group", id };
   el("group-name").value = group.name;
   el("group-unlock").checked = Boolean(group.can_unlock);

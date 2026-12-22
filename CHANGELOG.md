@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.32.6 — 2026-12-22
+
+- Graft edits now post only direct credentials (`direct_item_ids`), so folder mates inherited through the credential-group view and items inherited through nested Graft branches are no longer written back as direct items.
+- The Graft sheet seeds its credential-group list from `credential_group_ids` only instead of inferring folders by full containment.
+
 ## 0.32.5 — 2026-12-22
 
 - Agent groups can be marked to unlock the vault. Schema 21 adds `agent_groups.can_unlock` and the agent-group unlock key, vault and wrap tables; enabling wraps the group key to each active member with ML-KEM-768, and members unlock through `/agent/unlock` alongside Graft unlock groups.
