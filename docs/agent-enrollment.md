@@ -16,7 +16,7 @@ In the vault GUI:
 
 1. Open **Agents → Pending agents**.
 2. Compare the code and key fingerprints with the agent.
-3. Click **Approve**. Optionally tick the access groups to join.
+3. Click **Approve**. Add the agent to groups afterward on the Agents page.
 4. The agent polls `enrollment_status`; it receives the agent ID after approval.
 
 The pending request expires after ten minutes and is single-use. The code is a

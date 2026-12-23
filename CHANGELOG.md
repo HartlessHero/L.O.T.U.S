@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.32.7 — 2026-12-23
+
+- The pending-agent approval card no longer shows agent-group checkboxes. Approve the agent first, then add it to groups on the Agents page.
+
 ## 0.32.6 — 2026-12-22
 
 - Graft edits now post only direct credentials (`direct_item_ids`), so folder mates inherited through the credential-group view and items inherited through nested Graft branches are no longer written back as direct items.

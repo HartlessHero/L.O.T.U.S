@@ -2536,52 +2536,28 @@ function renderEnrollments() {
     meta.textContent = `ML-DSA ${enrollment.public_key.slice(0, 16)}… · ML-KEM ${enrollment.kem_public_key.slice(0, 16)}… · expires ${new Date(enrollment.expires_at).toLocaleTimeString()}`;
     body.append(title, code, meta);
 
-    const groups = document.createElement("div");
-    groups.className = "enrollment-groups";
-    const selected = new Set();
-    for (const group of state.agentGroups) {
-      const label = document.createElement("label");
-      label.className = "inline";
-      const checkbox = document.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.addEventListener("change", () => {
-        if (checkbox.checked) selected.add(group.id);
-        else selected.delete(group.id);
-      });
-      label.append(checkbox, document.createTextNode(` ${group.name}`));
-      groups.append(label);
-    }
-    if (!state.agentGroups.length) {
-      const empty = document.createElement("span");
-      empty.className = "muted";
-      empty.textContent = "No agent groups yet. Approve first, then group the agent on the Agents page.";
-      groups.append(empty);
-    }
-
     const actions = document.createElement("div");
     actions.className = "row-actions";
     const approve = document.createElement("button");
     approve.type = "button";
     approve.textContent = "Approve";
-    approve.addEventListener("click", () =>
-      approveEnrollment(enrollment.id, [...selected]),
-    );
+    approve.addEventListener("click", () => approveEnrollment(enrollment.id));
     const deny = document.createElement("button");
     deny.type = "button";
     deny.className = "danger";
     deny.textContent = "Deny";
     deny.addEventListener("click", () => denyEnrollment(enrollment.id));
     actions.append(approve, deny);
-    row.append(body, groups, actions);
+    row.append(body, actions);
     list.append(row);
   }
 }
 
-async function approveEnrollment(id, agentGroupIds) {
+async function approveEnrollment(id) {
   try {
     await api(`/api/enrollments/${id}/approve`, {
       method: "POST",
-      body: JSON.stringify({ agent_group_ids: agentGroupIds }),
+      body: JSON.stringify({}),
     });
     await loadManagement();
     message("Agent approved.");

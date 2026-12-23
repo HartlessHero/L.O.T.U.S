@@ -642,7 +642,6 @@ body.sheet-open { overflow: hidden; }
 .enrollment-fields button { margin: 0; }
 .enrollment.fade-out { opacity: 0; transform: translateY(-6px); transition: opacity 800ms ease, transform 800ms ease; }
 .enrollment-code { display: inline-block; margin-left: 0.6rem; padding: 0.08rem 0.45rem; border: 1px solid var(--gold); border-radius: 4px; color: var(--gold); font-family: var(--mono); letter-spacing: 0.08em; }
-.enrollment-groups { display: flex; flex-wrap: wrap; gap: 0.35rem 0.9rem; margin: 0.45rem 0 0.6rem; }
 .recovery-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.3rem 0.8rem; margin: 0.6rem 0; padding-left: 1.6rem; font-family: var(--mono); font-size: 0.86rem; }
 .recovery-list li { overflow-wrap: anywhere; }
 .recovery-confirm { margin-top: 0.8rem; }
