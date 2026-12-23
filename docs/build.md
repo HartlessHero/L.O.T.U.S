@@ -119,7 +119,8 @@ in CI. A dependency with a `build.rs` needs an explicit review note.
 - `lotus-exec` — separate Brokered SSH service. It receives an explicit authentication kind,
   host, port, user and command from `lotusd`, pins `known_hosts`, never reads the vault, and
   returns only status and capped output. A timeout kills the local process group; the remote
-  command may survive.
+  command may survive. For sudo it receives the credential's sudo password, runs the command
+  through `sudo -S -k -p ''` and writes the password to stdin only.
 
 ### Pinned SSH targets
 

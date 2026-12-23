@@ -2211,12 +2211,13 @@ pub(crate) fn credential_fields(
             "snmp_priv_protocol",
             "snmp_priv_password",
         ],
+        ItemType::Password | ItemType::SshKey => &["sudo_password"],
         _ => &[],
     };
     if !fields.is_empty() && allowed.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
-            "type-specific fields are only valid for Cisco and SNMP credentials",
+            "type-specific fields are only valid for password, SSH, Cisco and SNMP credentials",
         ));
     }
     if fields.len() > allowed.len() {
@@ -2268,6 +2269,9 @@ pub(crate) fn credential_fields(
                 })?;
             normalized.insert(key, canonical.to_owned());
             continue;
+        }
+        if key == "sudo_password" && (value.len() > 256 || value.contains(['\n', '\r', '\0'])) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "invalid sudo password"));
         }
         normalized.insert(key, value.clone());
     }
@@ -7057,6 +7061,9 @@ struct ExecutorRequest<'a> {
     auth: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     enable_password: Option<&'a str>,
+    sudo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sudo_password: Option<&'a str>,
     timeout_s: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     known_hosts_lines: Vec<String>,
@@ -7109,6 +7116,8 @@ struct PreparedExec {
     secret: String,
     auth: &'static str,
     enable_password: Option<String>,
+    sudo: bool,
+    sudo_password: Option<String>,
     timeout_s: u64,
     grant_id: String,
     known_hosts_lines: Vec<String>,
@@ -7172,6 +7181,8 @@ async fn agent_exec(
         secret: &prepared.secret,
         auth: prepared.auth,
         enable_password: prepared.enable_password.as_deref(),
+        sudo: prepared.sudo,
+        sudo_password: prepared.sudo_password.as_deref(),
         timeout_s: prepared.timeout_s,
         known_hosts_lines: prepared.known_hosts_lines.clone(),
     };
@@ -8204,11 +8215,50 @@ fn prepare_agent_exec(
         return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
     }
 
+    let sudo = request.sudo;
+    let sudo_password = if sudo {
+        if !matches!(item.item_type, ItemType::Password | ItemType::SshKey) {
+            audit_agent(
+                &mut inner,
+                &agent_id,
+                "exec.request",
+                Decision::Deny,
+                Some("sudo_item_type"),
+                Some(format!("item:{}", item_id.to_hex())),
+            )?;
+            return Err(api_error(StatusCode::FORBIDDEN, "request denied"));
+        }
+        match item
+            .payload
+            .fields
+            .get("sudo_password")
+            .filter(|value| !value.is_empty())
+        {
+            Some(password) => Some(password.clone()),
+            None => {
+                audit_agent(
+                    &mut inner,
+                    &agent_id,
+                    "exec.request",
+                    Decision::Deny,
+                    Some("sudo_password"),
+                    Some(format!("item:{}", item_id.to_hex())),
+                )?;
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "sudo password is not configured for this credential",
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let command_hash = Sha256::digest(request.command.join("\u{1f}").as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let asset_ref: String = asset_id.chars().take(12).collect();
+    let sudo_suffix = if sudo { ":sudo" } else { "" };
     audit_agent(
         &mut inner,
         &agent_id,
@@ -8216,7 +8266,7 @@ fn prepare_agent_exec(
         Decision::Allow,
         Some("grant"),
         Some(format!(
-            "asset:{asset_ref}:item:{}:cmd:{command_hash}",
+            "asset:{asset_ref}:item:{}:cmd:{command_hash}{sudo_suffix}",
             item_id.to_hex()
         )),
     )?;
@@ -8265,6 +8315,8 @@ fn prepare_agent_exec(
         secret,
         auth,
         enable_password,
+        sudo,
+        sudo_password,
         timeout_s: request.timeout_s,
         grant_id: grant.id,
         known_hosts_lines: known_host_key_lines,
@@ -11381,6 +11433,7 @@ mod tests {
             nonce: "exec-replay-nonce".into(),
             issued_at: now_unix().expect("clock"),
             timeout_s: 5,
+            sudo: false,
         };
         let signed_exec = SignedExecRequest {
             signature: agent_key.sign(&exec_request).unwrap(),
@@ -11461,6 +11514,21 @@ mod tests {
         fields.insert("snmp_version".to_owned(), "v3".to_owned());
         fields.insert("snmp_auth_protocol".to_owned(), "bogus".to_owned());
         assert!(credential_fields(ItemType::Snmp, Some(&fields)).is_err());
+    }
+
+    #[test]
+    fn sudo_password_fields_are_allowed_only_for_password_and_ssh_credentials() {
+        use std::collections::BTreeMap;
+        let mut fields = BTreeMap::new();
+        fields.insert("sudo_password".to_owned(), "sudo-secret".to_owned());
+        assert!(credential_fields(ItemType::Password, Some(&fields)).is_ok());
+        assert!(credential_fields(ItemType::SshKey, Some(&fields)).is_ok());
+        assert!(credential_fields(ItemType::Token, Some(&fields)).is_err());
+        assert!(credential_fields(ItemType::Cisco, Some(&fields)).is_err());
+
+        let mut bad = BTreeMap::new();
+        bad.insert("sudo_password".to_owned(), "line\nbreak".to_owned());
+        assert!(credential_fields(ItemType::Password, Some(&bad)).is_err());
     }
 
     #[tokio::test]

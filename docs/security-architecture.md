@@ -322,6 +322,15 @@ broker is not a command-control system. `lotus-exec` runs the command with pinne
 no local shell, a capped output and a timeout that kills the local process group. A timed-out
 remote command may continue on the target; the executor cannot reliably terminate it.
 
+Sudo escalation is a per-credential capability, not a separate policy. A password or SSH
+credential may carry an optional encrypted `sudo_password` field. When the signed `ExecRequest`
+sets `sudo: true`, the daemon requires that field (denying with reason `sudo_password` when it is
+absent) and passes it to the executor; the executor runs the remote command through
+`sudo -S -k -p ''` and writes the password to stdin, never argv or the environment. Sudo requests
+carry a `:sudo` suffix on the audited exec target. The host's sudoers remains the command policy;
+Lotus adds no allowlist. A credential with a sudo password is root-equivalent on its aligned
+assets and belongs in a restricted access group.
+
 Unknown or changed host keys fail closed. The executor scans the presented key without
 authenticating, the daemon stages a `host_key.trust` proposal with the SHA-256 fingerprint, and
 the Bearer approves it before the key is used. Approved public keys live in the clear `host_keys`

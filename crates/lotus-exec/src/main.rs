@@ -51,6 +51,10 @@ struct Request {
     auth: Option<AuthKind>,
     #[serde(default)]
     enable_password: Option<String>,
+    #[serde(default)]
+    sudo: bool,
+    #[serde(default)]
+    sudo_password: Option<String>,
     #[serde(default = "default_timeout")]
     timeout_s: u64,
     #[serde(default)]
@@ -252,6 +256,11 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
     let valid = valid_request(&request);
     let mut secret = std::mem::take(&mut request.secret);
     let mut enable_password = request.enable_password.take().unwrap_or_default();
+    let mut sudo_password = if request.sudo {
+        request.sudo_password.take().unwrap_or_default()
+    } else {
+        String::new()
+    };
     let response = if let Err(error) = valid {
         Response::error(error)
     } else if request.kind == "snmp" {
@@ -269,12 +278,14 @@ fn handle(mut stream: UnixStream, config: &Config, allowed_uid: u32) {
             &secret,
             request.auth.unwrap_or(AuthKind::Password),
             (!enable_password.is_empty()).then_some(enable_password.as_str()),
+            (!sudo_password.is_empty()).then_some(sudo_password.as_str()),
             request.timeout_s,
             &request.known_hosts_lines,
         )
     };
     secret.zeroize();
     enable_password.zeroize();
+    sudo_password.zeroize();
     if let Some(snmp) = request.snmp.as_mut() {
         snmp.auth_password.zeroize();
         if let Some(password) = snmp.priv_password.as_mut() {
@@ -399,6 +410,27 @@ fn valid_request(request: &Request) -> Result<(), String> {
                 if request.auth != Some(AuthKind::Password) {
                     return Err("enable mode requires password authentication".into());
                 }
+            }
+            if let Some(password) = request.sudo_password.as_deref()
+                && (password.is_empty()
+                    || password.len() > 256
+                    || password.contains(['\n', '\r', '\0']))
+            {
+                return Err("invalid sudo password".into());
+            }
+            if request.sudo && request.sudo_password.as_deref().is_none_or(str::is_empty) {
+                return Err("sudo requires a sudo password".into());
+            }
+            if !request.sudo && request.sudo_password.is_some() {
+                return Err("sudo password without sudo".into());
+            }
+            if request.sudo
+                && request
+                    .enable_password
+                    .as_deref()
+                    .is_some_and(|password| !password.is_empty())
+            {
+                return Err("sudo cannot be combined with enable mode".into());
             }
         }
         "scan" => {
@@ -788,6 +820,7 @@ fn exec_ssh(
     secret: &str,
     auth: AuthKind,
     enable_password: Option<&str>,
+    sudo_password: Option<&str>,
     timeout_s: u64,
     known_hosts_lines: &[String],
 ) -> Response {
@@ -865,7 +898,11 @@ fn exec_ssh(
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &config.data_dir)
         .env("LANG", "C")
-        .stdin(Stdio::null())
+        .stdin(if sudo_password.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -907,7 +944,15 @@ fn exec_ssh(
             .arg("-o")
             .arg("KbdInteractiveAuthentication=yes");
     }
-    command_builder.args(command);
+    if sudo_password.is_some() {
+        // Run the remote command through sudo -S. -k ignores any cached
+        // timestamp and -p '' suppresses the prompt; the password goes to
+        // stdin, never to argv or the environment.
+        let remote = format!("sudo -S -k -p '' -- {}", remote_command_line(command));
+        command_builder.arg(remote);
+    } else {
+        command_builder.args(command);
+    }
 
     let mut child = match command_builder.spawn() {
         Ok(child) => child,
@@ -916,6 +961,13 @@ fn exec_ssh(
             return Response::error(format!("could not start ssh: {error}"));
         }
     };
+    if let Some(password) = sudo_password
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(password.as_bytes());
+        let _ = stdin.write_all(b"\n");
+        let _ = stdin.flush();
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_reader = stdout.map(|stdout| thread::spawn(move || read_capped(stdout)));
@@ -1315,6 +1367,8 @@ mod tests {
             secret: "secret".into(),
             auth: Some(AuthKind::Password),
             enable_password: None,
+            sudo: false,
+            sudo_password: None,
             timeout_s: 30,
             snmp: None,
             known_hosts_lines: Vec::new(),
@@ -1397,6 +1451,7 @@ mod tests {
             &request.secret,
             request.auth.unwrap_or(AuthKind::Password),
             None,
+            None,
             request.timeout_s.max(30),
             &[],
         );
@@ -1477,6 +1532,7 @@ mod tests {
             key_like_password,
             AuthKind::Password,
             None,
+            None,
             5,
             &[],
         );
@@ -1494,6 +1550,7 @@ mod tests {
             &["id".into()],
             "not-a-pem-key",
             AuthKind::SshKey,
+            None,
             None,
             5,
             &[],
@@ -1537,6 +1594,7 @@ mod tests {
             &["id".into()],
             "secret",
             AuthKind::Password,
+            None,
             None,
             1,
             &[],
@@ -1645,6 +1703,7 @@ mod tests {
             "login-secret",
             AuthKind::Password,
             Some("enable-secret"),
+            None,
             10,
             &[],
         );
@@ -1657,5 +1716,76 @@ mod tests {
         assert!(!response.stdout.contains("enable-secret"));
         assert!(!response.stdout.contains("Password:"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sudo_validation_requires_a_password_and_rejects_newlines() {
+        let mut request = base_request();
+        request.sudo = true;
+        assert!(valid_request(&request).is_err(), "sudo needs a password");
+
+        request.sudo_password = Some("sudo-secret".into());
+        assert!(valid_request(&request).is_ok());
+
+        let mut without_sudo = base_request();
+        without_sudo.sudo_password = Some("sudo-secret".into());
+        assert!(valid_request(&without_sudo).is_err());
+
+        let mut bad = base_request();
+        bad.sudo = true;
+        bad.sudo_password = Some("two\nlines".into());
+        assert!(valid_request(&bad).is_err());
+
+        let mut combined = base_request();
+        combined.sudo = true;
+        combined.sudo_password = Some("sudo-secret".into());
+        combined.enable_password = Some("enable-secret".into());
+        assert!(valid_request(&combined).is_err());
+    }
+
+    #[test]
+    fn sudo_runs_the_command_through_sudo_s_with_the_password_on_stdin() {
+        let args_file = std::env::temp_dir().join(format!(
+            "lotus-exec-sudo-args-{}",
+            random_tag().expect("tag")
+        ));
+        let stdin_file = std::env::temp_dir().join(format!(
+            "lotus-exec-sudo-stdin-{}",
+            random_tag().expect("tag")
+        ));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\ncat > {}\nexit 0\n",
+            args_file.display(),
+            stdin_file.display()
+        );
+        let (config, dir) = fake_ssh_config(&script);
+        fs::create_dir_all(&config.data_dir).expect("data dir");
+        let response = exec_ssh(
+            &config,
+            "service.example",
+            None,
+            22,
+            "admin",
+            &["systemctl".into(), "restart".into(), "my service".into()],
+            "login-secret",
+            AuthKind::Password,
+            None,
+            Some("sudo-secret"),
+            10,
+            &[],
+        );
+        assert_eq!(response.status, Some(0), "error: {:?}", response.error);
+        let args = fs::read_to_string(&args_file).expect("args");
+        assert!(
+            args.lines()
+                .any(|line| line == "sudo -S -k -p '' -- systemctl restart 'my service'"),
+            "args: {args}"
+        );
+        assert!(!args.contains("sudo-secret"));
+        let stdin = fs::read_to_string(&stdin_file).expect("stdin");
+        assert_eq!(stdin, "sudo-secret\n");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_file(args_file);
+        let _ = fs::remove_file(stdin_file);
     }
 }

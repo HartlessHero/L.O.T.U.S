@@ -1064,6 +1064,11 @@
         <textarea id="item-public-key" rows="3" readonly placeholder="Generate a key to fill this field"></textarea>
         <button id="copy-public-key" type="button" class="quiet">Copy public key</button>
       </div>
+      <div id="sudo-password-field" class="span-2" hidden>
+        <label for="item-sudo-password">Sudo password <span class="optional">optional</span></label>
+        <input id="item-sudo-password" type="password" maxlength="256" autocomplete="off">
+        <p class="field-hint">Lets Brokered SSH run a command through <code>sudo -S</code> on aligned assets. Treat this credential as root-equivalent.</p>
+      </div>
       <div id="device-panel" class="span-2" hidden>
         <div class="form-grid">
           <div id="enable-password-field" class="span-2">

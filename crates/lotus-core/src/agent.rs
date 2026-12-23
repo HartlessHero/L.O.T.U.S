@@ -353,6 +353,13 @@ pub struct ExecRequest {
     pub issued_at: i64,
     #[serde(default = "default_exec_timeout")]
     pub timeout_s: u64,
+    /// Run the command through `sudo -S` with the credential's sudo password.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sudo: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_exec_timeout() -> u64 {

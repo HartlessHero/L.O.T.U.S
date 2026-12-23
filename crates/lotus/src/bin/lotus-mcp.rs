@@ -447,6 +447,7 @@ impl Broker {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let sudo = args.get("sudo").and_then(Value::as_bool).unwrap_or(false);
         let port = match args.get("port").and_then(Value::as_u64).unwrap_or(0) {
             0..=65535 => args.get("port").and_then(Value::as_u64).unwrap_or(0) as u16,
             _ => return Err("port must be between 1 and 65535".to_owned()),
@@ -496,6 +497,7 @@ impl Broker {
                 .map_err(|_| "clock".to_owned())?
                 .as_secs() as i64,
             timeout_s,
+            sudo,
         };
         let signature = self
             .signing_key()?
@@ -787,7 +789,7 @@ fn tools() -> Value {
         ),
         tool(
             "ssh_exec",
-            "Use an SSH credential against an authorized IP/subnet or domain asset without receiving it. For an IP/subnet, pass target inside its CIDR and any SSH port; for a domain, target is optional and must match the name or wildcard. Lotus runs the command and returns only its output.",
+            "Use an SSH credential against an authorized IP/subnet or domain asset without receiving it. For an IP/subnet, pass target inside its CIDR and any SSH port; for a domain, target is optional and must match the name or wildcard. Lotus runs the command and returns only its output. Set sudo to true to run the command through sudo -S using the credential's sudo password; the credential must have a sudo password configured.",
             json!({
                 "type":"object",
                 "properties":{
@@ -796,7 +798,8 @@ fn tools() -> Value {
                     "target":{"type":"string"},
                     "port":{"type":"integer","minimum":1,"maximum":65535},
                     "command":{"type":"array","items":{"type":"string"},"minItems":1},
-                    "timeout_s":{"type":"integer","minimum":1,"maximum":300}
+                    "timeout_s":{"type":"integer","minimum":1,"maximum":300},
+                    "sudo":{"type":"boolean"}
                 },
                 "required":["item_id","asset_id","command"],
                 "additionalProperties":false

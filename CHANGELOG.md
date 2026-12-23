@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.32.8 — 2026-12-23
+
+- Sudo over Brokered SSH: password and SSH credentials can carry an optional encrypted `sudo_password` field (the credential form shows **Sudo password**). `ssh_exec` accepts `sudo: true`; the daemon requires the field and forwards it to the executor, which runs the remote command through `sudo -S -k -p ''` with the password on stdin only. Sudo requests carry a `:sudo` suffix on the audited exec target. The credential is root-equivalent on its aligned assets.
+- Removed the agent-group checkboxes from the pending enrollment approval card (0.32.7).
+
 ## 0.32.7 — 2026-12-23
 
 - The pending-agent approval card no longer shows agent-group checkboxes. Approve the agent first, then add it to groups on the Agents page.

@@ -56,7 +56,11 @@
   and opens the connection. It requires the separate executor service. A Cisco
   credential can also carry an enable password; when present, the executor enters
   enable mode over the same interactive session and strips the exchange from the
-  output.
+  output. A password or SSH credential can carry an optional sudo password;
+  `ssh_exec` with `sudo: true` runs the command through `sudo -S` on the target,
+  with the password sent over stdin, never in argv or the environment. A
+  sudo-capable credential is root-equivalent on its aligned assets; keep it in a
+  restricted access group.
 - **Host-key approval.** Brokered SSH never trusts a host on first use. An
   unknown or changed host key is scanned without credentials and staged as a
   `host_key.trust` proposal with its SHA-256 fingerprint; the Bearer compares it
@@ -267,7 +271,7 @@ The broker exposes twelve tools:
 | `whoami` | Confirm the enrolled agent identity |
 | `list_credentials` | List metadata for credentials this agent may request |
 | `unlock` | Unlock the vault with the agent's ML-KEM group wrap |
-| `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password |
+| `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password; pass `sudo: true` to run through `sudo -S` with the credential's sudo password |
 | `snmp_request` | Use an SNMPv3 credential against an authorized asset without receiving its auth or privacy passwords |
 | `proxy_request` | Make an HTTP request without receiving the token. An explicit route is used when present; otherwise the broker builds an ephemeral route from the credential's effective asset alignment. |
 | `propose_change` | Stage a credential, target, asset-group, environment or host-key change for the Bearer to review and approve. Credential proposals may include a write-only secret; `host_key.trust` stages a public SSH host key and fingerprint. |
@@ -276,10 +280,10 @@ The broker exposes twelve tools:
 | `withdraw_proposal` | Withdraw a pending proposal owned by the calling agent. |
 
 Enrollment is approved in the local GUI. The agent prints a six-digit code; the
-GUI shows the same code, and approving the request adds the agent to an access
-group. Ticking **Allow members to unlock the vault** wraps that group's unlock
-key to every member's ML-KEM public key. The agent can then unlock without the
-passphrase.
+GUI shows the same code, and approving the request adds the agent. Add it to an
+agent group on the Agents page afterward. Ticking **Allow members to unlock the vault**
+wraps that group's unlock key to every member's ML-KEM public key. The agent can
+then unlock without the passphrase.
 
 See [`docs/agent-enrollment.md`](docs/agent-enrollment.md) for the full
 enrollment and unlock flow.

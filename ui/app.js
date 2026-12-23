@@ -8160,6 +8160,7 @@ function syncSshFields() {
   show("token-auth-panel", token);
   show("device-panel", cisco || snmp);
   show("enable-password-field", cisco);
+  show("sudo-password-field", type === "password" || ssh);
   el("item-secret-label").textContent = ssh
     ? "Private key"
     : token
@@ -8193,6 +8194,7 @@ const CREDENTIAL_FIELD_IDS = {
   snmp_auth_password: "item-snmp-auth-password",
   snmp_priv_protocol: "item-snmp-priv-protocol",
   snmp_priv_password: "item-snmp-priv-password",
+  sudo_password: "item-sudo-password",
 };
 
 function normalizeSnmpProtocol(key, value) {
@@ -8202,10 +8204,12 @@ function normalizeSnmpProtocol(key, value) {
 }
 
 function collectCredentialFields(type) {
-  if (type !== "cisco" && type !== "snmp") return null;
   const fields = {};
+  const device = type === "cisco" || type === "snmp";
   for (const [key, id] of Object.entries(CREDENTIAL_FIELD_IDS)) {
     if (key === "enable_password" && type !== "cisco") continue;
+    if (key.startsWith("snmp_") && !device) continue;
+    if (key === "sudo_password" && type !== "password" && type !== "ssh") continue;
     let value = el(id).value.trim();
     if (key.endsWith("_protocol") && value) {
       value = normalizeSnmpProtocol(key, value);
@@ -8216,7 +8220,7 @@ function collectCredentialFields(type) {
     fields.snmp_version = "v3";
     delete fields.snmp_community;
   }
-  return fields;
+  return Object.keys(fields).length ? fields : null;
 }
 
 function loadCredentialFields(fields = {}) {
@@ -8367,6 +8371,7 @@ async function revealSelected() {
     snmp_auth_password: "SNMPv3 auth password",
     snmp_priv_protocol: "SNMPv3 privacy protocol",
     snmp_priv_password: "SNMPv3 privacy password",
+    sudo_password: "Sudo password",
   };
   for (const [key, value] of Object.entries(data.item.fields || {})) {
     if (!value) continue;
