@@ -889,7 +889,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE INDEX IF NOT EXISTS proposals_status ON proposals(status, created_at);
 CREATE INDEX IF NOT EXISTS proposals_agent ON proposals(agent_id, created_at);
 
--- Public SSH host keys the Bearer has approved. Host keys are public
+-- Public SSH host keys the User has approved. Host keys are public
 -- configuration, not secrets; the executor materializes the matching
 -- known_hosts lines for each Brokered SSH request.
 CREATE TABLE IF NOT EXISTS host_keys (
@@ -1256,7 +1256,7 @@ pub struct StoredItem {
 }
 
 /// Lifecycle of an agent-staged change. A proposal never grants access by
-/// itself; the Bearer approves it in the GUI and the daemon applies it.
+/// itself; the User approves it in the GUI and the daemon applies it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
@@ -1311,7 +1311,7 @@ pub struct Proposal {
     pub payload: Vec<u8>,
 }
 
-/// A public SSH host key approved by the Bearer. The key is clear metadata,
+/// A public SSH host key approved by the User. The key is clear metadata,
 /// like an asset address; it is not vault secret material.
 #[derive(Debug, Clone, Serialize)]
 pub struct HostKey {
@@ -2009,7 +2009,7 @@ impl Store {
 
     /// Stage an encrypted change from an agent. The payload is sealed under the
     /// vault key and bound to the proposal id; a proposal never changes access
-    /// until the Bearer approves it.
+    /// until the User approves it.
     pub fn create_proposal(
         &self,
         vault: &VaultKey,
@@ -2139,7 +2139,7 @@ impl Store {
         self.get_proposal(vault, id)
     }
 
-    /// Record the Bearer's decision. Approval does not apply the change; the
+    /// Record the User's decision. Approval does not apply the change; the
     /// daemon applies it and then calls `mark_proposal_applied`.
     pub fn decide_proposal(
         &self,
@@ -8219,7 +8219,7 @@ mod tests {
                 kind: crate::BackupDestinationKind::Smb,
                 server: "nas.example.com".into(),
                 share: "backups".into(),
-                folder: "lotus-bearer".into(),
+                folder: "lotus".into(),
                 username: "lotus".into(),
                 password: "hunter2".into(),
                 ..crate::BackupDestination::default()

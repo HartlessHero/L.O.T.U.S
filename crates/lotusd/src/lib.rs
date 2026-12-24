@@ -104,7 +104,7 @@ impl Config {
             .unwrap_or(false);
         let mut exec_socket: PathBuf = std::env::var_os("LOTUS_EXEC_SOCKET")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/run/lotus/exec.sock"));
+            .unwrap_or_else(|| PathBuf::from("/run/lotus-exec/exec.sock"));
         let mut bind: SocketAddr = "127.0.0.1:8710"
             .parse()
             .map_err(|_| "bad default bind".to_owned())?;
@@ -1309,7 +1309,7 @@ fn validate_backup_config(config: &mut BackupConfig) -> Result<(), ApiError> {
         .trim_matches('/')
         .to_owned();
     if config.destination.folder.is_empty() {
-        config.destination.folder = "lotus-bearer".to_owned();
+        config.destination.folder = "lotus".to_owned();
     }
     if config
         .destination
@@ -2306,10 +2306,7 @@ fn new_ssh_keypair() -> Result<(String, String), String> {
         .public_key()
         .to_openssh()
         .map_err(|error| format!("ssh public key encoding failed: {error}"))?;
-    Ok((
-        private_key.to_string(),
-        format!("{public_key} lotus-bearer"),
-    ))
+    Ok((private_key.to_string(), format!("{public_key} lotus")))
 }
 
 async fn generate_ssh_key(
@@ -6465,7 +6462,7 @@ fn mcp_tools() -> Value {
         mcp_tool("my_events", "List this agent's own audit events.", false),
         json!({
             "name": "propose_change",
-            "description": "Stage a change for the Bearer to review and approve. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update, host_key.trust. Credential proposals may include a write-only secret and a `fields` map for SNMP or Cisco settings; secrets are encrypted at rest and never returned in a diff or list. host_key.trust stages a public SSH host key and fingerprint; approval adds it to Brokered SSH known_hosts. Unknown host-key failures from ssh_exec create this proposal automatically.",
+            "description": "Stage a change for the User to review and approve. Kinds: credential.create, credential.update, asset.create, asset.update, asset_group.create, asset_group.update, environment.create, environment.update, host_key.trust. Credential proposals may include a write-only secret and a `fields` map for SNMP or Cisco settings; secrets are encrypted at rest and never returned in a diff or list. host_key.trust stages a public SSH host key and fingerprint; approval adds it to Brokered SSH known_hosts. Unknown host-key failures from ssh_exec create this proposal automatically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6555,7 +6552,7 @@ async fn agent_mcp(
             "result": {
                 "protocolVersion": "2025-06-18",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "lotus-bearer", "version": lotus_core::VERSION }
+                "serverInfo": { "name": "lotus", "version": lotus_core::VERSION }
             }
         }))
         .into_response());
@@ -7225,7 +7222,7 @@ async fn agent_exec(
                         Ok(proposal_id) => {
                             body["proposal_id"] = json!(proposal_id);
                             body["next_step"] = json!(
-                                "Ask the Bearer to approve the host-key proposal in the Proposals tab, then retry ssh_exec."
+                                "Ask the User to approve the host-key proposal in the Proposals tab, then retry ssh_exec."
                             );
                         }
                         Err(error) => {
@@ -9872,7 +9869,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "data_dir = \"/srv/lotus\"\nagent_socket = \"/run/lotus-bearer/agent.sock\"\nagent_tls_bind = \"0.0.0.0:9443\"\nagent_tls_cert = \"/etc/lotus-bearer/tls/cert.pem\"\nagent_tls_key = \"/etc/lotus-bearer/tls/key.pem\"\nbind = \"127.0.0.1:9999\"\nidle_seconds = 42\nkdf_m = 1024\nkdf_t = 2\nkdf_p = 1\n",
+            "data_dir = \"/srv/lotus\"\nagent_socket = \"/run/lotus/agent.sock\"\nagent_tls_bind = \"0.0.0.0:9443\"\nagent_tls_cert = \"/etc/lotus/tls/cert.pem\"\nagent_tls_key = \"/etc/lotus/tls/key.pem\"\nbind = \"127.0.0.1:9999\"\nidle_seconds = 42\nkdf_m = 1024\nkdf_t = 2\nkdf_p = 1\n",
         )
         .expect("write");
         let mut data_dir = PathBuf::from("data");
@@ -9881,7 +9878,7 @@ mod tests {
         let mut agent_tls_cert = None;
         let mut agent_tls_key = None;
         let mut agent_mtls = false;
-        let mut exec_socket = PathBuf::from("/run/lotus/exec.sock");
+        let mut exec_socket = PathBuf::from("/run/lotus-exec/exec.sock");
         let mut bind: std::net::SocketAddr = "127.0.0.1:8710".parse().unwrap();
         let mut idle = Duration::from_secs(900);
         let mut kdf = KdfParams::DEFAULT;
@@ -9900,14 +9897,11 @@ mod tests {
         )
         .expect("config");
         assert_eq!(data_dir, PathBuf::from("/srv/lotus"));
-        assert_eq!(
-            agent_socket,
-            Some(PathBuf::from("/run/lotus-bearer/agent.sock"))
-        );
+        assert_eq!(agent_socket, Some(PathBuf::from("/run/lotus/agent.sock")));
         assert_eq!(agent_tls_bind.expect("tls bind").port(), 9443);
         assert_eq!(
             agent_tls_cert,
-            Some(PathBuf::from("/etc/lotus-bearer/tls/cert.pem"))
+            Some(PathBuf::from("/etc/lotus/tls/cert.pem"))
         );
         assert_eq!(bind.port(), 9999);
         assert_eq!(idle, Duration::from_secs(42));
@@ -13990,7 +13984,7 @@ mod tests {
             .expect("mcp init");
         assert_eq!(response.status(), StatusCode::OK);
         let init = body(response).await;
-        assert_eq!(init["result"]["serverInfo"]["name"], "lotus-bearer");
+        assert_eq!(init["result"]["serverInfo"]["name"], "lotus");
 
         let response = agent_api
             .clone()
@@ -14198,7 +14192,7 @@ mod tests {
                             "kind": "smb",
                             "server": "nas.example.com",
                             "share": "backups",
-                            "folder": "lotus-bearer",
+                            "folder": "lotus",
                             "username": "lotus",
                             "password": "secret-value",
                             "domain": ""
@@ -14233,7 +14227,7 @@ mod tests {
                             "server": "",
                             "export": "",
                             "share": "",
-                            "folder": "lotus-bearer",
+                            "folder": "lotus",
                             "username": "",
                             "password": "",
                             "domain": ""
@@ -14486,7 +14480,7 @@ mod tests {
         assert!(private_key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
         assert!(private_key.ends_with("-----END OPENSSH PRIVATE KEY-----\n"));
         assert!(public_key.starts_with("ssh-ed25519 "));
-        assert!(public_key.ends_with(" lotus-bearer"));
+        assert!(public_key.ends_with(" lotus"));
     }
     #[tokio::test]
     async fn agent_proposal_is_staged_and_approved_in_the_gui() {

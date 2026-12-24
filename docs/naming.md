@@ -1,15 +1,17 @@
 # Naming
 
-**Lotus Bearer** — the product and the person who bears it.
+**L.O.T.U.S** is the product and its public brand. The dotted initialism is the wordmark for the
+repository, the GUI, the banner and release artifacts; in running text the project is generally
+called **Lotus**.
 
 **LOTUS — Let Only The User See.** The acronym is a sentence, not a list. It states the
-boundary the architecture enforces: the human — the Bearer — is the only one who ever sees a
+boundary the architecture enforces: the human — the User — is the only one who ever sees a
 secret in the clear. Agents act through scoped grants and never receive the flower.
 
 ## Vocabulary
 
 - **the lotus** — the vault.
-- **the Bearer** — the human owner; holder of the root key.
+- **the User** — the human owner; holder of the root key.
 - **a petal** — one scoped, time-bound grant handed to an agent. It falls when spent.
 - **the keep** — the innermost compartment holding the root key.
 - **the merkle** — the audit tree; every event is a leaf.
@@ -30,12 +32,21 @@ secret in the clear. Agents act through scoped grants and never receive the flow
 Keep **revoke** and **disable** explicit: they are security states with exact meanings and should
 not be disguised as gardening metaphors.
 
+## Code names
+
+Crates, binaries, services and system paths use `lotus` — `lotusd`, `lotus-exec`, `lotus-mcp`,
+`/var/lib/lotus`, `/etc/lotus`, `/run/lotus` and `/run/lotus-exec`. Cryptographic domain strings
+such as `lotus-bearer:item:v1` and the backup format tag `lotus-bearer-backup-v1` are format
+identifiers, not branding: leave them unchanged or existing vaults and backups stop decrypting
+and restoring.
+
 ## Struck
 
-Earlier candidates are struck. `Iron Lattice` is the one to remember not to revisit: the name
-belongs to IronLattice, a Houston semiconductor-memory company.
+Earlier names are struck. **Lotus Bearer** (the original working name, used for both the product
+and the human) is retired; the human role is now **the User**. `Iron Lattice` is the one to
+remember not to revisit: the name belongs to IronLattice, a Houston semiconductor-memory company.
 
 ## Logo
 
-Provisional, v2, 2026-12-11. The full lockup is `docs/assets/logo.png`; the emblem-only icon
-set lives in `docs/assets/` and `ui/assets/`. A simplified 32 px mark is still to be drawn.
+Provisional, v3, 2026-12-23. The full lockup is `docs/assets/logo.png`; the emblem-only icon
+set lives in `docs/assets/` and `ui/assets/`. The wordmark reads **L.O.T.U.S**.

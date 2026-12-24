@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.png" alt="Lotus Bearer — let only the user see" width="100%">
+  <img src="docs/banner.png" alt="L.O.T.U.S — let only the user see" width="100%">
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
   secrets themselves.
 </p>
 
-> **Pre-release — not for production.** Lotus Bearer is under active development
+> **Pre-release — not for production.** L.O.T.U.S is under active development
 > and has not had an external security audit. Do not use it with production
 > credentials or in a production environment. The schema, APIs and storage
 > format may change without notice. See [License and legal](#license-and-legal)
@@ -63,7 +63,7 @@
   restricted access group.
 - **Host-key approval.** Brokered SSH never trusts a host on first use. An
   unknown or changed host key is scanned without credentials and staged as a
-  `host_key.trust` proposal with its SHA-256 fingerprint; the Bearer compares it
+  `host_key.trust` proposal with its SHA-256 fingerprint; the User compares it
   with the host console and approves it in **Proposals** before the key is used.
 - **Brokered SNMPv3.** An SNMP credential is aligned to an asset. The agent asks
   for `get` or `walk` against numeric OIDs and receives typed varbinds; the
@@ -129,8 +129,8 @@ use the provided systemd units and their `LimitMEMLOCK=infinity` setting rather
 than running the daemon as your login user.
 
 ```sh
-git clone https://github.com/hodlhart/lotusbearer.git
-cd lotusbearer
+git clone https://github.com/HartlessHero/L.O.T.U.S.git
+cd L.O.T.U.S
 
 # Local development build (tolerates the usual 8 MiB memlock limit).
 cargo build -p lotusd
@@ -177,7 +177,7 @@ GUI listener and from the agent TLS listener.
 For a systemd deployment, copy `deploy/config.toml`, `deploy/lotusd.service` and
 `deploy/lotus-exec.service` into place, create the `lotus`, `lotusexec` and
 `lotus-agents` accounts and directories described in [`docs/build.md`](docs/build.md),
-seed `/etc/lotus-bearer/known_hosts` for the executor, install the `lotusd`,
+seed `/etc/lotus/known_hosts` for the executor, install the `lotusd`,
 `lotus`, `lotus-mcp` and `lotus-exec` binaries, then:
 
 ```sh
@@ -194,7 +194,7 @@ by a newer schema. Review [`CHANGELOG.md`](CHANGELOG.md) first.
 1. Create a backup from **Backups** in the GUI, or from the CLI:
 
    ```sh
-   lotus backup --data-dir /var/lib/lotus-bearer \
+   lotus backup --data-dir /var/lib/lotus \
      --out ~/lotus-backup.lotus --passphrase-file ~/.lotus-pass
    ```
 
@@ -223,7 +223,7 @@ by a newer schema. Review [`CHANGELOG.md`](CHANGELOG.md) first.
 
    ```sh
    curl -fsS http://127.0.0.1:8710/api/status
-   lotus doctor --data-dir /var/lib/lotus-bearer --socket /run/lotus-bearer/agent.sock
+   lotus doctor --data-dir /var/lib/lotus --socket /run/lotus/agent.sock
    ```
 
 For a user-level install, use `systemctl --user` for the same stop/start
@@ -274,7 +274,7 @@ The broker exposes twelve tools:
 | `ssh_exec` | Use an SSH item against an authorized IP/subnet or domain target without receiving its key or password; pass `sudo: true` to run through `sudo -S` with the credential's sudo password |
 | `snmp_request` | Use an SNMPv3 credential against an authorized asset without receiving its auth or privacy passwords |
 | `proxy_request` | Make an HTTP request without receiving the token. An explicit route is used when present; otherwise the broker builds an ephemeral route from the credential's effective asset alignment. |
-| `propose_change` | Stage a credential, target, asset-group, environment or host-key change for the Bearer to review and approve. Credential proposals may include a write-only secret; `host_key.trust` stages a public SSH host key and fingerprint. |
+| `propose_change` | Stage a credential, target, asset-group, environment or host-key change for the User to review and approve. Credential proposals may include a write-only secret; `host_key.trust` stages a public SSH host key and fingerprint. |
 | `list_proposals` | List this agent's staged proposals and their status. |
 | `get_proposal` | Read one proposal with the server-generated current-versus-proposed diff. |
 | `withdraw_proposal` | Withdraw a pending proposal owned by the calling agent. |
@@ -327,7 +327,7 @@ request only.
 - Brokered SSH and HTTP run through the daemon or executor; the agent receives
   output or the response, not the secret. Access is limited by the assets
   authorized for the agent and credential. Automatic proxy routes are derived
-  per request and never stored; SSH host keys require Bearer approval and pinned
+  per request and never stored; SSH host keys require User approval and pinned
   `known_hosts`.
 - Domain destinations are resolved once at use and pinned. Loopback, link-local,
   multicast and broadcast answers are refused, and private/ULA answers require the
@@ -348,9 +348,9 @@ request only.
 
 ## License and legal
 
-Lotus Bearer is free and open source, available under either the **MIT
+L.O.T.U.S is free and open source, available under either the **MIT
 License** or the **Apache License, Version 2.0**, at your option. Copyright ©
-2026 the Lotus Bearer authors. See [`LICENSE-MIT`](LICENSE-MIT) and
+2026 the L.O.T.U.S authors. See [`LICENSE-MIT`](LICENSE-MIT) and
 [`LICENSE-APACHE`](LICENSE-APACHE). Contributions are accepted under the same
 terms.
 

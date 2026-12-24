@@ -90,7 +90,7 @@ pub fn ensure_material_with_ips(
         params.distinguished_name = DistinguishedName::new();
         params
             .distinguished_name
-            .push(DnType::CommonName, "Lotus Bearer CA");
+            .push(DnType::CommonName, "L.O.T.U.S CA");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.not_before = now - Duration::days(1);
@@ -161,7 +161,7 @@ fn issue_leaf(
     params.distinguished_name = DistinguishedName::new();
     params
         .distinguished_name
-        .push(DnType::CommonName, "Lotus Bearer Agent");
+        .push(DnType::CommonName, "L.O.T.U.S Agent");
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let mut addresses = local_addresses();

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://lotusbearer.invalid/audit-event.schema.json",
-  "title": "Lotus Bearer audit event",
+  "$id": "https://lotus.invalid/audit-event.schema.json",
+  "title": "L.O.T.U.S audit event",
   "description": "One append-only audit record. `hash` is SHA-256 over the canonical JSON encoding of the record with `hash` removed; `prev_hash` links to the previous record (32 zero bytes for the first record in a chain).",
   "type": "object",
   "additionalProperties": false,

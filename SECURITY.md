@@ -1,13 +1,13 @@
 # Security policy
 
-Lotus Bearer is pre-release and has not completed an external security audit.
+L.O.T.U.S is pre-release and has not completed an external security audit.
 Do not use it with production credentials or regulated data.
 
 ## Reporting a vulnerability
 
 Use GitHub private vulnerability reporting:
 
-<https://github.com/hodlhart/lotusbearer/security/advisories/new>
+<https://github.com/HartlessHero/L.O.T.U.S/security/advisories/new>
 
 Do not open a public issue for a vulnerability, and do not include live
 credentials, vault data, or audit keys in a report. Use a disposable test vault

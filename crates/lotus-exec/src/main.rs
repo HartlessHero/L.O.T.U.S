@@ -1,4 +1,4 @@
-//! Brokered SSH executor for Lotus Bearer.
+//! Brokered SSH executor for L.O.T.U.S.
 //!
 //! `lotusd` verifies the agent, grant and credential policy. This process only
 //! accepts a narrow request from the daemon over a Unix socket, performs the
@@ -196,8 +196,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 impl Config {
     fn from_args() -> Result<Option<Self>, String> {
-        let mut socket = PathBuf::from("/run/lotus/exec.sock");
-        let mut known_hosts = PathBuf::from("/etc/lotus-bearer/known_hosts");
+        let mut socket = PathBuf::from("/run/lotus-exec/exec.sock");
+        let mut known_hosts = PathBuf::from("/etc/lotus/known_hosts");
         let mut allowed_user = "lotus".to_owned();
         let mut data_dir = PathBuf::from("/var/lib/lotus-exec");
         let mut ssh = PathBuf::from("/usr/bin/ssh");
@@ -684,7 +684,7 @@ fn snmp_varbind(oid: String, value: snmp2::Value<'_>) -> serde_json::Value {
 
 /// Scan a host for its public SSH keys without authenticating or sending a
 /// credential. This is used only to turn an unknown-host failure into a
-/// Bearer-approvable proposal.
+/// User-approvable proposal.
 fn scan_host_keys(config: &Config, host: &str, port: u16, timeout_s: u64) -> Response {
     if !config.ssh_keyscan.is_file() {
         return Response::error("ssh-keyscan binary is missing");

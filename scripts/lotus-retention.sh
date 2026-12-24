@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 
-# Retention for Lotus Bearer recovery artifacts and host journal logs.
+# Retention for L.O.T.U.S recovery artifacts and host journal logs.
 # Audit segments are intentionally excluded: pruning them requires the
 # documented human-approved `audit.prune` action.
 
-backup_root="${LOTUS_BACKUP_ROOT:-/var/backups/lotus-bearer}"
+backup_root="${LOTUS_BACKUP_ROOT:-/var/backups/lotus}"
 keep_dirs="${LOTUS_BACKUP_KEEP_DIRS:-10}"
 keep_files="${LOTUS_BACKUP_KEEP_FILES:-10}"
 journal_days="${LOTUS_JOURNAL_DAYS:-90}"

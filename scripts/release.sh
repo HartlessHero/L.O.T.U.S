@@ -7,7 +7,7 @@ set -eu
 TARGET="${TARGET:-x86_64-unknown-linux-musl}"
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
-DIST="$ROOT/dist/lotus-bearer-$VERSION"
+DIST="$ROOT/dist/lotus-$VERSION"
 KEY="${LOTUS_RELEASE_KEY:?set LOTUS_RELEASE_KEY to the key prefix}"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1735689600}"
 export CARGO_INCREMENTAL=0

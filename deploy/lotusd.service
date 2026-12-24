@@ -1,5 +1,5 @@
 [Unit]
-Description=Lotus Bearer vault daemon
+Description=L.O.T.U.S vault daemon
 After=network.target
 
 [Service]
@@ -7,7 +7,7 @@ Type=simple
 User=lotus
 Group=lotus
 SupplementaryGroups=lotus-agents
-ExecStart=/usr/local/bin/lotusd --config /etc/lotus-bearer/config.toml
+ExecStart=/usr/local/bin/lotusd --config /etc/lotus/config.toml
 Restart=on-failure
 RestartSec=5
 LimitMEMLOCK=infinity
@@ -31,7 +31,7 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 SystemCallFilter=@system-service @memlock prctl setrlimit prlimit64
 SystemCallErrorNumber=EPERM
-ReadWritePaths=/var/lib/lotus-bearer /run/lotus-bearer
+ReadWritePaths=/var/lib/lotus /run/lotus
 
 [Install]
 WantedBy=multi-user.target

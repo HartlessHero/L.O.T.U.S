@@ -1,6 +1,6 @@
 //! Agent-staged changes ("proposals") and the server-side diff/apply path.
 //!
-//! A proposal is a change staged by an agent for explicit Bearer approval.
+//! A proposal is a change staged by an agent for explicit User approval.
 //! Credential proposals may carry a write-only secret; it is encrypted in the
 //! proposal payload and is never returned in a diff, list, or agent response.
 
@@ -118,7 +118,7 @@ fn valid_host_key_type(key_type: &str) -> bool {
 }
 
 /// OpenSSH SHA-256 fingerprint over the decoded public-key blob. The public
-/// key is public configuration; the fingerprint is what the Bearer compares
+/// key is public configuration; the fingerprint is what the User compares
 /// against the host console before approving.
 pub fn host_key_fingerprint(public_key: &str) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD

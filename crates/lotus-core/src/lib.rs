@@ -1,5 +1,5 @@
 #![deny(unsafe_code)]
-//! Core of Lotus Bearer: keys, envelopes, items, policy and the audit chain.
+//! Core of L.O.T.U.S: keys, envelopes, items, policy and the audit chain.
 //!
 //! This crate is the only place that touches plaintext secrets. It has no
 //! network code and no async runtime. See `docs/security-architecture.md` for

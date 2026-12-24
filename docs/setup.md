@@ -1,6 +1,6 @@
 # Setup guide: from empty vault to a three-agent lab
 
-This walkthrough takes Lotus Bearer from an empty data directory to a working
+This walkthrough takes L.O.T.U.S from an empty data directory to a working
 multi-agent vault: credentials and assets, access groups, three enrolled agents,
 a working-hours schedule, agent-staged proposals, a populated activity pond and
 a local backup.
@@ -11,7 +11,7 @@ documentation ranges (`192.0.2.0/24` and `198.51.100.0/24`) and every hostname
 ends in `.example`. Do not reuse the demo passphrase or the recovery phrase
 shown in the screenshots; both belong to a throwaway demo vault.
 
-> **Pre-release.** Lotus Bearer has not had an external security audit. Do not
+> **Pre-release.** L.O.T.U.S has not had an external security audit. Do not
 > use it with production credentials. See [`../LEGAL.md`](../LEGAL.md).
 
 The screenshots show the finished demo vault, so a few rows (the metrics
@@ -32,20 +32,20 @@ entries, for example) appear before the step that creates them.
 You need Rust 1.100.1 or newer and a Linux host.
 
 ```sh
-git clone https://github.com/hodlhart/lotusbearer.git
-cd lotusbearer
+git clone https://github.com/HartlessHero/L.O.T.U.S.git
+cd L.O.T.U.S
 cargo build -p lotusd -p lotus -p lotus-mcp
 
-sudo install -d -m 0700 /var/lib/lotus-bearer
+sudo install -d -m 0700 /var/lib/lotus
 ./target/debug/lotusd \
-  --data-dir /var/lib/lotus-bearer \
+  --data-dir /var/lib/lotus \
   --bind 127.0.0.1:8710 \
   --agent-tls-bind 127.0.0.1:9443
 ```
 
 `--agent-tls-bind` turns on the agent listener and generates the private CA and
 server certificate on first start. Leave the vault data directory at
-`/var/lib/lotus-bearer`; the screenshots use it. For a production deployment
+`/var/lib/lotus`; the screenshots use it. For a production deployment
 use the systemd units described in [`build.md`](build.md) instead of running
 the debug binary as a login user.
 
@@ -312,7 +312,7 @@ The response shows `"initialized":true` and the current lock state. From the
 command line you can also run the doctor:
 
 ```sh
-lotus doctor --data-dir /var/lib/lotus-bearer --socket /run/lotus-bearer/agent.sock
+lotus doctor --data-dir /var/lib/lotus --socket /run/lotus/agent.sock
 ```
 
 The vault is now complete: three agents, two access groups, a schedule,
@@ -329,5 +329,5 @@ For the next topics see:
 - [`build.md`](build.md) — systemd deployment and the full build plan.
 
 To stop the demo daemon press `Ctrl-C` in its terminal. The data stays in
-`/var/lib/lotus-bearer`; delete that directory if you do not want to keep the
+`/var/lib/lotus`; delete that directory if you do not want to keep the
 demo vault.

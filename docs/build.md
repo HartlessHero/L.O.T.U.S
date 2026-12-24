@@ -1,12 +1,12 @@
-# Lotus Bearer build plan
+# L.O.T.U.S build plan
 
 Status: plan, 2026-12-14. M0–M11 are implemented. The contract is
 [`security-architecture.md`](security-architecture.md). Code that cannot satisfy an invariant
 there does not ship. This document is the order of work, the crate boundaries, the schema, and
 the gates that prove each step.
 
-**Lotus Bearer** (*LOTUS — Let Only The User See*) is a local, post-quantum-ready secret vault
-for one human and a small set of AI agents. The human — the Bearer — unlocks it in a GUI and is
+**L.O.T.U.S** (*LOTUS — Let Only The User See*) is a local, post-quantum-ready secret vault
+for one human and a small set of AI agents. The human — the User — unlocks it in a GUI and is
 the only one who ever sees a secret in the clear; agents ask over an API or MCP and receive
 scoped, time-bound grants that are written to a tamper-evident audit log before they take effect.
 
@@ -33,7 +33,7 @@ previous gate is green.
 ## 2. Repository layout
 
 ```
-lotus-bearer/
+lotus/
 ├── Cargo.toml                  # workspace
 ├── Cargo.lock                  # committed
 ├── rust-toolchain.toml         # exact stable + musl target
@@ -126,12 +126,12 @@ in CI. A dependency with a `build.rs` needs an explicit review note.
 
 `lotus-exec` uses `StrictHostKeyChecking=yes` with `GlobalKnownHostsFile=/dev/null`; it never
 trusts a host on first use. Add every outbound host asset to
-`/etc/lotus-bearer/known_hosts` before authorizing it in an environment:
+`/etc/lotus/known_hosts` before authorizing it in an environment:
 
 ```sh
 ssh-keyscan -t ed25519 service.example > /tmp/service.example.keys
 ssh-keygen -lf /tmp/service.example.keys   # compare this fingerprint out of band
-sudo install -o root -g root -m 0644 /tmp/service.example.keys /etc/lotus-bearer/known_hosts
+sudo install -o root -g root -m 0644 /tmp/service.example.keys /etc/lotus/known_hosts
 ```
 
 For several targets, scan each host to a separate file, verify each fingerprint, then concatenate
@@ -248,7 +248,7 @@ M2 creates `meta` and `items`. The agent, policy and grant tables arrive with M5
 adds `assets`, `asset_groups`, `asset_group_assets`, `credential_assets`,
 `credential_asset_groups`, `group_assets` and `group_asset_groups`; v9 added direct per-agent
 unlock wraps and group access schedules; v11 adds proposals; v19 adds agent groups and effective
-views; v20 adds `host_keys`, the Bearer-approved public SSH host identities used to build each
+views; v20 adds `host_keys`, the User-approved public SSH host identities used to build each
 Brokered SSH request's `known_hosts` file; v21 adds `agent_groups.can_unlock` and the
 agent-group unlock tables, and `group_effective_assets` projects each Graft's effective assets
 from its direct assets plus the members of its referenced asset groups. The earlier
@@ -260,7 +260,7 @@ to `inherit` so their policy behavior is preserved.
 Audit lives in files, not SQLite:
 
 ```
-/var/lib/lotus-bearer/
+/var/lib/lotus/
 ├── vault.db
 ├── audit/segments/000001.jsonl      # encrypted audit records
 ├── audit/checkpoints/000001.json
@@ -309,7 +309,7 @@ GUI listener: `127.0.0.1:8710`, never a LAN address.
 | POST | `/api/backup` | consistent snapshot |
 | GET | `/api/events` | paginated audit events |
 
-Agent listener: Unix socket `/run/lotus-bearer/agent.sock` (mode 0660, group `lotus-agents`) by
+Agent listener: Unix socket `/run/lotus/agent.sock` (mode 0660, group `lotus-agents`) by
 default; optional TCP `127.0.0.1:8711` or LAN with mutual TLS and `X25519MLKEM768`.
 
 | Method | Path | Purpose |
@@ -324,7 +324,7 @@ default; optional TCP `127.0.0.1:8711` or LAN with mutual TLS and `X25519MLKEM76
 MCP tools are `whoami`, `list_items`, `request_grant`, `proxy_request`,
 `my_events` on the agent listener, plus `enroll`, `enrollment_status`, `unlock` in the local
 `lotus-mcp` broker. The broker owns
-the agent's ML-DSA-65 and ML-KEM-768 keys; enrollment is pending until the Bearer approves it in
+the agent's ML-DSA-65 and ML-KEM-768 keys; enrollment is pending until the User approves it in
 the GUI. No create, delete, policy, approval, or admin tool exists on the agent surface. MCP is
 served as streamable HTTP on the agent listener; `lotus mcp-stdio` remains a thin bridge, and
 `lotus-mcp` is the key-owning local server.
@@ -468,7 +468,7 @@ Systemd unit, `lotusd.service`:
 
 ```ini
 [Unit]
-Description=Lotus Bearer vault daemon
+Description=L.O.T.U.S vault daemon
 After=network.target
 
 [Service]
@@ -476,7 +476,7 @@ Type=simple
 User=lotus
 Group=lotus
 SupplementaryGroups=lotus-agents
-ExecStart=/usr/local/bin/lotusd --config /etc/lotus-bearer/config.toml
+ExecStart=/usr/local/bin/lotusd --config /etc/lotus/config.toml
 Restart=on-failure
 RestartSec=5
 LimitMEMLOCK=infinity
@@ -500,7 +500,7 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 SystemCallFilter=@system-service @memlock prctl setrlimit prlimit64
 SystemCallErrorNumber=EPERM
-ReadWritePaths=/var/lib/lotus-bearer /run/lotus-bearer
+ReadWritePaths=/var/lib/lotus /run/lotus
 ```
 
 `MemoryDenyWriteExecute` and `SystemCallFilter` are verified at M8 with a real start, not assumed.
@@ -509,9 +509,9 @@ swap. The socket group, clock skew, audit-head anchor comparison and release-man
 are still operator checks because the anchor decision is open and the release manifest is a
 separate artifact.
 
-Directories: `/var/lib/lotus-bearer` 0700 `lotus:lotus`; `/run/lotus-bearer` 2750
-`lotus:lotus-agents`, socket `/run/lotus-bearer/agent.sock` 0660; `/etc/lotus-bearer/config.toml`
-0640 `root:lotus`; UI under `/usr/local/share/lotus-bearer/ui`. The database lives on local disk,
+Directories: `/var/lib/lotus` 0700 `lotus:lotus`; `/run/lotus` 2750
+`lotus:lotus-agents`, socket `/run/lotus/agent.sock` 0660; `/etc/lotus/config.toml`
+0640 `root:lotus`; UI under `/usr/local/share/lotus/ui`. The database lives on local disk,
 never on NFS. The setgid bit on the run directory is what makes a newly bound socket inherit the
 `lotus-agents` group; the daemon never needs to `chown` it.
 
@@ -519,8 +519,8 @@ Remote agents can use the optional TLS listener instead of an SSH tunnel:
 
 ```toml
 agent_tls_bind = "203.0.113.10:9443"
-agent_tls_cert = "/etc/lotus-bearer/tls/server.pem"
-agent_tls_key  = "/etc/lotus-bearer/tls/server-key.pem"
+agent_tls_cert = "/etc/lotus/tls/server.pem"
+agent_tls_key  = "/etc/lotus/tls/server-key.pem"
 agent_mtls     = false
 ```
 

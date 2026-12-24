@@ -65,4 +65,4 @@ Repeated on the installed 0.29.1 musl binaries from the production vault, with a
 ## Not covered
 
 - Remote backup targets (NFS/SMB) and scheduled backups.
-- A production bundle, which needs the Bearer's passphrase while the vault is unlocked.
+- A production bundle, which needs the User's passphrase while the vault is unlocked.

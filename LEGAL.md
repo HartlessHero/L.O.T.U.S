@@ -7,16 +7,16 @@ not create a license or a warranty.
 
 ## Production use
 
-Lotus Bearer is under active development and has not completed an external
+L.O.T.U.S is under active development and has not completed an external
 security audit or penetration test. Do not use it with production credentials,
 regulated data, or in a production environment. The schema, APIs, storage
 format, and security properties may change without notice.
 
 ## License
 
-Lotus Bearer is free and open source, available under either the MIT License or
-the Apache License, Version 2.0, at your option. Copyright © 2026 the Lotus
-Bearer authors. See [LICENSE-MIT](LICENSE-MIT) and
+L.O.T.U.S is free and open source, available under either the MIT License or
+the Apache License, Version 2.0, at your option. Copyright © 2026 the L.O.T.U.S
+authors. See [LICENSE-MIT](LICENSE-MIT) and
 [LICENSE-APACHE](LICENSE-APACHE).
 
 ## No warranty
@@ -58,7 +58,7 @@ apply to their use.
 
 ## Names and marks
 
-"Lotus Bearer" and the project logo are used as project identifiers. No
+"L.O.T.U.S" and the project logo are used as project identifiers. No
 trademark license is granted. Do not imply endorsement or certification by the
 authors.
 

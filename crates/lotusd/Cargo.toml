@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Lotus Bearer daemon: GUI and agent listeners"
+description = "L.O.T.U.S daemon: GUI and agent listeners"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["macros"] }

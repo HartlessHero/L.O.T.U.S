@@ -76,7 +76,7 @@ fn mcp_stdio(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 .map(PathBuf::from)
                 .map(|dir| dir.join("agent.sock"))
         })
-        .unwrap_or_else(|| PathBuf::from("/run/lotus-bearer/agent.sock"));
+        .unwrap_or_else(|| PathBuf::from("/run/lotus/agent.sock"));
     let mut url = std::env::var("LOTUS_AGENT_URL").ok();
     let mut ca = std::env::var_os("LOTUS_AGENT_CA").map(PathBuf::from);
     while let Some(arg) = args.next() {
@@ -131,7 +131,7 @@ fn mcp_stdio(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 fn backup(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut data_dir = std::env::var_os("LOTUS_DATA_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/lotus-bearer"));
+        .unwrap_or_else(|| PathBuf::from("/var/lib/lotus"));
     let mut out: Option<PathBuf> = None;
     let mut passphrase_file: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
@@ -182,7 +182,7 @@ fn backup(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 fn restore(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut data_dir = std::env::var_os("LOTUS_DATA_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/lotus-bearer"));
+        .unwrap_or_else(|| PathBuf::from("/var/lib/lotus"));
     let mut bundle: Option<PathBuf> = None;
     let mut passphrase_file: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
@@ -228,10 +228,10 @@ fn restore(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 fn doctor(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut data_dir = std::env::var_os("LOTUS_DATA_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/lotus-bearer"));
+        .unwrap_or_else(|| PathBuf::from("/var/lib/lotus"));
     let mut socket = std::env::var_os("LOTUS_AGENT_SOCKET")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/lotus-bearer/agent.sock"));
+        .unwrap_or_else(|| PathBuf::from("/run/lotus/agent.sock"));
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = PathBuf::from(args.next().ok_or("--data-dir needs a path")?),
@@ -321,7 +321,7 @@ fn agent_keygen(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         .map_err(|error| format!("sync {}: {error}", out.display()))?;
     println!("public_key={}", key.verifying_key_hex());
     println!("seed_file={}", out.display());
-    println!("Keep the seed file on this host, mode 0600. Give only the public key to the Bearer.");
+    println!("Keep the seed file on this host, mode 0600. Give only the public key to the User.");
     Ok(())
 }
 

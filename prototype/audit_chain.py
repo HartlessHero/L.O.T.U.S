@@ -1,4 +1,4 @@
-"""Reference implementation of the Lotus Bearer audit chain.
+"""Reference implementation of the L.O.T.U.S audit chain.
 
 This is the format reference the Rust implementation will be tested against:
 canonical JSON -> SHA-256 -> prev_hash chain, append-only, one event per line.

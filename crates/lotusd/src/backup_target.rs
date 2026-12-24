@@ -29,7 +29,7 @@ fn bundle_name(bundle: &Path) -> Result<String, String> {
 fn folder(config: &BackupConfig) -> String {
     let folder = config.destination.folder.trim().trim_matches('/');
     if folder.is_empty() {
-        "lotus-bearer".to_owned()
+        "lotus".to_owned()
     } else {
         folder.to_owned()
     }
@@ -365,12 +365,12 @@ mod tests {
     #[test]
     fn root_prefixes_include_each_parent() {
         assert_eq!(
-            root_prefixes("lotus-bearer/bundle.lotus"),
-            ["lotus-bearer", "lotus-bearer/bundle.lotus"]
+            root_prefixes("lotus/bundle.lotus"),
+            ["lotus", "lotus/bundle.lotus"]
         );
         assert!(
-            create_parents("lotus-bearer/bundle.lotus", "audit/segments/0001.jsonl")
-                .contains(&"lotus-bearer/bundle.lotus/audit/segments".to_owned())
+            create_parents("lotus/bundle.lotus", "audit/segments/0001.jsonl")
+                .contains(&"lotus/bundle.lotus/audit/segments".to_owned())
         );
     }
 }

@@ -1,4 +1,4 @@
-# Lotus Bearer security architecture
+# L.O.T.U.S security architecture
 
 Status: design, 2026-12-11. This document is the contract. Code that cannot satisfy an
 invariant here does not ship, and every invariant names the test that proves it.
@@ -267,7 +267,7 @@ Supporting controls:
 - Policies are deny-by-default **and use-only**, versioned, and audited. New policies created by
   group apply, direct grants or enrollment grant only brokered use; no policy field permits raw
   secret delivery, and there is no agent-facing secret-return endpoint. An agent exercises a credential through
-  `ssh_exec` or `proxy_request`. Changing policy access requires the GUI. The Bearer can still
+  `ssh_exec` or `proxy_request`. Changing policy access requires the GUI. The User can still
   reveal an item in the admin GUI for vault management; that route is not exposed to agents.
 - Access groups may link credential groups. Effective membership is the union of direct
   credentials and the current members of every linked credential group (`group_effective_items`);
@@ -333,9 +333,9 @@ assets and belongs in a restricted access group.
 
 Unknown or changed host keys fail closed. The executor scans the presented key without
 authenticating, the daemon stages a `host_key.trust` proposal with the SHA-256 fingerprint, and
-the Bearer approves it before the key is used. Approved public keys live in the clear `host_keys`
+the User approves it before the key is used. Approved public keys live in the clear `host_keys`
 table and are supplied to the executor per request; the operator-maintained base
-`/etc/lotus-bearer/known_hosts` remains supported. No agent path can auto-trust a host key.
+`/etc/lotus/known_hosts` remains supported. No agent path can auto-trust a host key.
 
 For HTTP, a proxy policy names an IP/subnet or domain asset instead of a host/path allowlist. An
 IP/subnet allows any IP and port inside its CIDR; a domain allows that name (or wildcard) on any
@@ -413,7 +413,7 @@ and asserts the verifier reports the correct first-bad sequence.
 
 ## 13. Open decisions
 
-The name is decided: `Lotus Bearer`; the policy line is **LOTUS — Let Only The User See**.
+The name is decided: `L.O.T.U.S`; the policy line is **LOTUS — Let Only The User See**.
 
 1. Second factor in v1: decided — passphrase plus a 24-word recovery phrase. No hardware
    second factor ships in v1. There is no YubiKey, and the unprivileged LXC cannot take a vTPM;

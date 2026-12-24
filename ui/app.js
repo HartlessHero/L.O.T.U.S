@@ -6918,10 +6918,10 @@ function renderBackups() {
   el("backup-kind").value = destination.kind || "local";
   el("backup-nfs-server").value = destination.server || "";
   el("backup-nfs-export").value = destination.export || "";
-  el("backup-nfs-folder").value = destination.folder || "lotus-bearer";
+  el("backup-nfs-folder").value = destination.folder || "lotus";
   el("backup-smb-server").value = destination.server || "";
   el("backup-smb-share").value = destination.share || "";
-  el("backup-smb-folder").value = destination.folder || "lotus-bearer";
+  el("backup-smb-folder").value = destination.folder || "lotus";
   el("backup-smb-username").value = destination.username || "";
   el("backup-smb-domain").value = destination.domain || "";
   el("backup-smb-password").value = "";
@@ -8862,7 +8862,7 @@ el("backup-form").addEventListener("submit", async (event) => {
       server: kind === "nfs" ? el("backup-nfs-server").value : kind === "smb" ? el("backup-smb-server").value : "",
       export: kind === "nfs" ? el("backup-nfs-export").value : "",
       share: kind === "smb" ? el("backup-smb-share").value : "",
-      folder: kind === "nfs" ? el("backup-nfs-folder").value : kind === "smb" ? el("backup-smb-folder").value : "lotus-bearer",
+      folder: kind === "nfs" ? el("backup-nfs-folder").value : kind === "smb" ? el("backup-smb-folder").value : "lotus",
       username: kind === "smb" ? el("backup-smb-username").value : "",
       password: kind === "smb" ? el("backup-smb-password").value : "",
       domain: kind === "smb" ? el("backup-smb-domain").value : "",

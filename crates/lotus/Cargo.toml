@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Lotus Bearer command-line operations"
+description = "L.O.T.U.S command-line operations"
 
 [dependencies]
 lotus-core = { path = "../lotus-core" }

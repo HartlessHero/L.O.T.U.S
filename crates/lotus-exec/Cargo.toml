@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Brokered SSH executor for Lotus Bearer"
+description = "Brokered SSH executor for L.O.T.U.S"
 
 [dependencies]
 getrandom = "0.4.4"

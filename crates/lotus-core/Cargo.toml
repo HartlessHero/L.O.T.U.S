@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Core cryptography, envelope, storage, policy, and audit for Lotus Bearer"
+description = "Core cryptography, envelope, storage, policy, and audit for L.O.T.U.S"
 
 [dependencies]
 argon2 = "0.6.0"

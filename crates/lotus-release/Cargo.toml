@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Offline SLH-DSA release signing for Lotus Bearer"
+description = "Offline SLH-DSA release signing for L.O.T.U.S"
 
 [dependencies]
 lotus-core = { path = "../lotus-core" }

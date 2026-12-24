@@ -3,7 +3,7 @@
 //! The loopback listener is always present. A second listener can be enabled
 //! on one concrete, non-loopback interface address. That listener always uses
 //! TLS and is gated by the allowlist here; loopback is always allowed so the
-//! Bearer can recover the GUI locally.
+//! User can recover the GUI locally.
 
 use std::fs;
 use std::io::Write;

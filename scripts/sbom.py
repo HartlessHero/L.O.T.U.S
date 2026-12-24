@@ -79,11 +79,11 @@ def main() -> int:
             "timestamp": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "component": {
                 "type": "application",
-                "name": "lotus-bearer",
+                "name": "lotus",
                 "version": version,
                 "hashes": [{"alg": "SHA-256", "content": digest}],
             },
-            "tools": [{"vendor": "lotus-bearer", "name": "scripts/sbom.py"}],
+            "tools": [{"vendor": "lotus", "name": "scripts/sbom.py"}],
         },
         "components": components,
     }

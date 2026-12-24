@@ -48,7 +48,7 @@ pub struct BackupDestination {
     pub export: String,
     #[serde(default)]
     pub share: String,
-    /// Folder below the share. Defaults to `lotus-bearer`.
+    /// Folder below the share. Defaults to `lotus`.
     #[serde(default)]
     pub folder: String,
     #[serde(default)]
@@ -66,7 +66,7 @@ impl Default for BackupDestination {
             server: String::new(),
             export: String::new(),
             share: String::new(),
-            folder: "lotus-bearer".to_owned(),
+            folder: "lotus".to_owned(),
             username: String::new(),
             password: String::new(),
             domain: String::new(),

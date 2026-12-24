@@ -131,6 +131,6 @@ credential's effective assets, builds an ephemeral route for the requested URL,
 and records `proxy.route` in the audit trail. See Activity for the request and
 route events.
 
-Never ask the Bearer to paste a seed, claim token, group key, or vault
+Never ask the User to paste a seed, claim token, group key, or vault
 passphrase into chat. The vault cannot recreate a lost seed; revoke and
 re-enroll.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.33.0 — 2026-12-24
+
+- **Lotus Bearer is now L.O.T.U.S** — Let Only The User See. Public brand and wordmark use **L.O.T.U.S**; running text, crates, binaries and system paths use `lotus` (`lotusd`, `lotus-exec`, `lotus-mcp`, `/var/lib/lotus`, `/etc/lotus`, `/run/lotus`, `/run/lotus-exec`). The human holder is now **the User** everywhere in the GUI and docs.
+- The executor socket moved to `/run/lotus-exec/exec.sock`; the agent socket is `/run/lotus/agent.sock`; the default backup folder is `lotus`; generated SSH public keys use the `lotus` comment; MCP `serverInfo` reports `lotus`; the bundled tmpfiles file is `deploy/lotus.tmpfiles.conf`.
+- Cryptographic domain strings (`lotus-bearer:…`) and the backup manifest tag (`lotus-bearer-backup-v1`) are unchanged so existing vaults and backups keep working. The audit actor `human:bearer` is unchanged.
+- New banner and lockup art carry the **L.O.T.U.S** wordmark.
+
 ## 0.32.9 — 2026-12-23
 
 - Credential inspector actions stack vertically, matching the Assets and Agents inspectors (all three use the same action list layout).
@@ -52,10 +59,10 @@
 
 ## 0.32.0 — 2026-12-17
 
-- Brokered SSH host keys are now Bearer-approved and persisted as public metadata.
+- Brokered SSH host keys are now User-approved and persisted as public metadata.
 - An unknown or changed host key is scanned without credentials, staged as a `host_key.trust` proposal with its SHA-256 fingerprint, and never silently trusted.
 - Approving a host key audits `host_key.trust` and adds it to the request-scoped `known_hosts` file; the old key is replaced only after approval.
-- Schema 20 adds `host_keys`; all existing keys in `/etc/lotus-bearer/known_hosts` continue to work as a base trust file.
+- Schema 20 adds `host_keys`; all existing keys in `/etc/lotus/known_hosts` continue to work as a base trust file.
 - The MCP `propose_change` tool documents `host_key.trust`; `ssh_exec` returns `host_key_unknown` and a pending proposal id instead of a bare 255.
 
 ## 0.31.81 — 2026-12-17
@@ -485,7 +492,7 @@
 
 ## 0.31.1 — 2026-12-16
 
-- `propose_change` can carry type-specific credential fields. `credential.create` and `credential.update` accept a `fields` map for SNMP and Cisco items, so an agent can stage a complete SNMPv3 credential (version, username, auth and privacy protocols and passwords) for Bearer approval instead of only an empty shell.
+- `propose_change` can carry type-specific credential fields. `credential.create` and `credential.update` accept a `fields` map for SNMP and Cisco items, so an agent can stage a complete SNMPv3 credential (version, username, auth and privacy protocols and passwords) for User approval instead of only an empty shell.
 - Proposal diffs mask SNMP community strings and SNMPv3 auth/privacy passwords as `set`/`replace`; approved and rejected proposals drop those field values from the retained payload. Field values are validated with the same rules as the GUI and API paths.
 
 ## 0.31.0 — 2026-12-16
@@ -954,7 +961,7 @@ MCP agent enrollment and ML-KEM-768 unlock groups.
   when a brokered rule has no use-only path. Known-host provisioning is
   documented with an out-of-band fingerprint check.
 - Added pending agent enrollment: an agent submits ML-DSA-65 and ML-KEM-768 public
-  keys, the GUI shows a short verification code and fingerprints, and the Bearer
+  keys, the GUI shows a short verification code and fingerprints, and the User
   approves or denies it. Private keys never leave the agent.
 - Added `lotus-mcp`, a local MCP broker that owns the agent keys, exposes
   enrollment, unlock, identity, credential-list, request, and redeem tools, and
@@ -1103,7 +1110,7 @@ TLS for remote agents, without an SSH tunnel.
 - `lotus mcp-stdio` accepts `--url https://host:port` and `--ca <pem>` to speak MCP to the TLS
   agent listener. `--url` refuses plain HTTP.
 - The GUI stays on loopback; only the agent API is exposed. This removes the SSH tunnel from the
-  agent path, not from Bearer administration.
+  agent path, not from User administration.
 - 86 tests pass; clippy and formatting are clean.
 
 ## 0.10.4 — 2026-12-12
@@ -1162,10 +1169,10 @@ Deployment fix for the agent socket.
 
 - `lotusd` now takes `agent_socket` from `--agent-socket`, `LOTUS_AGENT_SOCKET`
   or the config file, defaulting to `<data_dir>/agent.sock`. The deployed
-  config uses `/run/lotus-bearer/agent.sock` so the `lotus-agents` group can
+  config uses `/run/lotus/agent.sock` so the `lotus-agents` group can
   reach a socket outside the 0700 data directory.
 - `deploy/lotusd.service` adds the `lotus-agents` supplementary group;
-  `deploy/lotus-bearer.tmpfiles.conf` creates the run directory mode `2750`
+  `deploy/lotus.tmpfiles.conf` creates the run directory mode `2750`
   `lotus:lotus-agents`, so a newly bound socket inherits the agent group.
 - `lotus doctor [--data-dir] [--socket]` checks the configured socket rather
   than assuming it lives under the data directory.

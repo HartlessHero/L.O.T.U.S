@@ -1,5 +1,5 @@
 [Unit]
-Description=Lotus Bearer brokered SSH executor
+Description=L.O.T.U.S brokered SSH executor
 After=network-online.target
 Wants=network-online.target
 
@@ -7,8 +7,8 @@ Wants=network-online.target
 Type=simple
 User=lotusexec
 Group=lotus
-ExecStart=/usr/local/bin/lotus-exec --socket /run/lotus/exec.sock --known-hosts /etc/lotus-bearer/known_hosts --allowed-user lotus --data-dir /var/lib/lotus-exec --ssh /usr/bin/ssh
-RuntimeDirectory=lotus
+ExecStart=/usr/local/bin/lotus-exec --socket /run/lotus-exec/exec.sock --known-hosts /etc/lotus/known_hosts --allowed-user lotus --data-dir /var/lib/lotus-exec --ssh /usr/bin/ssh
+RuntimeDirectory=lotus-exec
 RuntimeDirectoryMode=0770
 Restart=on-failure
 RestartSec=5
@@ -41,8 +41,8 @@ SystemCallFilter=@system-service @network-io
 SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=
 AmbientCapabilities=
-ReadOnlyPaths=/etc/lotus-bearer/known_hosts
-ReadWritePaths=/var/lib/lotus-exec /run/lotus
+ReadOnlyPaths=/etc/lotus/known_hosts
+ReadWritePaths=/var/lib/lotus-exec /run/lotus-exec
 MemoryMax=256M
 TasksMax=64
 
