@@ -513,6 +513,7 @@ function activateTab(name) {
     loadEvents().catch((error) => message(error.message, "error"));
   } else if (title === "proposals") {
     renderProposals();
+    refreshProposals();
   } else {
     bloomStop();
   }
@@ -1451,6 +1452,29 @@ function renderProposalBadge() {
   if (tab) tab.title = count > 0 ? `Proposals (${count} open)` : "Proposals";
 }
 
+let proposalsRefreshing = false;
+
+async function refreshProposals() {
+  if (proposalsRefreshing) return;
+  if (!state.session || !state.status || !state.status.initialized || state.status.locked) {
+    return;
+  }
+  proposalsRefreshing = true;
+  try {
+    const data = await api("/api/proposals");
+    state.proposals = data.proposals || [];
+    state.pendingProposalCount = Number.isInteger(data.pending)
+      ? data.pending
+      : state.proposals.filter((proposal) => proposal.status === "pending").length;
+    renderProposalBadge();
+    renderProposals();
+  } catch {
+    // The next poll tries again.
+  } finally {
+    proposalsRefreshing = false;
+  }
+}
+
 async function refreshPendingProposalCount() {
   if (!state.session || !state.status || !state.status.initialized || state.status.locked) {
     state.pendingProposalCount = 0;
@@ -1459,8 +1483,11 @@ async function refreshPendingProposalCount() {
   }
   try {
     const data = await api("/api/proposals/pending-count");
-    state.pendingProposalCount = Number.isInteger(data.pending) ? data.pending : 0;
+    const pending = Number.isInteger(data.pending) ? data.pending : 0;
+    const changed = pending !== state.pendingProposalCount;
+    state.pendingProposalCount = pending;
     renderProposalBadge();
+    if (changed) await refreshProposals();
   } catch {
     // The next status poll updates the session state.
   }
@@ -9639,3 +9666,9 @@ refreshStatus().catch((error) => message(error.message));
 window.setInterval(() => {
   refreshStatus({ full: false }).catch(() => {});
 }, 30_000);
+window.setInterval(() => {
+  refreshPendingProposalCount().catch(() => {});
+}, 5_000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshPendingProposalCount().catch(() => {});
+});

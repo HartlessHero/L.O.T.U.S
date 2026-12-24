@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.33.1 — 2026-12-24
+
+- Proposals populate as soon as the notification badge increments: the pending-count poll now runs every 5 seconds (and on tab refocus), fetches `/api/proposals` when the count changes, and opening the Proposals tab refreshes the list from the server instead of rendering a cached copy.
+
 ## 0.33.0 — 2026-12-24
 
 - **Lotus Bearer is now L.O.T.U.S** — Let Only The User See. Public brand and wordmark use **L.O.T.U.S**; running text, crates, binaries and system paths use `lotus` (`lotusd`, `lotus-exec`, `lotus-mcp`, `/var/lib/lotus`, `/etc/lotus`, `/run/lotus`, `/run/lotus-exec`). The human holder is now **the User** everywhere in the GUI and docs.
