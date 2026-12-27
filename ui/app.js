@@ -24,6 +24,12 @@ const state = {
   eventView: localStorage.getItem("lotus.eventView") === "list" ? "list" : "bloom",
   tls: null,
   gui: null,
+  update: null,
+  updateStatus: null,
+  updateBusy: false,
+  updateSessionChecked: false,
+  updateDismissedVersion: "",
+  installResult: null,
   selected: null,
   selectedEnvironment: null,
   selectedAgentTree: null,
@@ -423,7 +429,7 @@ const TAB_SUBTITLES = {
   requests: "One-time grants and narrow proxy routes.",
   activity: "Every vault change, request, and decision.",
   backups: "Encrypted vault and audit-chain snapshots.",
-  settings: "Remote access and security configuration.",
+  settings: "Updates, remote access and security configuration.",
 };
 
 const ACTION_LABELS = {
@@ -478,6 +484,7 @@ const ACTION_LABELS = {
   "proposal.apply": "applied a proposal",
   "proposal.reject": "rejected a proposal",
   "proposal.delete": "moved a proposal to Deleted",
+  "update.install": "installed a verified update",
 };
 
 function activateTab(name) {
@@ -675,12 +682,22 @@ async function refreshStatus({ full = true } = {}) {
     await loadManagement();
     await loadTlsStatus();
     await loadGuiStatus();
+    if (!state.updateSessionChecked) {
+      state.updateSessionChecked = true;
+      loadUpdateStatus({ check: true }).catch(() => {});
+    }
   } else if (status.initialized && !status.locked && state.session) {
     await refreshPendingProposalCount();
   }
   if (!status.initialized || status.locked || needsSession) {
+    state.updateSessionChecked = false;
+    state.updateStatus = null;
+    state.installResult = null;
+    state.updateBusy = false;
+    state.updateDismissedVersion = "";
     state.pendingProposalCount = 0;
     renderProposalBadge();
+    renderUpdateBanner();
   }
   return status;
 }
@@ -2931,6 +2948,153 @@ async function saveGui(enabled) {
         : "Web GUI is local only.",
     );
   } catch (error) {
+    message(error.message, "error");
+  }
+}
+
+async function loadUpdateStatus({ check = false } = {}) {
+  try {
+    state.update = await api("/api/updates");
+    renderUpdateSettings();
+    if (check && state.update.enabled) await checkForUpdates({ login: true });
+  } catch {
+    state.update = null;
+    renderUpdateSettings();
+  }
+}
+
+function renderUpdateSettings() {
+  const card = el("update-pill");
+  if (!card) return;
+  const update = state.update || { enabled: false, current_version: state.status?.version || "" };
+  const enabled = Boolean(update.enabled);
+  card.textContent = enabled ? "on" : "off";
+  card.className = `status-pill ${enabled ? "active" : "disabled"}`;
+  el("update-summary").textContent = enabled
+    ? "Lotus checks GitHub for a newer version when you sign in."
+    : "Check GitHub for a newer version when you sign in. This is off by default.";
+  el("update-enabled").checked = enabled;
+  el("update-save").disabled = state.updateBusy;
+  el("update-check").disabled = !enabled || state.updateBusy;
+  let text = enabled ? "Update checks are on." : "Update checks are off.";
+  let kind = "";
+  if (state.installResult) {
+    text = state.installResult.message;
+    kind = "success";
+  } else if (state.updateStatus) {
+    const result = state.updateStatus;
+    if (result.error) {
+      text = `Could not check for updates: ${result.error}`;
+      kind = "error";
+    } else if (result.update_available) {
+      text = result.signed_update
+        ? `Update available: v${result.latest_version}.`
+        : `Newer GitHub version available: v${result.latest_version}. No signed release is published yet; follow the repository update steps.`;
+    } else {
+      text = `Lotus v${result.current_version} is up to date${result.latest_version ? ` (GitHub: v${result.latest_version})` : ""}.`;
+    }
+  }
+  const output = el("update-result");
+  output.textContent = text;
+  output.dataset.kind = kind;
+}
+
+function renderUpdateBanner() {
+  const banner = el("update-banner");
+  if (!banner) return;
+  const action = el("update-banner-action");
+  const link = el("update-banner-link");
+  const result = state.updateStatus;
+  if (state.installResult) {
+    banner.hidden = false;
+    el("update-banner-title").textContent = `Update v${state.installResult.version} verified`;
+    el("update-banner-text").textContent = state.installResult.message;
+    action.hidden = true;
+    link.hidden = true;
+    return;
+  }
+  if (!result || !result.update_available || state.updateDismissedVersion === result.latest_version) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  el("update-banner-title").textContent = `Update available: v${result.latest_version}`;
+  el("update-banner-text").textContent = result.signed_update
+    ? `A newer signed release is available on GitHub. You are running v${result.current_version}.`
+    : `The main branch on GitHub is at v${result.latest_version}. You are running v${result.current_version}; no signed release is published yet.`;
+  action.hidden = !result.signed_update;
+  action.disabled = state.updateBusy;
+  action.textContent = state.updateBusy ? "Updating…" : "Update now";
+  if (result.release_url) {
+    link.href = result.release_url;
+    link.hidden = false;
+  } else {
+    link.hidden = true;
+  }
+}
+
+async function checkForUpdates({ manual = false, login = false } = {}) {
+  if (state.updateBusy) return;
+  if (!state.update) {
+    try {
+      state.update = await api("/api/updates");
+    } catch (error) {
+      if (manual) message(error.message, "error");
+      return;
+    }
+  }
+  if (!state.update.enabled) {
+    renderUpdateSettings();
+    if (manual) message("Turn on update checks first.", "error");
+    return;
+  }
+  state.updateBusy = true;
+  state.installResult = null;
+  renderUpdateSettings();
+  renderUpdateBanner();
+  try {
+    const result = await api("/api/updates/check", { method: "POST" });
+    state.updateStatus = result;
+    state.updateBusy = false;
+    renderUpdateSettings();
+    renderUpdateBanner();
+    if (!login) {
+      if (result.error) message(result.error, "error");
+      else if (!result.update_available) message(`Lotus v${result.current_version} is up to date.`);
+      else if (!result.signed_update) message(`v${result.latest_version} is on GitHub; no signed release is published yet.`);
+      else message(`Update v${result.latest_version} is available.`);
+    }
+  } catch (error) {
+    state.updateBusy = false;
+    renderUpdateSettings();
+    renderUpdateBanner();
+    if (!login) message(error.message, "error");
+  }
+}
+
+async function installUpdate() {
+  if (state.updateBusy) return;
+  state.updateBusy = true;
+  state.installResult = null;
+  renderUpdateSettings();
+  renderUpdateBanner();
+  message("Downloading and verifying the update…");
+  try {
+    const result = await api("/api/updates/install", { method: "POST" });
+    state.installResult = result;
+    state.updateBusy = false;
+    renderUpdateSettings();
+    renderUpdateBanner();
+    message(
+      result.installed
+        ? "Update verified and installed. Restart lotusd to finish."
+        : "Update verified and staged for an administrator.",
+      "success",
+    );
+  } catch (error) {
+    state.updateBusy = false;
+    renderUpdateSettings();
+    renderUpdateBanner();
     message(error.message, "error");
   }
 }
@@ -8872,6 +9036,34 @@ el("gui-form").addEventListener("submit", (event) => {
 el("gui-disable").addEventListener("click", () => {
   el("gui-enabled").checked = false;
   saveGui(false);
+});
+
+el("update-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message("");
+  try {
+    const result = await api("/api/updates", {
+      method: "POST",
+      body: JSON.stringify({ enabled: el("update-enabled").checked }),
+    });
+    state.update = result;
+    if (!result.enabled) {
+      state.updateStatus = null;
+      state.installResult = null;
+    }
+    renderUpdateSettings();
+    renderUpdateBanner();
+    message(result.enabled ? "Update checks are on." : "Update checks are off.");
+  } catch (error) {
+    message(error.message, "error");
+  }
+});
+el("update-check").addEventListener("click", () => checkForUpdates({ manual: true }));
+el("update-banner-action").addEventListener("click", installUpdate);
+el("update-banner-dismiss").addEventListener("click", () => {
+  state.updateDismissedVersion = state.updateStatus?.latest_version || "";
+  state.installResult = null;
+  renderUpdateBanner();
 });
 
 el("backup-kind").addEventListener("change", toggleBackupFields);

@@ -230,6 +230,28 @@ For a user-level install, use `systemctl --user` for the same stop/start
 commands on the units you installed, and install the binaries into
 `~/.local/bin` instead of `/usr/local/bin`.
 
+### Update checks in the GUI
+
+**Settings → Software updates** has an off-by-default toggle, **Check GitHub for
+updates when I sign in**. When it is on, the daemon asks the public GitHub repository for
+the latest release on each successful sign-in and shows a banner when a newer version is
+available. Until tagged releases exist, the check falls back to the workspace version in
+`Cargo.toml` on `main` and links to the repository; it does not auto-install source-only
+versions.
+
+To enable verified in-app updates, publish a GitHub release whose assets contain all six
+binaries (`lotus`, `lotusd`, `lotus-mcp`, `lotus-exec`, `lotus-verify`, `lotus-release`),
+each `<name>.sig`, `SHA256SUMS` and `release.pub`; `scripts/release.sh` writes these files
+under `dist/lotus-<version>/`. On **Update now**, the daemon downloads the assets over
+HTTPS, checks every binary against `SHA256SUMS` and its SLH-DSA-SHA2-128s signature under
+`<data-dir>/update-release-key.pub`, and stages the verified copy under
+`<data-dir>/updates/<version>/bin`. The first verified release pins that public key;
+pre-place the key file to pin it in advance. Existing binaries in the daemon's own
+directory are replaced atomically when that directory is writable; otherwise the update
+is staged and an administrator must install its `bin/` files. Restart `lotusd` (and
+`lotus-exec` when it was replaced) to run the new version. A system service under
+`/usr/local/bin` is normally root-owned, so expect the staged path there.
+
 ## MCP for agents
 
 `lotus-mcp` is the key-owning broker. It is a stdio MCP server, so the MCP

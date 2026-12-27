@@ -5,6 +5,7 @@ mod gui_access;
 pub mod harden;
 mod proposals;
 mod tls;
+mod updater;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
@@ -348,6 +349,7 @@ pub struct AppState {
     allowed_hosts: Arc<RwLock<Vec<String>>>,
     allowed_origins: Arc<RwLock<Vec<String>>>,
     gui_access: Arc<RwLock<gui_access::GuiAccess>>,
+    update_settings: Arc<RwLock<updater::UpdateSettings>>,
     local_bind: SocketAddr,
     exec_socket: Arc<PathBuf>,
     internal_token: Arc<String>,
@@ -369,6 +371,7 @@ impl AppState {
             Store::open(config.data_dir.join("vault.db")).map_err(|error| error.to_string())?;
         let initialized = store.is_initialized().map_err(|error| error.to_string())?;
         let gui = gui_access::load(&config.data_dir, config.bind);
+        let update_settings = updater::load_settings(&config.data_dir);
         let (allowed_hosts, allowed_origins) = gui_host_lists(&gui, config.bind);
         let exec_socket = config.exec_socket.clone();
 
@@ -397,6 +400,7 @@ impl AppState {
             allowed_hosts: Arc::new(RwLock::new(allowed_hosts)),
             allowed_origins: Arc::new(RwLock::new(allowed_origins)),
             gui_access: Arc::new(RwLock::new(gui)),
+            update_settings: Arc::new(RwLock::new(update_settings)),
             local_bind: config.bind,
             exec_socket: Arc::new(exec_socket),
             internal_token: Arc::new(random_token(32)),
@@ -533,6 +537,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tls/disable", post(disable_tls))
         .route("/api/tls/ca.pem", get(tls_ca))
         .route("/api/gui", get(gui_status).post(update_gui))
+        .route("/api/updates", get(get_updates).post(save_updates))
+        .route("/api/updates/check", post(check_updates))
+        .route("/api/updates/install", post(install_update))
         .route("/api/items", get(list_items).post(create_item))
         .route("/api/items/{id}", post(update_item))
         .route("/api/items/{id}/rename", post(rename_item))
@@ -1548,6 +1555,160 @@ async fn disable_tls(
         None,
     )?;
     Ok(Json(json!({"enabled": false})).into_response())
+}
+
+async fn get_updates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, false)?;
+    inner.last_activity = Instant::now();
+    let enabled = state
+        .update_settings
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .enabled;
+    Ok(Json(json!({
+        "enabled": enabled,
+        "current_version": updater::current_version(),
+        "repository": updater::REPOSITORY,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsRequest {
+    enabled: bool,
+}
+
+async fn save_updates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateSettingsRequest>,
+) -> Result<Response, ApiError> {
+    let mut inner = state.lock_inner();
+    maybe_autolock(&mut inner);
+    check_session(&inner, &headers, &state, true)?;
+    inner.last_activity = Instant::now();
+    let settings = updater::UpdateSettings {
+        enabled: request.enabled,
+    };
+    let target = if settings.enabled {
+        "update:enabled"
+    } else {
+        "update:disabled"
+    };
+    audit_optional(
+        &mut inner,
+        "config.change",
+        Decision::Allow,
+        Some("gui"),
+        Some(target.to_owned()),
+    )?;
+    updater::save_settings(&inner.data_dir, &settings).map_err(|error| internal(&error))?;
+    *state
+        .update_settings
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings.clone();
+    Ok(Json(json!({
+        "enabled": settings.enabled,
+        "current_version": updater::current_version(),
+        "repository": updater::REPOSITORY,
+    }))
+    .into_response())
+}
+
+async fn check_updates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let enabled = {
+        let mut inner = state.lock_inner();
+        maybe_autolock(&mut inner);
+        check_session(&inner, &headers, &state, true)?;
+        inner.last_activity = Instant::now();
+        state
+            .update_settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enabled
+    };
+    if !enabled {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "update checks are disabled",
+        ));
+    }
+    let result = updater::check_for_update().await;
+    Ok(Json(result).into_response())
+}
+
+async fn install_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (data_dir, enabled) = {
+        let mut inner = state.lock_inner();
+        maybe_autolock(&mut inner);
+        check_session(&inner, &headers, &state, true)?;
+        inner.last_activity = Instant::now();
+        let enabled = state
+            .update_settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enabled;
+        (inner.data_dir.clone(), enabled)
+    };
+    if !enabled {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "update checks are disabled",
+        ));
+    }
+    let check = updater::check_for_update().await;
+    if !check.update_available {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "Lotus is already up to date",
+        ));
+    }
+    if !check.signed_update {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "the newest version has no signed release assets yet",
+        ));
+    }
+    let version = check
+        .latest_version
+        .clone()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "no update version"))?;
+    if !version
+        .chars()
+        .all(|value| value.is_ascii_alphanumeric() || matches!(value, '.' | '-' | '_'))
+        || version.is_empty()
+        || version.len() > 32
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid update version"));
+    }
+    {
+        let mut inner = state.lock_inner();
+        maybe_autolock(&mut inner);
+        check_session(&inner, &headers, &state, true)?;
+        inner.last_activity = Instant::now();
+        audit_optional(
+            &mut inner,
+            "update.install",
+            Decision::Allow,
+            Some("gui"),
+            Some(format!("version:{version}")),
+        )?;
+    }
+    let result = updater::install_update(&check, &data_dir)
+        .await
+        .map_err(|error| api_error_owned(StatusCode::BAD_REQUEST, error))?;
+    Ok(Json(result).into_response())
 }
 
 async fn tls_ca(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -8967,7 +9128,8 @@ async fn agent_proxy(
     };
     let mut client_builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10));
+        .timeout(Duration::from_secs(10))
+        .user_agent(format!("lotusd/{}", env!("CARGO_PKG_VERSION")));
     if let Some((host, addresses)) = pinned.as_ref() {
         client_builder = client_builder.resolve_to_addrs(host, addresses);
     }
@@ -10031,6 +10193,65 @@ mod tests {
         let body = body(response).await;
         let csrf = body["csrf_token"].as_str().expect("csrf").to_owned();
         (cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn update_checks_are_opt_in_and_persist() {
+        let (state, dir) = state_with(Duration::from_secs(900));
+        let app = router(state.clone());
+        let (cookie, csrf) = login_tokens(&app).await;
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::GET, "/api/updates", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("get updates");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["enabled"], false);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::POST, "/api/updates/check", None),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("disabled check");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(Method::POST, "/api/updates", Some(json!({"enabled": true}))),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("enable updates");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await["enabled"], true);
+        assert!(updater::load_settings(dir.path()).enabled);
+
+        let response = app
+            .clone()
+            .oneshot(authed(
+                request(
+                    Method::POST,
+                    "/api/updates",
+                    Some(json!({"enabled": false})),
+                ),
+                &cookie,
+                &csrf,
+            ))
+            .await
+            .expect("disable updates");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!updater::load_settings(dir.path()).enabled);
     }
 
     #[tokio::test]

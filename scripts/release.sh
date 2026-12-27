@@ -19,13 +19,14 @@ rm -rf "$DIST"
 mkdir -p "$DIST/bin"
 cargo build --locked --release --target "$TARGET" --target-dir "$ROOT/target/release-build"
 
-for name in lotus lotusd lotus-verify lotus-release; do
+BINARIES="lotus lotusd lotus-mcp lotus-exec lotus-verify lotus-release"
+for name in $BINARIES; do
     cp "$ROOT/target/release-build/$TARGET/release/$name" "$DIST/bin/$name"
 done
 
 (cd "$DIST" && sha256sum bin/* > SHA256SUMS)
 
-for name in lotus lotusd lotus-verify lotus-release; do
+for name in $BINARIES; do
     python3 scripts/sbom.py "$DIST/bin/$name" "$DIST/$name.sbom.json"
     python3 scripts/check-sbom.py "$DIST/$name.sbom.json" "$DIST/bin/$name"
     "$ROOT/target/release-build/$TARGET/release/lotus-release" sign \

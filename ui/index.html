@@ -130,6 +130,17 @@
       </aside>
 
       <div class="workspace">
+        <div id="update-banner" class="update-banner" role="status" aria-live="polite" hidden>
+          <div class="update-banner-copy">
+            <strong id="update-banner-title">Update available</strong>
+            <p id="update-banner-text" class="muted"></p>
+          </div>
+          <div class="button-row">
+            <button id="update-banner-action" type="button" hidden>Update now</button>
+            <a id="update-banner-link" class="update-banner-link" target="_blank" rel="noopener" hidden>Release page</a>
+            <button id="update-banner-dismiss" type="button" class="quiet">Dismiss</button>
+          </div>
+        </div>
         <header class="workspace-head">
           <div>
             <h2 id="tab-title">Graft</h2>
@@ -846,6 +857,27 @@
         </section>
 
         <section id="tab-settings" class="tab-panel" role="tabpanel" aria-label="Settings" hidden>
+          <section class="card">
+            <div class="section-head">
+              <h3>Software updates</h3>
+              <span id="update-pill" class="status-pill">off</span>
+            </div>
+            <p id="update-summary" class="muted">Check GitHub for a newer version when you sign in. This is off by default.</p>
+            <form id="update-form" class="form-grid">
+              <div class="span-2">
+                <label class="inline" for="update-enabled">
+                  <input id="update-enabled" type="checkbox">
+                  Check GitHub for updates when I sign in
+                </label>
+                <p class="field-hint">The check sends no vault data. If a newer signed release is available, Lotus downloads it over HTTPS, verifies its SLH-DSA signatures and checksums, and replaces the binaries when their directory is writable; otherwise it stages the verified update for an administrator.</p>
+              </div>
+              <div class="span-2 button-row">
+                <button id="update-save" type="submit">Save update setting</button>
+                <button id="update-check" type="button" class="quiet">Check now</button>
+              </div>
+            </form>
+            <p id="update-result" class="muted" role="status" aria-live="polite"></p>
+          </section>
           <section class="card">
             <div class="section-head">
               <h3>Remote access (TLS)</h3>
