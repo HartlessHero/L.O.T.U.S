@@ -5,6 +5,7 @@
 - **Software updates in Settings:** an off-by-default toggle allows Lotus to check GitHub when the User signs in. When enabled, a newer version on GitHub raises an update banner after login; until a release exists the check falls back to the workspace version on `main`.
 - **Verified release updates:** a signed GitHub release can be downloaded from the banner. Lotus verifies `SHA256SUMS` and each binary's SLH-DSA signature under `<data-dir>/update-release-key.pub` (pinned on first verified release), stages the bundle under `<data-dir>/updates/<version>/bin`, and atomically replaces existing binaries when the daemon's directory is writable; otherwise it reports the staged path for an administrator. `scripts/release.sh` now builds and signs all six binaries.
 - **GitHub proxy User-Agent:** brokered HTTP proxy requests now send `lotusd/<version>` so GitHub API calls are not rejected with 403 for a missing User-Agent.
+- **Manual update guide:** README now has a Manual updates section covering source builds, signed GitHub release verification, and installing a staged verified update.
 
 ## 0.33.1 — 2026-12-24
 

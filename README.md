@@ -185,11 +185,16 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now lotusd lotus-exec
 ```
 
-## Updating an installation
+## Updates
 
 Back up before every update. Schema changes are forward-only: a newer daemon
 migrates the vault on startup, and an older daemon cannot restore a backup made
 by a newer schema. Review [`CHANGELOG.md`](CHANGELOG.md) first.
+
+### Manual updates
+
+Manual updates work from the tracked `main` branch, from a signed GitHub
+release, or from an update the GUI staged after verification.
 
 1. Create a backup from **Backups** in the GUI, or from the CLI:
 
@@ -225,6 +230,21 @@ by a newer schema. Review [`CHANGELOG.md`](CHANGELOG.md) first.
    curl -fsS http://127.0.0.1:8710/api/status
    lotus doctor --data-dir /var/lib/lotus --socket /run/lotus/agent.sock
    ```
+
+To update from a signed GitHub release instead of building from source, use the
+release directory produced by `scripts/release.sh` (binaries under `bin/`,
+signatures beside `SHA256SUMS`), verify it, then install the same way:
+
+```sh
+sha256sum -c SHA256SUMS
+for name in lotus lotusd lotus-mcp lotus-exec lotus-verify lotus-release; do
+  lotus-release verify --pub release.pub --in "bin/$name" --sig "$name.sig"
+done
+```
+
+Verify `release.pub` out of band before trusting a downloaded release. If the GUI
+staged an update under `<data-dir>/updates/<version>/bin`, install those verified
+binaries the same way and restart the services.
 
 For a user-level install, use `systemctl --user` for the same stop/start
 commands on the units you installed, and install the binaries into
